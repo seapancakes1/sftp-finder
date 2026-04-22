@@ -10,6 +10,20 @@ struct ConnectionFormView: View {
     @State private var keyImporter = false
 
     var body: some View {
+        formBody
+            .onChange(of: form.networkProtocol) { _, new in
+                // Switching away from SFTP: force password auth (private keys
+                // are SSH-only). Also sync default port if the user hasn't
+                // typed a custom one.
+                if new != .sftp, form.authKind == .privateKey {
+                    form.authKind = .password
+                }
+                form.syncDefaultPortOnProtocolChange()
+            }
+    }
+
+    @ViewBuilder
+    private var formBody: some View {
         Form {
             Section("Server") {
                 TextField("Nickname", text: $form.nickname)
@@ -31,24 +45,33 @@ struct ConnectionFormView: View {
             Section("Authentication") {
                 TextField("Username", text: $form.username)
                     .textContentType(.username)
-                Picker("Method", selection: $form.authKind) {
-                    ForEach(ConnectionFormModel.AuthKind.allCases) { k in
-                        Text(k.label).tag(k)
+                // Private-key auth is SSH-only. FTP/FTPS get a password-only picker
+                // (hidden when that's the only option, so the field doesn't
+                // look like a control the user needs to interact with).
+                if form.networkProtocol == .sftp {
+                    Picker("Method", selection: $form.authKind) {
+                        ForEach(ConnectionFormModel.AuthKind.allCases) { k in
+                            Text(k.label).tag(k)
+                        }
                     }
+                    .pickerStyle(.segmented)
                 }
-                .pickerStyle(.segmented)
 
                 switch form.authKind {
                 case .password:
                     SecureField("Password", text: $form.password)
                 case .privateKey:
-                    HStack {
-                        Text(form.privateKeyURL?.lastPathComponent ?? "No key selected")
-                            .foregroundStyle(form.privateKeyURL == nil ? .secondary : .primary)
-                        Spacer()
-                        Button("Choose…") { keyImporter = true }
+                    Button { keyImporter = true } label: {
+                        HStack {
+                            Text(form.privateKeyURL?.lastPathComponent ?? "No key selected")
+                                .foregroundStyle(form.privateKeyURL == nil ? .secondary : .primary)
+                            Spacer()
+                            Text("Choose…").foregroundStyle(.tint)
+                        }
+                        .contentShape(Rectangle())
                     }
-                    SecureField("Passphrase (if any)", text: $form.passphrase)
+                    .buttonStyle(.plain)
+                    SecureField("Passphrase (optional)", text: $form.passphrase)
                 }
             }
 
@@ -62,7 +85,7 @@ struct ConnectionFormView: View {
                 }
             } footer: {
                 if case .success(let fp) = form.testState {
-                    Text("Host key: \(fp)")
+                    Text(fp)
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)

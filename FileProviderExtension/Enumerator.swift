@@ -1,7 +1,7 @@
 import FileProvider
 import MoorCore
 
-typealias ClientFactory = @Sendable (UUID) async throws -> (SFTPClientCitadel, ServerConnection)
+typealias ClientFactory = @Sendable (UUID) async throws -> (any RemoteFileClient, ServerConnection)
 typealias ConnectionsLookup = @Sendable () -> [ServerConnection]
 
 /// Enumerates the Moor root (list of servers) or a specific directory on a

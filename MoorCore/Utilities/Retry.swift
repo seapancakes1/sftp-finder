@@ -39,6 +39,10 @@ public enum Retry {
     public static func isTransient(_ error: Error) -> Bool {
         if error is HostKeyMismatchError { return false }
         if error is CancellationError { return false }
+        // Curl errors: classify by numeric code rather than string parsing.
+        if let ftp = error as? FTPError {
+            return ftp.isTransientCurlError
+        }
         let description = String(describing: error).lowercased()
         if description.contains("authentication") || description.contains("auth-fail") ||
             description.contains("wrong passphrase") || description.contains("permission denied") {

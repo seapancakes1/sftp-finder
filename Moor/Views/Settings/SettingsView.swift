@@ -42,7 +42,8 @@ private struct GeneralSettingsView: View {
                     .foregroundStyle(.secondary)
             } footer: {
                 if !showMenuBarIcon && !showDockIcon {
-                    Text("⚠︎ With both off, Moor won't appear anywhere. Reopen from Spotlight to get back to Settings.")
+                    Label("With both off, Moor has no icon. Open it again from Spotlight to return to Settings.",
+                          systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
@@ -66,7 +67,7 @@ private struct GeneralSettingsView: View {
                             .font(.caption)
                     }
                 }
-                Text("Fixes stale folders, ghost connections, or a missing app icon in the sidebar by unregistering and re-registering the Moor domain.")
+                Text("Use this if Moor's folders in Finder look stale, show the wrong icon, or fail to refresh.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -87,7 +88,7 @@ private struct NotificationSettingsView: View {
                 Toggle("Upload failed", isOn: binding(\.uploadFailed))
                 Toggle("Large transfer complete (over 100 MB)", isOn: binding(\.largeTransferComplete))
             } footer: {
-                Text("Moor asks permission the first time a notification fires.")
+                Text("Moor will ask for notification permission the first time it needs it.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -166,7 +167,7 @@ private struct TrustedHostsView: View {
 
     private func displayName(for host: KnownHost) -> String {
         if let connection = list.connections.first(where: { $0.id == host.connectionID }) {
-            return "\(connection.nickname) — \(host.host):\(String(host.port))"
+            return "\(connection.nickname) (\(host.host):\(String(host.port)))"
         }
         return "\(host.host):\(String(host.port))"
     }

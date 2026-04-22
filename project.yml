@@ -13,6 +13,8 @@ packages:
   Citadel:
     url: https://github.com/orlandos-nl/Citadel
     from: "0.12.1"
+  CLibcurl:
+    path: Vendor/CLibcurl
 
 settings:
   base:
@@ -116,10 +118,10 @@ targets:
           NSExtensionFileProviderDocumentGroup: group.3VB6MP29FK.co.later.Moor
           NSExtensionFileProviderActions:
             - NSExtensionFileProviderActionIdentifier: co.later.Moor.showInApp
-              NSExtensionFileProviderActionName: Show in Moor
+              NSExtensionFileProviderActionName: Open Moor
               NSExtensionFileProviderActionActivationRule: TRUEPREDICATE
             - NSExtensionFileProviderActionIdentifier: co.later.Moor.refresh
-              NSExtensionFileProviderActionName: Refresh from Server
+              NSExtensionFileProviderActionName: ↻ Refresh from Server
               NSExtensionFileProviderActionActivationRule: TRUEPREDICATE
     entitlements:
       path: FileProviderExtension/FileProviderExtension.entitlements
@@ -152,6 +154,8 @@ targets:
     dependencies:
       - package: Citadel
         product: Citadel
+      - package: CLibcurl
+        product: CLibcurl
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: co.later.MoorCore

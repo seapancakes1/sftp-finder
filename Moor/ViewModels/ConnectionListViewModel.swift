@@ -126,12 +126,10 @@ final class ConnectionListViewModel: ObservableObject {
         statuses[connection.id] = .connecting
         do {
             let credentials = try vault.resolve(for: connection)
-            let result = try await SFTPClientCitadel.testConnection(
-                connectionID: connection.id,
-                host: connection.host,
-                port: connection.port,
-                username: connection.username,
-                credentials: credentials
+            let result = try await RemoteFileClientFactory.testConnection(
+                connection: connection,
+                credentials: credentials,
+                knownHosts: knownHosts
             )
             statuses[connection.id] = .connected(since: Date())
             await notifications.post(.connectionEstablished(nickname: connection.nickname))
@@ -146,8 +144,6 @@ final class ConnectionListViewModel: ObservableObject {
             return .failure(message: message)
         }
     }
-
-    func openOnboardingGuide() { showOnboarding = true }
 
     /// Full-reset Finder state: unregisters and re-registers the Moor domain so
     /// any stale server folders Finder is caching get wiped. Use when Finder

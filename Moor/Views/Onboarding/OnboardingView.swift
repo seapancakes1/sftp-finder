@@ -16,7 +16,7 @@ struct OnboardingView: View {
             Text("Moor")
                 .font(.title.bold())
 
-            Text("Mount SFTP and FTP servers in Finder like local folders.")
+            Text("Mount FTP and SFTP servers in Finder like local folders.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -25,7 +25,7 @@ struct OnboardingView: View {
 
             FinderSidebarTip()
 
-            Button("Add Your First Server") {
+            Button("Add Connection") {
                 dismiss()
                 onGetStarted()
             }
@@ -92,7 +92,7 @@ private struct SFTPExplainer: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("SFTP, in plain English").font(.headline)
-            Text("SFTP (Secure File Transfer Protocol) is how you copy files back and forth to a server over an encrypted connection — the same kind of connection SSH uses. Hosting providers, VPSes, and shared hosting accounts almost always offer it.")
+            Text("SFTP (Secure File Transfer Protocol) is how you copy files back and forth to a server over an encrypted connection, the same kind SSH uses. Hosting providers, VPSes, and shared hosting accounts almost always offer it.")
             Text("If you've been given a host (like ") +
             Text("sftp.example.com").font(.system(.body, design: .monospaced)) +
             Text("), a username, and either a password or a \".pem\" / \".ssh\" key file, that's an SFTP account.")

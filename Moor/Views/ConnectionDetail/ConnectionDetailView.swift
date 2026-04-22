@@ -40,7 +40,7 @@ struct ConnectionDetailView: View {
                 Button("Refresh") {
                     Task { await list.refreshFinder(connection) }
                 }
-                .help("Ask Finder to re-list the remote directory")
+                .help("Reload this folder in Finder")
                 Button("Reveal in Finder") {
                     Task { await list.revealInFinder(connection) }
                 }
@@ -60,7 +60,7 @@ struct ConnectionDetailView: View {
                 Task { try? await list.remove(id: connection.id) }
             }
         } message: {
-            Text("This removes the saved connection and its keychain entries. The remote server isn't touched.")
+            Text("This removes the saved connection and its password. Files on the server are untouched.")
         }
         .hostKeyMismatchAlert($mismatchInfo) {
             await acceptNewHostKey()
@@ -108,15 +108,11 @@ struct ConnectionDetailView: View {
 
     private func runTest() async {
         testState = .testing
-        guard connection.networkProtocol == .sftp else {
-            testState = .failure(message: "Only SFTP testing is implemented right now.")
-            return
-        }
         switch await list.testAndTrackConnection(connection) {
         case .success(let fingerprint): testState = .success(fingerprint: fingerprint)
         case .failure(let message): testState = .failure(message: message)
         case .hostKeyMismatch(let expected, let actualDisplay):
-            testState = .failure(message: "The server's identity has changed — review before trusting.")
+            testState = .failure(message: "The server's identity has changed. Review before trusting.")
             mismatchInfo = .init(expected: expected, actualDisplay: actualDisplay)
         }
     }

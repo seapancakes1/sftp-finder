@@ -8,11 +8,11 @@ import MoorCore
 /// domain: the domain root lists server subfolders (named with each
 /// connection's nickname), and drilling into one routes SFTP ops to that
 /// server's pooled client.
-final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
+final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, NSFileProviderCustomAction {
     let domain: NSFileProviderDomain
     private let vault = CredentialVault()
     private let cachedConnections = OSAllocatedUnfairLock<[ServerConnection]>(initialState: [])
-    private let clientsByServer = OSAllocatedUnfairLock<[UUID: SFTPClientCitadel]>(initialState: [:])
+    private let clientsByServer = OSAllocatedUnfairLock<[UUID: any RemoteFileClient]>(initialState: [:])
 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
@@ -58,7 +58,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         connections().first(where: { $0.id == serverID })
     }
 
-    private func client(for serverID: UUID) async throws -> (SFTPClientCitadel, ServerConnection) {
+    private func client(for serverID: UUID) async throws -> (any RemoteFileClient, ServerConnection) {
         let existing = clientsByServer.withLock { $0[serverID] }
 
         reloadConnections()
@@ -85,13 +85,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             }
         }
         let creds = try vault.resolve(for: connection)
-        let client = SFTPClientCitadel(
-            connectionID: connection.id,
-            host: connection.host,
-            port: connection.port,
-            username: connection.username,
-            credentials: creds
-        )
+        let client = try RemoteFileClientFactory.make(connection: connection, credentials: creds)
         try await client.connect()
         clientsByServer.withLock { $0[serverID] = client }
         return (client, connection)

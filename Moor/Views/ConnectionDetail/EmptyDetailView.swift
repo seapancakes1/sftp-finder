@@ -10,11 +10,11 @@ struct EmptyDetailView: View {
                 .foregroundStyle(.tertiary)
             Text("Drop anchor on a remote server")
                 .font(.title2)
-            Text("Mount SFTP and FTP servers in Finder like local folders.")
+            Text("Mount FTP and SFTP servers in Finder like local folders.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-            Button("Add Your First Server") {
+            Button("Add Connection") {
                 viewModel.addConnectionRequested = true
             }
             .keyboardShortcut(.defaultAction)

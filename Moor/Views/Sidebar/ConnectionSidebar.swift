@@ -6,22 +6,21 @@ struct ConnectionSidebar: View {
     @Binding var selection: UUID?
 
     var body: some View {
-        Group {
-            if list.connections.isEmpty {
-                SidebarEmptyState()
-            } else {
-                List(selection: $selection) {
-                    Section("Connections") {
-                        ForEach(list.connections) { connection in
-                            ConnectionRow(
-                                connection: connection,
-                                status: list.status(for: connection)
-                            )
-                            .tag(connection.id)
-                        }
-                    }
+        List(selection: $selection) {
+            Section("Connections") {
+                ForEach(list.connections) { connection in
+                    ConnectionRow(
+                        connection: connection,
+                        status: list.status(for: connection)
+                    )
+                    .tag(connection.id)
                 }
-                .listStyle(.sidebar)
+            }
+        }
+        .listStyle(.sidebar)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if list.connections.isEmpty {
+                SidebarEmptyHints()
             }
         }
         .toolbar {
@@ -34,6 +33,56 @@ struct ConnectionSidebar: View {
                 .help("Add Connection (⌘N)")
             }
         }
+    }
+}
+
+private struct SidebarEmptyHints: View {
+    @State private var showFinderTip = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                KeyCap("⌘")
+                KeyCap("N")
+                Text("Add a server")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Divider()
+            Button("Not seeing Moor in Finder?") { showFinderTip = true }
+                .buttonStyle(.link)
+                .font(.caption)
+                .popover(isPresented: $showFinderTip, arrowEdge: .trailing) {
+                    FinderSidebarTip()
+                        .padding(14)
+                        .frame(width: 280)
+                }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct KeyCap: View {
+    let label: String
+
+    init(_ label: String) { self.label = label }
+
+    var body: some View {
+        Text(label)
+            .font(.system(size: 11, weight: .medium, design: .rounded))
+            .foregroundStyle(.secondary)
+            .frame(minWidth: 18, minHeight: 18)
+            .padding(.horizontal, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(Color.secondary.opacity(0.12))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .strokeBorder(Color.secondary.opacity(0.25), lineWidth: 0.5)
+            )
     }
 }
 
@@ -51,39 +100,5 @@ private struct ConnectionRow: View {
                     .foregroundStyle(.secondary)
             }
         }
-    }
-}
-
-private struct SidebarEmptyState: View {
-    @EnvironmentObject private var list: ConnectionListViewModel
-    @State private var showFinderTip = false
-
-    var body: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "externaldrive.badge.wifi")
-                .font(.largeTitle)
-                .foregroundStyle(.secondary)
-            Text("No connections yet")
-                .font(.headline)
-            Text("Add a server to see it in Finder.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            HStack(spacing: 12) {
-                Button("Open Guide") { list.openOnboardingGuide() }
-                    .buttonStyle(.link)
-                    .font(.caption)
-                Button("Don't see Moor in Finder?") { showFinderTip = true }
-                    .buttonStyle(.link)
-                    .font(.caption)
-                    .popover(isPresented: $showFinderTip, arrowEdge: .bottom) {
-                        FinderSidebarTip()
-                            .padding(14)
-                            .frame(width: 280)
-                    }
-            }
-        }
-        .padding()
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

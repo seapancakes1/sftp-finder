@@ -18,7 +18,7 @@ public struct RemoteFile: Hashable, Sendable {
     }
 }
 
-public protocol SFTPClient: Sendable {
+public protocol RemoteFileClient: Sendable {
     func connect() async throws
     func disconnect() async
 

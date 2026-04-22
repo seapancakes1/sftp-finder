@@ -15,7 +15,7 @@ struct MoorApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("Moor", id: "main") {
+        Window("Moor", id: "main") {
             ContentView()
                 .environmentObject(list)
                 .frame(minWidth: 720, minHeight: 440)

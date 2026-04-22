@@ -44,7 +44,7 @@
 				<key>NSExtensionFileProviderActionIdentifier</key>
 				<string>co.later.Moor.showInApp</string>
 				<key>NSExtensionFileProviderActionName</key>
-				<string>Show in Moor</string>
+				<string>Open Moor</string>
 			</dict>
 			<dict>
 				<key>NSExtensionFileProviderActionActivationRule</key>
@@ -52,7 +52,7 @@
 				<key>NSExtensionFileProviderActionIdentifier</key>
 				<string>co.later.Moor.refresh</string>
 				<key>NSExtensionFileProviderActionName</key>
-				<string>Refresh from Server</string>
+				<string>↻ Refresh from Server</string>
 			</dict>
 		</array>
 		<key>NSExtensionFileProviderDocumentGroup</key>

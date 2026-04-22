@@ -73,6 +73,16 @@ final class ConnectionFormModel: ObservableObject {
         if let path = parsed.path { defaultRemotePath = path }
     }
 
+    /// Called when the protocol picker changes. If the current port matches
+    /// any protocol's default, update it to the new protocol's default —
+    /// otherwise leave the user's custom value alone.
+    func syncDefaultPortOnProtocolChange() {
+        let knownDefaults = NetworkProtocol.allCases.map { $0.defaultPort }
+        if let p = Int(portText), knownDefaults.contains(p) {
+            portText = String(networkProtocol.defaultPort)
+        }
+    }
+
     var resolvedPort: Int {
         Int(portText).flatMap { $0 > 0 && $0 < 65536 ? $0 : nil } ?? networkProtocol.defaultPort
     }
@@ -120,23 +130,27 @@ final class ConnectionFormModel: ObservableObject {
 
     func testConnection() async {
         testState = .testing
-        guard networkProtocol == .sftp else {
-            testState = .failure(message: "FTP/FTPS testing isn't implemented yet — Phase 2 ships SFTP only.")
-            return
-        }
         do {
-            let result = try await SFTPClientCitadel.testConnection(
-                connectionID: connectionID,
+            let probe = ServerConnection(
+                id: connectionID,
+                nickname: nickname,
+                networkProtocol: networkProtocol,
                 host: host.trimmingCharacters(in: .whitespaces),
                 port: resolvedPort,
                 username: username.trimmingCharacters(in: .whitespaces),
-                credentials: resolvedCredentials()
+                authentication: .password(keychainReference: connectionID.uuidString),
+                defaultRemotePath: nil
+            )
+            let result = try await RemoteFileClientFactory.testConnection(
+                connection: probe,
+                credentials: resolvedCredentials(),
+                knownHosts: knownHosts
             )
             let fp = result.fingerprint?.display ?? "Connected (no fingerprint)"
             testState = .success(fingerprint: fp)
         } catch let mismatch as HostKeyMismatchError {
             hostKeyMismatch = mismatch
-            testState = .failure(message: "The server's identity changed — review before trusting.")
+            testState = .failure(message: "The server's identity changed. Review before trusting.")
         } catch {
             testState = .failure(message: HumanErrorFormatter.describe(error))
         }

@@ -23,7 +23,7 @@ public struct ConnectionTestResult: Sendable, Equatable {
     public let trustedOnFirstUse: Bool
 }
 
-public actor SFTPClientCitadel: SFTPClient {
+public actor SFTPClientCitadel: RemoteFileClient {
     private let connectionID: UUID
     private let host: String
     private let port: Int

@@ -15,11 +15,12 @@ Native macOS SFTP/FTP app with Finder integration via File Provider Extension.
 
 ## Project State
 
-- **Current phase:** Phase 5 (Hardening) complete — host key verification with TOFU + mismatch alert, known-hosts store in shared Keychain, Trusted Hosts settings tab, retry with exponential backoff, transient-only retry filtering (auth/mismatch/DNS never retry), pooled client eviction on transient connection errors, Finder sidebar icon fix via `CFBundleIcons>CFBundlePrimaryIcon>CFBundleSymbolName`, README with architecture/build/test/notarization. 45 MoorCore tests pass. v1 feature-complete; awaiting distribution-workflow work (Developer ID cert, notarization run).
+- **Current phase:** Phase 6 (FTP + FTPS) complete — `SFTPClient` protocol renamed to `RemoteFileClient`; `RemoteFileClientFactory` is the single dispatch point from `NetworkProtocol` to a concrete client; libcurl-backed `FTPClientCurl` actor covers FTP and FTPS with port-based TLS mode (990 → implicit, else → explicit AUTH TLS); private-key auth gated to SFTP in the form; curl error codes mapped to `NSFileProviderError` by numeric `CURLcode`. 60 MoorCore tests pass (15 new: 10 `FTPListParserTests`, 5 `RemoteFileClientFactoryTests`). End-to-end docker smoke testing still TODO (see plan at `~/.claude/plans/`). Previous Phase 5: host-key TOFU, known-hosts store, retry with exponential backoff, pooled client eviction.
 - **App name:** Moor
 - **Team ID:** 3VB6MP29FK
 - **Min macOS target:** 14.0 Sonoma (bumped from 13.0 Ventura — Citadel 0.12.1 requires 14.0)
-- **SFTP library:** Citadel 0.12.1 (to be wired in Phase 2)
+- **SFTP library:** Citadel 0.12.1
+- **FTP/FTPS library:** libcurl via local SPM package at `Vendor/CLibcurl/` — currently a `systemLibrary` target against `/usr/lib/libcurl.4.dylib` + a C shim providing typed `curl_easy_setopt` wrappers. Swift can't call libcurl's variadic setopt directly. TODO to swap to vendored xcframework (e.g. `greatfire/curl-apple`) for CVE / TLS-backend / ABI stability — one-file change in `Vendor/CLibcurl/Package.swift`; Swift wrappers in `MoorCore/Services/Curl/` don't care where libcurl comes from.
 - **Project generator:** xcodegen — source of truth is `project.yml`; run `xcodegen generate` after editing. `Moor.xcodeproj` is gitignored.
 
 ## Session Protocol
