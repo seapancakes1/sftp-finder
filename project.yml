@@ -9,6 +9,11 @@ options:
   groupSortPosition: top
   generateEmptyDirectories: true
 
+packages:
+  Citadel:
+    url: https://github.com/orlandos-nl/Citadel
+    from: "0.12.1"
+
 settings:
   base:
     DEVELOPMENT_TEAM: 3VB6MP29FK
@@ -113,6 +118,9 @@ targets:
     platform: macOS
     sources:
       - path: MoorCore
+    dependencies:
+      - package: Citadel
+        product: Citadel
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: co.later.MoorCore

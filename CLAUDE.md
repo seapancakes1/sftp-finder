@@ -15,7 +15,7 @@ Native macOS SFTP/FTP app with Finder integration via File Provider Extension.
 
 ## Project State
 
-- **Current phase:** Phase 1 (Foundation) — scaffolding complete, build verification pending
+- **Current phase:** Phase 2 (Connection Management) complete — add/edit/delete/test via Citadel, App-Group persistence, Keychain-backed credentials. Phase 3 (File Provider Core) pending.
 - **App name:** Moor
 - **Team ID:** 3VB6MP29FK
 - **Min macOS target:** 14.0 Sonoma (bumped from 13.0 Ventura — Citadel 0.12.1 requires 14.0)

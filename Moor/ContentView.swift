@@ -2,7 +2,7 @@ import SwiftUI
 import MoorCore
 
 struct ContentView: View {
-    @EnvironmentObject private var viewModel: ConnectionListViewModel
+    @EnvironmentObject private var list: ConnectionListViewModel
     @State private var selection: UUID?
 
     var body: some View {
@@ -11,26 +11,21 @@ struct ContentView: View {
                 .navigationSplitViewColumnWidth(min: 200, ideal: 240)
         } detail: {
             if let selectedID = selection,
-               let connection = viewModel.connections.first(where: { $0.id == selectedID }) {
-                ConnectionDetailPlaceholder(connection: connection)
+               let connection = list.connections.first(where: { $0.id == selectedID }) {
+                ConnectionDetailView(connection: connection)
             } else {
                 EmptyDetailView()
             }
         }
         .navigationTitle("Moor")
-    }
-}
-
-struct ConnectionDetailPlaceholder: View {
-    let connection: ServerConnection
-
-    var body: some View {
-        VStack(spacing: 12) {
-            Text(connection.nickname).font(.title2)
-            Text("\(connection.networkProtocol.displayName)://\(connection.host):\(connection.port)")
-                .font(.callout)
-                .foregroundStyle(.secondary)
+        .task { await list.refresh() }
+        .sheet(isPresented: $list.addConnectionRequested) {
+            AddConnectionSheet()
+                .environmentObject(list)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .sheet(item: $list.editingConnection) { connection in
+            EditConnectionSheet(connection: connection)
+                .environmentObject(list)
+        }
     }
 }
