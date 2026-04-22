@@ -7,6 +7,7 @@ struct MoorApp: App {
     @StateObject private var list = ConnectionListViewModel()
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @AppStorage("moor.hasSeenOnboarding") private var hasSeenOnboarding: Bool = false
+    @AppStorage("moor.showMenuBarIcon") private var showMenuBarIcon: Bool = true
 
     init() {
         // Activation policy is applied in AppDelegate.applicationDidFinishLaunching
@@ -52,7 +53,9 @@ struct MoorApp: App {
                 .environmentObject(list)
         }
 
-        MenuBarExtra("Moor", systemImage: "sailboat.fill") {
+        // isInserted binding lets the user toggle the menu bar extra at
+        // runtime from Settings — no app relaunch required.
+        MenuBarExtra("Moor", systemImage: "sailboat.fill", isInserted: $showMenuBarIcon) {
             MenuBarContent(list: list, openMainWindow: openMainWindow)
         }
         .menuBarExtraStyle(.window)
