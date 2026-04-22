@@ -107,7 +107,7 @@ targets:
         # Finder Sidebar Icon" documentation).
         CFBundleIcons:
           CFBundlePrimaryIcon:
-            CFBundleSymbolName: sailboat.fill
+            CFBundleSymbolName: sailboat
             CFBundleIconFile: AppIcon
         NSExtension:
           NSExtensionPointIdentifier: com.apple.fileprovider-nonui

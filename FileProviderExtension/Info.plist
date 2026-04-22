@@ -19,7 +19,7 @@
 			<key>CFBundleIconFile</key>
 			<string>AppIcon</string>
 			<key>CFBundleSymbolName</key>
-			<string>sailboat.fill</string>
+			<string>sailboat</string>
 		</dict>
 	</dict>
 	<key>CFBundleIdentifier</key>
