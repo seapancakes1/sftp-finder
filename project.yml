@@ -21,7 +21,11 @@ settings:
     MACOSX_DEPLOYMENT_TARGET: "14.0"
     ENABLE_HARDENED_RUNTIME: YES
     CODE_SIGN_STYLE: Automatic
-    SWIFT_STRICT_CONCURRENCY: complete
+    # SWIFT_STRICT_CONCURRENCY defaults to `minimal`. We leave it there because
+    # the File Provider Obj-C API has unannotated @escaping callbacks that trip
+    # `complete` mode throughout the extension (see FileProviderExtension.swift).
+    # Revisit alongside a Swift 6 migration once Apple ships proper Sendable
+    # annotations for FileProvider.
     CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER: YES
     GCC_TREAT_WARNINGS_AS_ERRORS: NO
     SWIFT_TREAT_WARNINGS_AS_ERRORS: NO

@@ -36,10 +36,14 @@ struct ConnectionDetailView: View {
                 Button("Delete", role: .destructive) { showDeleteConfirm = true }
                     .keyboardShortcut(.delete, modifiers: .command)
                 Spacer()
-                Button("Reveal in Finder") { revealInFinder() }
-                    .keyboardShortcut("r", modifiers: .command)
-                    .disabled(true)
-                    .help("Available after Phase 3 (File Provider)")
+                Button("Refresh") {
+                    Task { await list.refreshFinder(connection) }
+                }
+                .help("Ask Finder to re-list the remote directory")
+                Button("Reveal in Finder") {
+                    Task { await list.revealInFinder(connection) }
+                }
+                .keyboardShortcut("r", modifiers: .command)
             }
 
             Spacer()
@@ -118,7 +122,4 @@ struct ConnectionDetailView: View {
         }
     }
 
-    private func revealInFinder() {
-        // TODO(Phase 3): NSFileProviderManager.getUserVisibleURL(...) once the domain is registered.
-    }
 }
