@@ -2,28 +2,57 @@ import SwiftUI
 import MoorCore
 
 struct SettingsView: View {
+    @EnvironmentObject private var list: ConnectionListViewModel
+
     var body: some View {
         TabView {
             GeneralSettingsView()
                 .tabItem { Label("General", systemImage: "gearshape") }
-                .frame(width: 440, height: 200)
+                .frame(width: 460, height: 300)
 
             NotificationSettingsView()
                 .tabItem { Label("Notifications", systemImage: "bell") }
-                .frame(width: 440, height: 260)
+                .frame(width: 460, height: 260)
         }
         .padding(20)
     }
 }
 
 private struct GeneralSettingsView: View {
+    @EnvironmentObject private var list: ConnectionListViewModel
     @AppStorage("moor.showDockIcon") private var showDockIcon: Bool = true
+    @State private var isResetting = false
+    @State private var resetDidComplete = false
 
     var body: some View {
         Form {
             Section {
                 Toggle("Show in the Dock", isOn: $showDockIcon)
                 Text("Turn off to run Moor as a menu bar app only. Takes effect on next launch.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Finder") {
+                HStack {
+                    Button("Reset Finder Registration") {
+                        Task {
+                            isResetting = true
+                            await list.resetFinderRegistration()
+                            isResetting = false
+                            resetDidComplete = true
+                        }
+                    }
+                    .disabled(isResetting)
+                    if isResetting { ProgressView().controlSize(.small) }
+                    if resetDidComplete {
+                        Label("Done", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                            .font(.caption)
+                            .transition(.opacity)
+                    }
+                }
+                Text("Fixes stale folders, ghost connections, or a missing app icon in the sidebar by unregistering and re-registering the Moor domain.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

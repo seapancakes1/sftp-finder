@@ -47,7 +47,10 @@ struct MoorApp: App {
             }
         }
 
-        Settings { SettingsView() }
+        Settings {
+            SettingsView()
+                .environmentObject(list)
+        }
 
         MenuBarExtra("Moor", systemImage: "sailboat.fill") {
             MenuBarContent(list: list, openMainWindow: openMainWindow)

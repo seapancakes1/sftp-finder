@@ -56,6 +56,7 @@ private struct ConnectionRow: View {
 
 private struct SidebarEmptyState: View {
     @EnvironmentObject private var list: ConnectionListViewModel
+    @State private var showFinderTip = false
 
     var body: some View {
         VStack(spacing: 10) {
@@ -68,9 +69,19 @@ private struct SidebarEmptyState: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-            Button("Open Guide") { list.openOnboardingGuide() }
-                .buttonStyle(.link)
-                .font(.caption)
+            HStack(spacing: 12) {
+                Button("Open Guide") { list.openOnboardingGuide() }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                Button("Don't see Moor in Finder?") { showFinderTip = true }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                    .popover(isPresented: $showFinderTip, arrowEdge: .bottom) {
+                        FinderSidebarTip()
+                            .padding(14)
+                            .frame(width: 280)
+                    }
+            }
         }
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)

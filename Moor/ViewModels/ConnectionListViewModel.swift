@@ -131,6 +131,18 @@ final class ConnectionListViewModel: ObservableObject {
 
     func openOnboardingGuide() { showOnboarding = true }
 
+    /// Full-reset Finder state: unregisters and re-registers the Moor domain so
+    /// any stale server folders Finder is caching get wiped. Use when Finder
+    /// shows ghosts of deleted connections or when the app icon isn't picked
+    /// up after a rebuild.
+    func resetFinderRegistration() async {
+        do {
+            try await domains.resetMoorRegistration()
+        } catch {
+            MoorLog.app.error("Reset Finder failed: \(String(describing: error), privacy: .public)")
+        }
+    }
+
     // MARK: - Domain bootstrap
 
     private var didBootstrap = false

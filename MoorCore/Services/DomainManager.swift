@@ -81,6 +81,25 @@ public struct DomainManager: Sendable {
         }
     }
 
+    /// Fully unregisters the Moor domain and registers it again. Used to wipe
+    /// stale File Provider replication state when Finder is showing cached
+    /// items that no longer correspond to saved connections, or when the app
+    /// icon needs to be re-cached by LaunchServices.
+    public func resetMoorRegistration() async throws {
+        let existing = (try? await domains()) ?? []
+        for domain in existing where domain.identifier == Self.moorDomainIdentifier {
+            MoorLog.app.info("Reset: removing Moor domain to clear cached state")
+            try? await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                NSFileProviderManager.remove(domain) { error in
+                    if let error { cont.resume(throwing: error) } else { cont.resume() }
+                }
+            }
+        }
+        try await ensureMoorDomainRegistered()
+        await signalMoorRootRefresh()
+        MoorLog.app.info("Reset: Moor domain re-registered")
+    }
+
     private func addDomain(_ domain: NSFileProviderDomain) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             NSFileProviderManager.add(domain) { error in
