@@ -2,29 +2,23 @@ import XCTest
 @testable import MoorCore
 
 final class ConnectionStoreTests: XCTestCase {
-    private var suiteName: String!
-    private var defaults: UserDefaults!
+    private var service: String!
 
     override func setUp() {
         super.setUp()
-        suiteName = "moor.tests.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suiteName)
+        service = "co.later.Moor.tests.\(UUID().uuidString)"
     }
 
-    override func tearDown() {
-        defaults.removePersistentDomain(forName: suiteName)
-        defaults = nil
-        suiteName = nil
-        super.tearDown()
+    private func makeStore() -> ConnectionStore {
+        ConnectionStore(keychain: KeychainStore(service: service, accessGroup: nil))
     }
 
     func testEmptyWhenNothingSaved() throws {
-        let store = ConnectionStore(defaults: defaults)
-        XCTAssertEqual(try store.load(), [])
+        XCTAssertEqual(try makeStore().load(), [])
     }
 
     func testRoundTrip() throws {
-        let store = ConnectionStore(defaults: defaults)
+        let store = makeStore()
         let connection = ServerConnection(
             nickname: "Prod",
             networkProtocol: .sftp,
@@ -43,7 +37,7 @@ final class ConnectionStoreTests: XCTestCase {
     }
 
     func testOverwriteReplacesList() throws {
-        let store = ConnectionStore(defaults: defaults)
+        let store = makeStore()
         let a = ServerConnection(nickname: "A", networkProtocol: .sftp, host: "a", username: "u",
                                  authentication: .password(keychainReference: "r"))
         let b = ServerConnection(nickname: "B", networkProtocol: .sftp, host: "b", username: "u",
@@ -51,5 +45,16 @@ final class ConnectionStoreTests: XCTestCase {
         try store.save([a])
         try store.save([b])
         XCTAssertEqual(try store.load().map(\.nickname), ["B"])
+    }
+
+    func testSecondStoreInstanceSeesFirstsWrite() throws {
+        // The cross-process contract: both app and extension see the same data.
+        let a = makeStore()
+        let connection = ServerConnection(nickname: "Shared", networkProtocol: .sftp, host: "h", username: "u",
+                                          authentication: .password(keychainReference: "r"))
+        try a.save([connection])
+
+        let b = ConnectionStore(keychain: KeychainStore(service: service, accessGroup: nil))
+        XCTAssertEqual(try b.load().map(\.nickname), ["Shared"])
     }
 }

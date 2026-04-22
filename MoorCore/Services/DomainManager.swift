@@ -1,50 +1,60 @@
 import Foundation
 import FileProvider
 
-/// Registers and deregisters `NSFileProviderDomain` objects so saved connections
-/// appear in Finder automatically. Domain identifier == connection UUID string,
-/// which the File Provider extension uses to look the connection back up.
+/// Manages a single "Moor" umbrella NSFileProviderDomain under which every
+/// saved connection appears as a virtual subfolder. Keeps the user's Finder
+/// sidebar at one entry regardless of how many servers are saved.
 public struct DomainManager: Sendable {
+    public static let moorDomainIdentifier = NSFileProviderDomainIdentifier(rawValue: "moor-root")
+    public static let moorDomainDisplayName = "Moor"
+
     public init() {}
 
-    public func register(_ connection: ServerConnection) async throws {
-        let domain = Self.domain(for: connection)
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            NSFileProviderManager.add(domain) { error in
-                if let error { cont.resume(throwing: error) } else { cont.resume() }
-            }
-        }
-    }
-
-    public func updateDisplayName(for connection: ServerConnection) async throws {
-        // NSFileProviderDomain has no public "update" — remove + re-add is the
-        // documented approach when display name changes.
-        try? await unregister(id: connection.id)
-        try await register(connection)
-    }
-
-    public func unregister(id: UUID) async throws {
-        let identifier = NSFileProviderDomainIdentifier(id.uuidString)
+    /// Registers the umbrella domain if it isn't already. Safe to call on every
+    /// launch and after any connection-list change.
+    public func ensureMoorDomainRegistered() async throws {
         let existing = try await domains()
-        guard let match = existing.first(where: { $0.identifier == identifier }) else { return }
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            NSFileProviderManager.remove(match) { error in
-                if let error { cont.resume(throwing: error) } else { cont.resume() }
-            }
+        if existing.contains(where: { $0.identifier == Self.moorDomainIdentifier }) { return }
+        let domain = NSFileProviderDomain(
+            identifier: Self.moorDomainIdentifier,
+            displayName: Self.moorDomainDisplayName
+        )
+        try await addDomain(domain)
+    }
+
+    /// Tell Finder to re-enumerate the Moor root — used when the user adds /
+    /// renames / removes a connection so the server list refreshes.
+    public func signalMoorRootRefresh() async {
+        guard let manager = await moorManager() else { return }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            manager.signalEnumerator(for: .rootContainer) { _ in cont.resume() }
         }
     }
 
-    /// Calls NSFileProviderManager.signalEnumerator to tell Finder a directory
-    /// has changed. The enumerator then re-lists the remote.
-    public func signalRefresh(for id: UUID, container: NSFileProviderItemIdentifier = .rootContainer) async {
-        guard let manager = await manager(for: id) else { return }
+    /// Signal re-enumeration of a specific server's subfolder.
+    public func signalServerRefresh(for connectionID: UUID) async {
+        guard let manager = await moorManager() else { return }
+        let container = ItemLocation.serverRoot(serverID: connectionID).identifier
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             manager.signalEnumerator(for: container) { _ in cont.resume() }
         }
     }
 
-    public func userVisibleURL(for id: UUID) async throws -> URL? {
-        guard let manager = await manager(for: id) else { return nil }
+    /// User-visible URL of a specific server's subfolder (the path Reveal in
+    /// Finder should jump to). Returns the Moor root URL if the server is
+    /// unknown — a graceful fallback.
+    public func userVisibleURL(for connectionID: UUID) async throws -> URL? {
+        guard let manager = await moorManager() else { return nil }
+        let container = ItemLocation.serverRoot(serverID: connectionID).identifier
+        do {
+            return try await manager.getUserVisibleURL(for: container)
+        } catch {
+            return try? await manager.getUserVisibleURL(for: .rootContainer)
+        }
+    }
+
+    public func moorRootURL() async throws -> URL? {
+        guard let manager = await moorManager() else { return nil }
         return try await manager.getUserVisibleURL(for: .rootContainer)
     }
 
@@ -56,22 +66,34 @@ public struct DomainManager: Sendable {
         }
     }
 
-    /// NSFileProviderDomain/Manager aren't Sendable, so we keep them local to the
-    /// call site rather than returning them across async boundaries.
-    private func manager(for id: UUID) async -> NSFileProviderManager? {
-        let identifier = NSFileProviderDomainIdentifier(id.uuidString)
-        return await withCheckedContinuation { (cont: CheckedContinuation<NSFileProviderManager?, Never>) in
-            NSFileProviderManager.getDomainsWithCompletionHandler { domains, _ in
-                let match = domains.first(where: { $0.identifier == identifier })
-                cont.resume(returning: match.flatMap(NSFileProviderManager.init(for:)))
+    /// Removes any domain registered by this app that isn't the Moor umbrella
+    /// (historical per-connection domains, or the umbrella registered under a
+    /// different identifier). Called at app launch.
+    public func removeLegacyDomains() async {
+        let existing = (try? await domains()) ?? []
+        for domain in existing where domain.identifier != Self.moorDomainIdentifier {
+            MoorLog.app.info("Removing legacy per-connection domain \(domain.identifier.rawValue, privacy: .public)")
+            try? await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                NSFileProviderManager.remove(domain) { error in
+                    if let error { cont.resume(throwing: error) } else { cont.resume() }
+                }
             }
         }
     }
 
-    static func domain(for connection: ServerConnection) -> NSFileProviderDomain {
-        NSFileProviderDomain(
-            identifier: NSFileProviderDomainIdentifier(connection.id.uuidString),
-            displayName: connection.nickname
-        )
+    private func addDomain(_ domain: NSFileProviderDomain) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            NSFileProviderManager.add(domain) { error in
+                if let error { cont.resume(throwing: error) } else { cont.resume() }
+            }
+        }
+    }
+
+    private func moorManager() async -> NSFileProviderManager? {
+        let existing = (try? await domains()) ?? []
+        guard let domain = existing.first(where: { $0.identifier == Self.moorDomainIdentifier }) else {
+            return nil
+        }
+        return NSFileProviderManager(for: domain)
     }
 }

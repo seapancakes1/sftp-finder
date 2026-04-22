@@ -24,19 +24,15 @@ final class ConnectionListViewModel: ObservableObject {
     }
 
     convenience init() {
-        // App Group failure indicates a misconfigured build; fail loudly so it surfaces in dev.
-        let store: ConnectionStore
-        do {
-            store = try ConnectionStore()
-        } catch {
-            MoorLog.app.error("ConnectionStore init failed: \(String(describing: error), privacy: .public) — falling back to standard defaults")
-            store = ConnectionStore(defaults: .standard)
-        }
+        // ConnectionStore lives in the shared Keychain access group — same
+        // cross-process channel credentials already flow through.
+        let store = (try? ConnectionStore()) ?? ConnectionStore(keychain: KeychainStore())
         self.init(manager: PersistentConnectionManager(store: store))
     }
 
     func refresh() async {
         connections = await manager.list()
+        await bootstrapDomainsOnce()
     }
 
     func add(_ connection: ServerConnection, password: String?, passphrase: String?) async throws {
@@ -47,13 +43,9 @@ final class ConnectionListViewModel: ObservableObject {
             try vault.setPassphrase(passphrase, for: connection.id)
         }
         try await manager.add(connection)
-        // Register the domain so the connection appears in Finder. Failures are
-        // non-fatal — the connection is saved, user can retry via "Reveal".
-        do {
-            try await domains.register(connection)
-        } catch {
-            MoorLog.app.error("Domain register failed for \(connection.id, privacy: .public): \(String(describing: error), privacy: .public)")
-        }
+        // A single umbrella domain hosts all servers — just prod Finder to
+        // re-list the root so the new server folder appears.
+        await domains.signalMoorRootRefresh()
         await refresh()
     }
 
@@ -65,13 +57,17 @@ final class ConnectionListViewModel: ObservableObject {
             try vault.setPassphrase(passphrase, for: connection.id)
         }
         try await manager.update(connection)
-        try? await domains.updateDisplayName(for: connection)
+        // Nickname changes affect the server folder's display name. Signal
+        // both the root (in case the alphabetical order shifts) and the
+        // server subfolder itself.
+        await domains.signalMoorRootRefresh()
+        await domains.signalServerRefresh(for: connection.id)
         await refresh()
     }
 
     func remove(id: UUID) async throws {
-        try? await domains.unregister(id: id)
         try await manager.remove(id: id)
+        await domains.signalMoorRootRefresh()
         await refresh()
     }
 
@@ -81,13 +77,37 @@ final class ConnectionListViewModel: ObservableObject {
                 MoorLog.app.error("No user-visible URL for \(connection.id, privacy: .public)")
                 return
             }
-            _ = await MainActor.run { NSWorkspace.shared.open(url) }
+            // activateFileViewerSelecting brings Finder to the front AND
+            // selects the target — the documented Reveal-in-Finder behaviour.
+            await MainActor.run {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
         } catch {
             MoorLog.app.error("Reveal failed: \(String(describing: error), privacy: .public)")
         }
     }
 
     func refreshFinder(_ connection: ServerConnection) async {
-        await domains.signalRefresh(for: connection.id)
+        await domains.signalServerRefresh(for: connection.id)
+    }
+
+    // MARK: - Domain bootstrap
+
+    private var didBootstrap = false
+
+    /// One-time at first refresh: remove stale per-connection domains left
+    /// over from the pre-umbrella-domain architecture, then ensure the
+    /// "Moor" umbrella domain is registered.
+    private func bootstrapDomainsOnce() async {
+        guard !didBootstrap else { return }
+        didBootstrap = true
+        await domains.removeLegacyDomains()
+        do {
+            try await domains.ensureMoorDomainRegistered()
+            MoorLog.app.info("Moor umbrella domain registered")
+            await domains.signalMoorRootRefresh()
+        } catch {
+            MoorLog.app.error("Failed to register Moor domain: \(String(describing: error), privacy: .public)")
+        }
     }
 }

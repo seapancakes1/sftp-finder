@@ -2,9 +2,10 @@ import FileProvider
 import UniformTypeIdentifiers
 import MoorCore
 
-/// Minimal NSFileProviderItem for Phase 3. Exposes the properties Finder actually
-/// cares about on macOS; `contentType` in particular is mandatory or items
-/// silently fail to appear in the window.
+/// Minimal NSFileProviderItem for Phase 3. Exposes the properties Finder cares
+/// about on macOS. `contentType` is mandatory or items silently fail to appear.
+/// `itemVersion` is also required by fileproviderd — missing it force-kills
+/// the extension.
 final class MoorFileProviderItem: NSObject, NSFileProviderItem {
     let itemIdentifier: NSFileProviderItemIdentifier
     let parentItemIdentifier: NSFileProviderItemIdentifier
@@ -13,6 +14,20 @@ final class MoorFileProviderItem: NSObject, NSFileProviderItem {
     let documentSize: NSNumber?
     let contentModificationDate: Date?
     let capabilities: NSFileProviderItemCapabilities
+    private let versionSeed: Data
+
+    var itemVersion: NSFileProviderItemVersion {
+        let contentBytes: Data = {
+            if let modDate = contentModificationDate {
+                var value = modDate.timeIntervalSince1970.bitPattern
+                return withUnsafeBytes(of: &value) { Data($0) }
+            }
+            return versionSeed
+        }()
+        let metaSource = "\(itemIdentifier.rawValue)|\(filename)|\(documentSize?.int64Value ?? 0)"
+        let metaBytes = Data(metaSource.utf8)
+        return NSFileProviderItemVersion(contentVersion: contentBytes, metadataVersion: metaBytes)
+    }
 
     init(
         itemIdentifier: NSFileProviderItemIdentifier,
@@ -42,15 +57,37 @@ final class MoorFileProviderItem: NSObject, NSFileProviderItem {
         }
         self.documentSize = size.map { NSNumber(value: $0) }
         self.contentModificationDate = modificationDate
+        self.versionSeed = Data([0])
         super.init()
     }
 
+    init(
+        itemIdentifier: NSFileProviderItemIdentifier,
+        parentItemIdentifier: NSFileProviderItemIdentifier,
+        filename: String,
+        contentType: UTType,
+        capabilities: NSFileProviderItemCapabilities,
+        versionSeed: String
+    ) {
+        self.itemIdentifier = itemIdentifier
+        self.parentItemIdentifier = parentItemIdentifier
+        self.filename = filename
+        self.contentType = contentType
+        self.capabilities = capabilities
+        self.documentSize = nil
+        self.contentModificationDate = nil
+        self.versionSeed = Data(versionSeed.utf8)
+        super.init()
+    }
+
+    /// Item for a real remote file/folder hosted on a specific server.
     static func forRemote(
         _ remote: RemoteFile,
+        serverID: UUID,
         parent: NSFileProviderItemIdentifier
     ) -> MoorFileProviderItem {
         MoorFileProviderItem(
-            itemIdentifier: RemotePath.identifier(for: remote.path),
+            itemIdentifier: ItemLocation.file(serverID: serverID, path: remote.path).identifier,
             parentItemIdentifier: parent,
             filename: remote.name,
             isDirectory: remote.isDirectory,
@@ -59,15 +96,31 @@ final class MoorFileProviderItem: NSObject, NSFileProviderItem {
         )
     }
 
-    static func rootContainer(displayName: String) -> MoorFileProviderItem {
-        let item = MoorFileProviderItem(
+    /// The Moor domain root. Not user-renamable / non-deletable.
+    static func moorRoot(displayName: String) -> MoorFileProviderItem {
+        MoorFileProviderItem(
             itemIdentifier: .rootContainer,
             parentItemIdentifier: .rootContainer,
             filename: displayName,
-            isDirectory: true,
-            size: nil,
-            modificationDate: nil
+            contentType: .folder,
+            capabilities: [.allowsContentEnumerating, .allowsReading],
+            versionSeed: "moor-root"
         )
-        return item
+    }
+
+    /// A virtual folder representing a single saved connection. Contents of
+    /// this folder come from SFTP listing the connection's default remote path.
+    static func serverFolder(for connection: ServerConnection) -> MoorFileProviderItem {
+        MoorFileProviderItem(
+            itemIdentifier: ItemLocation.serverRoot(serverID: connection.id).identifier,
+            parentItemIdentifier: .rootContainer,
+            filename: connection.nickname,
+            contentType: .folder,
+            capabilities: [
+                .allowsReading, .allowsWriting, .allowsAddingSubItems,
+                .allowsContentEnumerating
+            ],
+            versionSeed: "server:\(connection.id.uuidString):\(connection.nickname)"
+        )
     }
 }

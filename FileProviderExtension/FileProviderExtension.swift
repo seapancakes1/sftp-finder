@@ -1,102 +1,135 @@
 import FileProvider
 import UniformTypeIdentifiers
+import os
 import MoorCore
 
-/// The replicated extension instance. One instance per NSFileProviderDomain,
-/// which maps 1:1 to a saved ServerConnection (domain.identifier == UUID string).
+/// The single Moor File Provider extension. Hosts all saved servers under one
+/// domain: the domain root lists server subfolders (named with each
+/// connection's nickname), and drilling into one routes SFTP ops to that
+/// server's pooled client.
 final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     let domain: NSFileProviderDomain
-    private let setupError: Error?
-    private let connection: ServerConnection?
-    private let credentials: ResolvedCredentials?
-    private let sftpClient: SFTPClientCitadel?
-    private let rootPath: String
+    private let vault = CredentialVault()
+    private let cachedConnections = OSAllocatedUnfairLock<[ServerConnection]>(initialState: [])
+    private let clientsByServer = OSAllocatedUnfairLock<[UUID: SFTPClientCitadel]>(initialState: [:])
 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
-        MoorLog.fileProvider.info("init(domain: \(domain.identifier.rawValue, privacy: .public))")
-
-        // Resolve the connection + credentials from the App Group + Keychain.
-        // The main app is the source of truth; we only read here.
-        do {
-            guard let uuid = UUID(uuidString: domain.identifier.rawValue) else {
-                throw NSFileProviderError(.noSuchItem)
-            }
-            let store = try ConnectionStore()
-            guard let connection = try store.load().first(where: { $0.id == uuid }) else {
-                throw NSFileProviderError(.noSuchItem)
-            }
-            let vault = CredentialVault()
-            let creds = try vault.resolve(for: connection)
-            self.connection = connection
-            self.credentials = creds
-            self.rootPath = connection.defaultRemotePath.map { RemotePath.normalize($0) } ?? RemotePath.rootPath
-            self.sftpClient = SFTPClientCitadel(
-                host: connection.host,
-                port: connection.port,
-                username: connection.username,
-                credentials: creds
-            )
-            self.setupError = nil
-        } catch {
-            MoorLog.fileProvider.error("Extension setup failed: \(String(describing: error), privacy: .public)")
-            self.connection = nil
-            self.credentials = nil
-            self.sftpClient = nil
-            self.rootPath = RemotePath.rootPath
-            self.setupError = error
-        }
-
         super.init()
+        MoorLog.fileProvider.info("init(domain: \(domain.identifier.rawValue, privacy: .public))")
+        reloadConnections()
     }
 
     func invalidate() {
         MoorLog.fileProvider.info("invalidate()")
-        if let client = sftpClient {
-            Task { await client.disconnect() }
+        let snapshot = clientsByServer.withLock { map in
+            let values = Array(map.values)
+            map.removeAll()
+            return values
+        }
+        Task {
+            for client in snapshot { await client.disconnect() }
         }
     }
 
-    // MARK: - Required
+    // MARK: - Connection bookkeeping
+
+    /// Reloads the connection list from the shared Keychain store. Called at
+    /// init and again before any op that depends on the current list (so
+    /// additions/removals in the main app surface without a full extension
+    /// respawn).
+    private func reloadConnections() {
+        do {
+            let store = try ConnectionStore()
+            let connections = try store.load()
+            cachedConnections.withLock { $0 = connections }
+            MoorLog.fileProvider.info("reloadConnections: \(connections.count, privacy: .public) saved")
+        } catch {
+            MoorLog.fileProvider.error("reloadConnections failed: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    private func connections() -> [ServerConnection] {
+        cachedConnections.withLock { $0 }
+    }
+
+    private func connection(for serverID: UUID) -> ServerConnection? {
+        connections().first(where: { $0.id == serverID })
+    }
+
+    private func client(for serverID: UUID) async throws -> (SFTPClientCitadel, ServerConnection) {
+        let existing = clientsByServer.withLock { $0[serverID] }
+
+        reloadConnections()
+        guard let connection = connection(for: serverID) else {
+            throw NSFileProviderError(.noSuchItem)
+        }
+
+        if let existing {
+            try await existing.connect()
+            return (existing, connection)
+        }
+        let creds = try vault.resolve(for: connection)
+        let client = SFTPClientCitadel(
+            host: connection.host,
+            port: connection.port,
+            username: connection.username,
+            credentials: creds
+        )
+        try await client.connect()
+        clientsByServer.withLock { $0[serverID] = client }
+        return (client, connection)
+    }
+
+    private func rootPath(of connection: ServerConnection) -> String {
+        connection.defaultRemotePath.map(RemotePath.normalize) ?? RemotePath.rootPath
+    }
+
+    // MARK: - Required protocol methods
 
     func item(
         for identifier: NSFileProviderItemIdentifier,
         request: NSFileProviderRequest,
         completionHandler: @escaping (NSFileProviderItem?, Error?) -> Void
     ) -> Progress {
-        if let setupError { completionHandler(nil, FileProviderErrorMapper.map(setupError)); return Progress() }
-        let root = rootPath
-        let displayName = domain.displayName
-        let client = sftpClient
-        Task {
-            if identifier == .rootContainer || identifier == .workingSet {
-                completionHandler(MoorFileProviderItem.rootContainer(displayName: displayName), nil)
-                return
-            }
-            guard let client else {
-                completionHandler(nil, NSFileProviderError(.noSuchItem))
-                return
-            }
-            do {
-                try await client.connect()
-                let path = RemotePath.path(from: identifier, rootPath: root)
-                let parent = RemotePath.parent(of: path)
-                // We list the parent and match — cheaper than per-file getAttributes
-                // and avoids Citadel-specific stat calls from this Phase 3 cut.
-                let entries = try await client.listDirectory(at: parent)
-                guard let match = entries.first(where: { $0.name == RemotePath.filename(of: path) }) else {
-                    completionHandler(nil, NSFileProviderError(.noSuchItem))
-                    return
-                }
-                let parentIdentifier = parent == root
-                    ? NSFileProviderItemIdentifier.rootContainer
-                    : RemotePath.identifier(for: parent)
-                completionHandler(MoorFileProviderItem.forRemote(match, parent: parentIdentifier), nil)
-            } catch {
-                completionHandler(nil, FileProviderErrorMapper.map(error))
-            }
+        MoorLog.fileProvider.info("item(for: \(identifier.rawValue, privacy: .public))")
+        guard let location = ItemLocation.decode(identifier) else {
+            completionHandler(nil, NSFileProviderError(.noSuchItem))
+            return Progress()
         }
-        return Progress()
+
+        switch location {
+        case .moorRoot:
+            completionHandler(MoorFileProviderItem.moorRoot(displayName: DomainManager.moorDomainDisplayName), nil)
+            return Progress()
+
+        case .serverRoot(let serverID):
+            reloadConnections()
+            if let connection = connection(for: serverID) {
+                completionHandler(MoorFileProviderItem.serverFolder(for: connection), nil)
+            } else {
+                completionHandler(nil, NSFileProviderError(.noSuchItem))
+            }
+            return Progress()
+
+        case .file(let serverID, let path):
+            Task {
+                do {
+                    let (client, connection) = try await client(for: serverID)
+                    let parentPath = RemotePath.parent(of: path)
+                    let entries = try await client.listDirectory(at: parentPath)
+                    guard let match = entries.first(where: { $0.name == RemotePath.filename(of: path) }) else {
+                        completionHandler(nil, NSFileProviderError(.noSuchItem))
+                        return
+                    }
+                    let parentIdentifier = Self.parentIdentifier(for: path, serverID: serverID, rootPath: rootPath(of: connection))
+                    completionHandler(MoorFileProviderItem.forRemote(match, serverID: serverID, parent: parentIdentifier), nil)
+                } catch {
+                    completionHandler(nil, FileProviderErrorMapper.map(error))
+                }
+            }
+            return Progress()
+        }
     }
 
     func fetchContents(
@@ -105,19 +138,16 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         request: NSFileProviderRequest,
         completionHandler: @escaping (URL?, NSFileProviderItem?, Error?) -> Void
     ) -> Progress {
-        if let setupError { completionHandler(nil, nil, FileProviderErrorMapper.map(setupError)); return Progress() }
-        let root = rootPath
-        let client = sftpClient
+        MoorLog.fileProvider.info("fetchContents(for: \(itemIdentifier.rawValue, privacy: .public))")
+        guard case .file(let serverID, let path) = ItemLocation.decode(itemIdentifier) else {
+            completionHandler(nil, nil, NSFileProviderError(.noSuchItem))
+            return Progress()
+        }
         Task {
-            guard let client else {
-                completionHandler(nil, nil, NSFileProviderError(.noSuchItem))
-                return
-            }
             do {
-                try await client.connect()
-                let path = RemotePath.path(from: itemIdentifier, rootPath: root)
-                let parent = RemotePath.parent(of: path)
-                let entries = try await client.listDirectory(at: parent)
+                let (client, connection) = try await client(for: serverID)
+                let parentPath = RemotePath.parent(of: path)
+                let entries = try await client.listDirectory(at: parentPath)
                 guard let match = entries.first(where: { $0.name == RemotePath.filename(of: path) }) else {
                     completionHandler(nil, nil, NSFileProviderError(.noSuchItem))
                     return
@@ -126,11 +156,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                     .appendingPathComponent(UUID().uuidString)
                     .appendingPathExtension((path as NSString).pathExtension)
                 try await client.downloadFile(at: path, to: tempURL)
-                let parentIdentifier = parent == root
-                    ? NSFileProviderItemIdentifier.rootContainer
-                    : RemotePath.identifier(for: parent)
+                let parentIdentifier = Self.parentIdentifier(for: path, serverID: serverID, rootPath: rootPath(of: connection))
                 completionHandler(tempURL,
-                                  MoorFileProviderItem.forRemote(match, parent: parentIdentifier),
+                                  MoorFileProviderItem.forRemote(match, serverID: serverID, parent: parentIdentifier),
                                   nil)
             } catch {
                 completionHandler(nil, nil, FileProviderErrorMapper.map(error))
@@ -149,21 +177,26 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         request: NSFileProviderRequest,
         completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void
     ) -> Progress {
-        if let setupError { completionHandler(nil, [], false, FileProviderErrorMapper.map(setupError)); return Progress() }
-        let root = rootPath
-        let client = sftpClient
-        let template = itemTemplate
-        let parentID = itemTemplate.parentItemIdentifier
+        MoorLog.fileProvider.info("createItem parent=\(itemTemplate.parentItemIdentifier.rawValue, privacy: .public) filename=\(itemTemplate.filename, privacy: .public)")
+        guard let parentLocation = ItemLocation.decode(itemTemplate.parentItemIdentifier) else {
+            completionHandler(nil, [], false, NSFileProviderError(.noSuchItem))
+            return Progress()
+        }
+
+        // Can't create items directly in the Moor root — that's the server list.
+        // Users must pick a server to drop into.
+        guard let serverID = parentLocation.serverID else {
+            completionHandler(nil, [], false, NSFileProviderError(.cannotSynchronize))
+            return Progress()
+        }
+
         let filename = itemTemplate.filename
         let isDirectory = itemTemplate.contentType == .folder
+        let templateSize = (itemTemplate.documentSize ?? nil)?.int64Value
         Task {
-            guard let client else {
-                completionHandler(nil, [], false, NSFileProviderError(.noSuchItem))
-                return
-            }
             do {
-                try await client.connect()
-                let parentPath = RemotePath.path(from: parentID, rootPath: root)
+                let (client, connection) = try await client(for: serverID)
+                let parentPath = Self.parentPath(for: parentLocation, rootOf: connection)
                 let newPath = RemotePath.appending(filename, to: parentPath)
                 if isDirectory {
                     try await client.createDirectory(at: newPath)
@@ -175,11 +208,11 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                     try await client.uploadFile(at: url, to: newPath)
                 }
                 let created = MoorFileProviderItem(
-                    itemIdentifier: RemotePath.identifier(for: newPath),
-                    parentItemIdentifier: parentID,
+                    itemIdentifier: ItemLocation.file(serverID: serverID, path: newPath).identifier,
+                    parentItemIdentifier: itemTemplate.parentItemIdentifier,
                     filename: filename,
                     isDirectory: isDirectory,
-                    size: (template.documentSize ?? nil)?.int64Value,
+                    size: templateSize,
                     modificationDate: Date()
                 )
                 completionHandler(created, [], false, nil)
@@ -199,41 +232,37 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         request: NSFileProviderRequest,
         completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void
     ) -> Progress {
-        if let setupError { completionHandler(nil, [], false, FileProviderErrorMapper.map(setupError)); return Progress() }
-        let root = rootPath
-        let client = sftpClient
-        let originalID = item.itemIdentifier
-        let newParent = item.parentItemIdentifier
+        MoorLog.fileProvider.info("modifyItem id=\(item.itemIdentifier.rawValue, privacy: .public)")
+        guard case .file(let serverID, let oldPath) = ItemLocation.decode(item.itemIdentifier),
+              let parentLocation = ItemLocation.decode(item.parentItemIdentifier),
+              parentLocation.serverID == serverID else {
+            completionHandler(nil, [], false, NSFileProviderError(.noSuchItem))
+            return Progress()
+        }
+
         let newName = item.filename
         let isDirectory = item.contentType == .folder
+        let sizeHint = (item.documentSize ?? nil)?.int64Value
         Task {
-            guard let client else {
-                completionHandler(nil, [], false, NSFileProviderError(.noSuchItem))
-                return
-            }
             do {
-                try await client.connect()
-                let oldPath = RemotePath.path(from: originalID, rootPath: root)
-                let newParentPath = RemotePath.path(from: newParent, rootPath: root)
+                let (client, connection) = try await client(for: serverID)
+                let newParentPath = Self.parentPath(for: parentLocation, rootOf: connection)
                 let newPath = RemotePath.appending(newName, to: newParentPath)
 
-                // Rename/move if parent or filename changed.
                 let pathChanged = changedFields.contains(.parentItemIdentifier) || changedFields.contains(.filename)
                 if pathChanged && oldPath != newPath {
                     try await client.rename(from: oldPath, to: newPath)
                 }
-
-                // Re-upload contents on content change.
                 if changedFields.contains(.contents), let newContents {
                     try await client.uploadFile(at: newContents, to: newPath)
                 }
 
                 let modified = MoorFileProviderItem(
-                    itemIdentifier: RemotePath.identifier(for: newPath),
-                    parentItemIdentifier: newParent,
+                    itemIdentifier: ItemLocation.file(serverID: serverID, path: newPath).identifier,
+                    parentItemIdentifier: item.parentItemIdentifier,
                     filename: newName,
                     isDirectory: isDirectory,
-                    size: (item.documentSize ?? nil)?.int64Value,
+                    size: sizeHint,
                     modificationDate: Date()
                 )
                 completionHandler(modified, [], false, nil)
@@ -251,17 +280,14 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         request: NSFileProviderRequest,
         completionHandler: @escaping (Error?) -> Void
     ) -> Progress {
-        if let setupError { completionHandler(FileProviderErrorMapper.map(setupError)); return Progress() }
-        let root = rootPath
-        let client = sftpClient
+        MoorLog.fileProvider.info("deleteItem id=\(identifier.rawValue, privacy: .public)")
+        guard case .file(let serverID, let path) = ItemLocation.decode(identifier) else {
+            completionHandler(NSFileProviderError(.noSuchItem))
+            return Progress()
+        }
         Task {
-            guard let client else {
-                completionHandler(NSFileProviderError(.noSuchItem))
-                return
-            }
             do {
-                try await client.connect()
-                let path = RemotePath.path(from: identifier, rootPath: root)
+                let (client, _) = try await client(for: serverID)
                 try await client.remove(at: path)
                 completionHandler(nil)
             } catch {
@@ -277,24 +303,50 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         for containerItemIdentifier: NSFileProviderItemIdentifier,
         request: NSFileProviderRequest
     ) throws -> NSFileProviderEnumerator {
-        if let setupError { throw FileProviderErrorMapper.map(setupError) }
-        let root = rootPath
-        let client = sftpClient
-        let path: String
-        if containerItemIdentifier == .rootContainer || containerItemIdentifier == .workingSet {
-            path = root
-        } else {
-            path = RemotePath.path(from: containerItemIdentifier, rootPath: root)
+        reloadConnections()
+        let location = ItemLocation.decode(containerItemIdentifier) ?? .moorRoot
+        MoorLog.fileProvider.info("enumerator(\(containerItemIdentifier.rawValue, privacy: .public)) -> \(String(describing: location), privacy: .public)")
+
+        let connectFn: ClientFactory = { [weak self] serverID in
+            guard let self else { throw NSFileProviderError(.noSuchItem) }
+            return try await self.client(for: serverID)
         }
-        MoorLog.fileProvider.debug("enumerator(\(containerItemIdentifier.rawValue, privacy: .public)) -> \(path, privacy: .public)")
+        let lookupFn: ConnectionsLookup = { [weak self] in self?.connections() ?? [] }
         return MoorEnumerator(
             containerItemIdentifier: containerItemIdentifier,
-            remotePath: path,
-            connect: {
-                guard let client else { throw NSFileProviderError(.noSuchItem) }
-                try await client.connect()
-                return client
-            }
+            container: location,
+            connect: connectFn,
+            connections: lookupFn
         )
+    }
+
+    // MARK: - Helpers
+
+    /// Identifier of the parent of a given remote path. If the parent is the
+    /// server's configured root, returns the server-root identifier; otherwise
+    /// a nested file identifier.
+    private static func parentIdentifier(
+        for path: String,
+        serverID: UUID,
+        rootPath: String
+    ) -> NSFileProviderItemIdentifier {
+        let parent = RemotePath.parent(of: path)
+        if parent == rootPath {
+            return ItemLocation.serverRoot(serverID: serverID).identifier
+        }
+        return ItemLocation.file(serverID: serverID, path: parent).identifier
+    }
+
+    /// Maps an ItemLocation to the remote POSIX path that should be used when
+    /// creating/listing items *inside* that location.
+    private static func parentPath(for location: ItemLocation, rootOf connection: ServerConnection) -> String {
+        switch location {
+        case .moorRoot:
+            return connection.defaultRemotePath.map(RemotePath.normalize) ?? RemotePath.rootPath
+        case .serverRoot:
+            return connection.defaultRemotePath.map(RemotePath.normalize) ?? RemotePath.rootPath
+        case .file(_, let path):
+            return path
+        }
     }
 }
