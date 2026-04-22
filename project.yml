@@ -1,0 +1,154 @@
+name: Moor
+options:
+  bundleIdPrefix: co.later
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+  developmentLanguage: en
+  xcodeVersion: "15.0"
+  groupSortPosition: top
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    DEVELOPMENT_TEAM: 3VB6MP29FK
+    SWIFT_VERSION: "5.9"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    ENABLE_HARDENED_RUNTIME: YES
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_STRICT_CONCURRENCY: complete
+    CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER: YES
+    GCC_TREAT_WARNINGS_AS_ERRORS: NO
+    SWIFT_TREAT_WARNINGS_AS_ERRORS: NO
+
+targets:
+  Moor:
+    type: application
+    platform: macOS
+    sources:
+      - path: Moor
+        excludes:
+          - "Info.plist"
+          - "Moor.entitlements"
+    resources:
+      - path: Moor/Resources
+    info:
+      path: Moor/Info.plist
+      properties:
+        CFBundleDisplayName: Moor
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        LSMinimumSystemVersion: "14.0"
+        NSHumanReadableCopyright: "© 2026 Later."
+        NSSupportsAutomaticTermination: YES
+        NSSupportsSuddenTermination: YES
+    entitlements:
+      path: Moor/Moor.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.files.user-selected.read-write: true
+        com.apple.security.network.client: true
+        com.apple.security.application-groups:
+          - group.3VB6MP29FK.co.later.Moor
+        keychain-access-groups:
+          - 3VB6MP29FK.co.later.Moor.shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: co.later.Moor
+        CODE_SIGN_ENTITLEMENTS: Moor/Moor.entitlements
+        INFOPLIST_FILE: Moor/Info.plist
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/../Frameworks"
+    dependencies:
+      - target: MoorCore
+        embed: true
+      - target: FileProviderExtension
+        embed: true
+        codeSign: true
+
+  FileProviderExtension:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: FileProviderExtension
+        excludes:
+          - "Info.plist"
+          - "FileProviderExtension.entitlements"
+    info:
+      path: FileProviderExtension/Info.plist
+      properties:
+        CFBundleDisplayName: Moor File Provider
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.fileprovider-nonui
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).FileProviderExtension
+          NSExtensionFileProviderSupportsEnumeration: YES
+          NSExtensionFileProviderDocumentGroup: group.3VB6MP29FK.co.later.Moor
+    entitlements:
+      path: FileProviderExtension/FileProviderExtension.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.network.client: true
+        com.apple.security.application-groups:
+          - group.3VB6MP29FK.co.later.Moor
+        keychain-access-groups:
+          - 3VB6MP29FK.co.later.Moor.shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: co.later.Moor.FileProvider
+        CODE_SIGN_ENTITLEMENTS: FileProviderExtension/FileProviderExtension.entitlements
+        INFOPLIST_FILE: FileProviderExtension/Info.plist
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/../../../../Frameworks"
+    dependencies:
+      - target: MoorCore
+        embed: false
+
+  MoorCore:
+    type: framework
+    platform: macOS
+    sources:
+      - path: MoorCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: co.later.MoorCore
+        DEFINES_MODULE: YES
+        DYLIB_COMPATIBILITY_VERSION: "1"
+        DYLIB_CURRENT_VERSION: "1"
+        SKIP_INSTALL: YES
+        BUILD_LIBRARY_FOR_DISTRIBUTION: NO
+        GENERATE_INFOPLIST_FILE: YES
+        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "0.1.0"
+
+  MoorCoreTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/MoorCoreTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: co.later.MoorCoreTests
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: MoorCore
+
+schemes:
+  Moor:
+    build:
+      targets:
+        Moor: all
+        FileProviderExtension: all
+        MoorCore: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - MoorCoreTests
+    archive:
+      config: Release

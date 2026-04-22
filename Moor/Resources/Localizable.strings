@@ -1,0 +1,14 @@
+/* Main window */
+"moor.app.name" = "Moor";
+"moor.window.title" = "Moor";
+
+/* Sidebar */
+"moor.sidebar.section.connections" = "Connections";
+"moor.sidebar.empty.title" = "No connections yet";
+"moor.sidebar.empty.body" = "Add a server to see it in Finder.";
+"moor.sidebar.button.addConnection" = "Add Connection";
+
+/* Empty detail */
+"moor.detail.empty.title" = "Drop anchor on a remote server";
+"moor.detail.empty.body" = "Mount SFTP and FTP servers in Finder like local folders.";
+"moor.detail.empty.cta" = "Add Your First Server";

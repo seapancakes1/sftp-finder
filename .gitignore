@@ -1,0 +1,26 @@
+# Xcode
+build/
+DerivedData/
+*.xcuserstate
+*.xcuserdatad/
+xcuserdata/
+*.moved-aside
+*.perspectivev3
+
+# xcodegen generates this — source of truth is project.yml
+Moor.xcodeproj/
+
+# Swift Package Manager
+.swiftpm/
+.build/
+Packages/
+Package.pins
+Package.resolved
+
+# macOS
+.DS_Store
+
+# Secrets / local overrides
+*.p12
+*.mobileprovision
+*.env

@@ -1,0 +1,80 @@
+import Foundation
+import Security
+
+public enum KeychainError: Error, Equatable {
+    case itemNotFound
+    case duplicateItem
+    case unexpectedStatus(OSStatus)
+    case dataEncodingFailed
+}
+
+public struct KeychainStore: Sendable {
+    public let accessGroup: String?
+    public let service: String
+
+    public init(service: String = "co.later.Moor", accessGroup: String? = "3VB6MP29FK.co.later.Moor.shared") {
+        self.service = service
+        self.accessGroup = accessGroup
+    }
+
+    public func set(_ value: String, for account: String) throws {
+        guard let data = value.data(using: .utf8) else { throw KeychainError.dataEncodingFailed }
+        var query = baseQuery(account: account)
+        query[kSecValueData as String] = data
+
+        let status = SecItemAdd(query as CFDictionary, nil)
+        switch status {
+        case errSecSuccess:
+            return
+        case errSecDuplicateItem:
+            var update = baseQuery(account: account)
+            update.removeValue(forKey: kSecAttrAccessGroup as String)
+            let attributes: [String: Any] = [kSecValueData as String: data]
+            let updateStatus = SecItemUpdate(update as CFDictionary, attributes as CFDictionary)
+            guard updateStatus == errSecSuccess else { throw KeychainError.unexpectedStatus(updateStatus) }
+        default:
+            throw KeychainError.unexpectedStatus(status)
+        }
+    }
+
+    public func string(for account: String) throws -> String {
+        var query = baseQuery(account: account)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        switch status {
+        case errSecSuccess:
+            guard let data = result as? Data, let string = String(data: data, encoding: .utf8) else {
+                throw KeychainError.dataEncodingFailed
+            }
+            return string
+        case errSecItemNotFound:
+            throw KeychainError.itemNotFound
+        default:
+            throw KeychainError.unexpectedStatus(status)
+        }
+    }
+
+    public func remove(account: String) throws {
+        let query = baseQuery(account: account)
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw KeychainError.unexpectedStatus(status)
+        }
+    }
+
+    private func baseQuery(account: String) -> [String: Any] {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: false,
+        ]
+        if let accessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
+        return query
+    }
+}
