@@ -321,7 +321,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         completionHandler: @escaping (Error?) -> Void
     ) -> Progress {
         MoorLog.fileProvider.info("performAction \(actionIdentifier.rawValue, privacy: .public) on \(itemIdentifiers.count, privacy: .public) items")
-        if actionIdentifier.rawValue == "co.later.Moor.showInApp" {
+
+        switch actionIdentifier.rawValue {
+        case "co.later.Moor.showInApp":
             let serverID = itemIdentifiers.lazy.compactMap { ItemLocation.decode($0)?.serverID }.first
             var components = URLComponents()
             components.scheme = "moor"
@@ -330,16 +332,60 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                 components.queryItems = [URLQueryItem(name: "id", value: serverID.uuidString)]
             }
             if let url = components.url {
-                // Extensions can request URL opens from the host app through
-                // NSWorkspace.shared.open — the system routes it correctly even
-                // from a file-provider sandbox.
                 NSWorkspace.shared.open(url)
             }
             completionHandler(nil)
             return Progress()
+
+        case "co.later.Moor.refresh":
+            // Signal re-enumeration of every container the right-click hit.
+            // For a file/folder item we signal its parent; for server roots
+            // and the Moor root itself we signal that container.
+            let domain = self.domain
+            Task {
+                guard let manager = NSFileProviderManager(for: domain) else {
+                    completionHandler(NSFileProviderError(.noSuchItem))
+                    return
+                }
+                var containersToSignal: Set<NSFileProviderItemIdentifier> = []
+                for identifier in itemIdentifiers {
+                    containersToSignal.insert(Self.containerToRefresh(for: identifier))
+                }
+                for container in containersToSignal {
+                    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                        manager.signalEnumerator(for: container) { _ in cont.resume() }
+                    }
+                }
+                completionHandler(nil)
+            }
+            return Progress()
+
+        default:
+            completionHandler(NSFileProviderError(.cannotSynchronize))
+            return Progress()
         }
-        completionHandler(NSFileProviderError(.cannotSynchronize))
-        return Progress()
+    }
+
+    /// Maps an arbitrary item identifier to the enumerator container whose
+    /// re-enumeration would make that item "fresh". Folder-like items re-
+    /// enumerate themselves; leaf file items re-enumerate their parent.
+    private static func containerToRefresh(for identifier: NSFileProviderItemIdentifier) -> NSFileProviderItemIdentifier {
+        guard let location = ItemLocation.decode(identifier) else { return .rootContainer }
+        switch location {
+        case .moorRoot, .serverRoot:
+            return identifier
+        case .file(let serverID, let path):
+            // Heuristic: if the path looks like a directory (no extension),
+            // re-enumerate it directly; otherwise refresh its parent.
+            let looksLikeFile = !(path as NSString).pathExtension.isEmpty
+            if looksLikeFile {
+                let parent = RemotePath.parent(of: path)
+                return parent == RemotePath.rootPath
+                    ? ItemLocation.serverRoot(serverID: serverID).identifier
+                    : ItemLocation.file(serverID: serverID, path: parent).identifier
+            }
+            return identifier
+        }
     }
 
     // MARK: - Enumerator

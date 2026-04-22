@@ -40,6 +40,24 @@ public struct DomainManager: Sendable {
         }
     }
 
+    /// When a connection is deleted, we want its server folder to disappear
+    /// from Finder. The root re-enumeration does most of the work (the deleted
+    /// server isn't in the returned list), but macOS's diffing is sometimes
+    /// lazy and the stale folder lingers. This belt-and-braces call asks the
+    /// system to evict the cached item explicitly.
+    public func evictRemovedServer(connectionID: UUID) async {
+        guard let manager = await moorManager() else { return }
+        let serverIdentifier = ItemLocation.serverRoot(serverID: connectionID).identifier
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            manager.evictItem(identifier: serverIdentifier) { error in
+                if let error {
+                    MoorLog.app.info("evictItem(\(serverIdentifier.rawValue, privacy: .public)) returned \(String(describing: error), privacy: .public) — usually harmless if the item was never materialized")
+                }
+                cont.resume()
+            }
+        }
+    }
+
     /// User-visible URL of a specific server's subfolder (the path Reveal in
     /// Finder should jump to). Returns the Moor root URL if the server is
     /// unknown — a graceful fallback.

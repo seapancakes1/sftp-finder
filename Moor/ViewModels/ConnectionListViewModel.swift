@@ -71,6 +71,10 @@ final class ConnectionListViewModel: ObservableObject {
 
     func remove(id: UUID) async throws {
         try await manager.remove(id: id)
+        // Evict the server subfolder explicitly, then re-signal the root.
+        // The two together make the removal visible in Finder without the
+        // user having to hit Reset Finder Registration.
+        await domains.evictRemovedServer(connectionID: id)
         await domains.signalMoorRootRefresh()
         await refresh()
     }

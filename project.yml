@@ -118,6 +118,9 @@ targets:
             - NSExtensionFileProviderActionIdentifier: co.later.Moor.showInApp
               NSExtensionFileProviderActionName: Show in Moor
               NSExtensionFileProviderActionActivationRule: TRUEPREDICATE
+            - NSExtensionFileProviderActionIdentifier: co.later.Moor.refresh
+              NSExtensionFileProviderActionName: Refresh from Server
+              NSExtensionFileProviderActionActivationRule: TRUEPREDICATE
     entitlements:
       path: FileProviderExtension/FileProviderExtension.entitlements
       properties:

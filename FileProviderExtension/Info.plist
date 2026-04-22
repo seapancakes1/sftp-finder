@@ -46,6 +46,14 @@
 				<key>NSExtensionFileProviderActionName</key>
 				<string>Show in Moor</string>
 			</dict>
+			<dict>
+				<key>NSExtensionFileProviderActionActivationRule</key>
+				<string>TRUEPREDICATE</string>
+				<key>NSExtensionFileProviderActionIdentifier</key>
+				<string>co.later.Moor.refresh</string>
+				<key>NSExtensionFileProviderActionName</key>
+				<string>Refresh from Server</string>
+			</dict>
 		</array>
 		<key>NSExtensionFileProviderDocumentGroup</key>
 		<string>group.3VB6MP29FK.co.later.Moor</string>
