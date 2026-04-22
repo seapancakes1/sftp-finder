@@ -1,15 +1,40 @@
 import SwiftUI
+import AppKit
 import MoorCore
 
 @main
 struct MoorApp: App {
     @StateObject private var list = ConnectionListViewModel()
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @AppStorage("moor.hasSeenOnboarding") private var hasSeenOnboarding: Bool = false
+
+    init() {
+        // Activation policy is applied in AppDelegate.applicationDidFinishLaunching
+        // so it happens after the dock icon is placed; setting it here too
+        // early doesn't stick.
+    }
 
     var body: some Scene {
-        WindowGroup("Moor") {
+        WindowGroup("Moor", id: "main") {
             ContentView()
                 .environmentObject(list)
-                .frame(minWidth: 720, minHeight: 420)
+                .frame(minWidth: 720, minHeight: 440)
+                .task { await list.refresh() }
+                .onAppear {
+                    if !hasSeenOnboarding {
+                        list.showOnboarding = true
+                    }
+                }
+                .sheet(isPresented: $list.showOnboarding) {
+                    OnboardingView(onGetStarted: {
+                        hasSeenOnboarding = true
+                        list.addConnectionRequested = true
+                    })
+                    .onDisappear { hasSeenOnboarding = true }
+                }
+                .onOpenURL { url in
+                    handleIncomingURL(url)
+                }
         }
         .windowResizability(.contentMinSize)
         .commands {
@@ -17,22 +42,74 @@ struct MoorApp: App {
                 Button("New Connection") { list.addConnectionRequested = true }
                     .keyboardShortcut("n", modifiers: .command)
             }
+            CommandGroup(replacing: .help) {
+                Button("Show Welcome Guide") { list.showOnboarding = true }
+            }
         }
 
-        Settings {
-            SettingsView()
+        Settings { SettingsView() }
+
+        MenuBarExtra("Moor", systemImage: "sailboat.fill") {
+            MenuBarContent(list: list, openMainWindow: openMainWindow)
+        }
+        .menuBarExtraStyle(.window)
+    }
+
+    private func openMainWindow() {
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        if NSApp.windows.first(where: { $0.identifier?.rawValue == "main" && $0.isVisible }) == nil {
+            if let existing = NSApp.windows.first(where: { $0.identifier?.rawValue == "main" }) {
+                existing.makeKeyAndOrderFront(nil)
+            } else {
+                NSWorkspace.shared.open(URL(string: "moor://open")!)
+            }
+        }
+    }
+
+    /// Handles moor:// URL scheme activations. Currently supports:
+    ///   moor://open                     — just bring window to front
+    ///   moor://connection?id=<UUID>     — focus a specific connection
+    ///
+    /// Invoked by the File Provider extension's "Show in Moor" right-click
+    /// action, and available generally as a scheme for external launchers.
+    private func handleIncomingURL(_ url: URL) {
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        guard url.scheme == "moor" else { return }
+        if url.host == "connection",
+           let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let idValue = components.queryItems?.first(where: { $0.name == "id" })?.value,
+           let uuid = UUID(uuidString: idValue) {
+            // Select the connection once the list is loaded.
+            Task { @MainActor in
+                await list.refresh()
+                list.pendingSelection = uuid
+            }
         }
     }
 }
 
-struct SettingsView: View {
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Settings").font(.title3)
-            Text("Nothing here yet — Phase 4 will add preferences (notifications, default paths).")
-                .foregroundStyle(.secondary)
+/// Bridges AppKit lifecycle bits SwiftUI doesn't expose cleanly yet:
+/// - Dock reopen: when the user clicks the dock icon after closing the window,
+///   bring the main window back rather than quitting.
+/// - Dock icon toggle: reads the "Show in Dock" preference on launch.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let showDock = UserDefaults.standard.object(forKey: "moor.showDockIcon") as? Bool ?? true
+        NSApp.setActivationPolicy(showDock ? .regular : .accessory)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            for window in sender.windows where window.identifier?.rawValue == "main" {
+                window.makeKeyAndOrderFront(nil)
+                return true
+            }
         }
-        .padding(40)
-        .frame(minWidth: 360, minHeight: 160)
+        return true
+    }
+
+    /// Keep the app running in the menu bar after the main window closes.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
     }
 }

@@ -22,6 +22,17 @@
 	<string>1</string>
 	<key>NSExtension</key>
 	<dict>
+		<key>NSExtensionFileProviderActions</key>
+		<array>
+			<dict>
+				<key>NSExtensionFileProviderActionActivationRule</key>
+				<string>TRUEPREDICATE</string>
+				<key>NSExtensionFileProviderActionIdentifier</key>
+				<string>co.later.Moor.showInApp</string>
+				<key>NSExtensionFileProviderActionName</key>
+				<string>Show in Moor</string>
+			</dict>
+		</array>
 		<key>NSExtensionFileProviderDocumentGroup</key>
 		<string>group.3VB6MP29FK.co.later.Moor</string>
 		<key>NSExtensionFileProviderSupportsEnumeration</key>

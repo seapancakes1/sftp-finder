@@ -126,7 +126,7 @@ final class ConnectionFormModel: ObservableObject {
             let fp = result.fingerprint?.display ?? "Connected (no fingerprint)"
             testState = .success(fingerprint: fp)
         } catch {
-            testState = .failure(message: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+            testState = .failure(message: HumanErrorFormatter.describe(error))
         }
     }
 }

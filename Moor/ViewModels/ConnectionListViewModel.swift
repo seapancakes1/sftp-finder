@@ -8,10 +8,14 @@ final class ConnectionListViewModel: ObservableObject {
     @Published var connections: [ServerConnection] = []
     @Published var addConnectionRequested: Bool = false
     @Published var editingConnection: ServerConnection?
+    @Published var statuses: [UUID: ConnectionStatus] = [:]
+    @Published var showOnboarding: Bool = false
+    @Published var pendingSelection: UUID?
 
     let manager: ConnectionManager
     let vault: CredentialVault
     let domains: DomainManager
+    let notifications = NotificationService()
 
     init(
         manager: ConnectionManager,
@@ -90,6 +94,42 @@ final class ConnectionListViewModel: ObservableObject {
     func refreshFinder(_ connection: ServerConnection) async {
         await domains.signalServerRefresh(for: connection.id)
     }
+
+    func status(for connection: ServerConnection) -> ConnectionStatus {
+        statuses[connection.id] ?? .disconnected
+    }
+
+    /// Attempts a test connection and tracks status transitions so the UI can
+    /// pulse dots / surface notifications. Returns the fingerprint on success
+    /// or a human-readable error message on failure.
+    enum TestOutcome: Equatable {
+        case success(fingerprint: String)
+        case failure(message: String)
+    }
+
+    @discardableResult
+    func testAndTrackConnection(_ connection: ServerConnection) async -> TestOutcome {
+        statuses[connection.id] = .connecting
+        do {
+            let credentials = try vault.resolve(for: connection)
+            let result = try await SFTPClientCitadel.testConnection(
+                host: connection.host,
+                port: connection.port,
+                username: connection.username,
+                credentials: credentials
+            )
+            statuses[connection.id] = .connected(since: Date())
+            await notifications.post(.connectionEstablished(nickname: connection.nickname))
+            let fingerprint = result.fingerprint?.display ?? "Connected"
+            return .success(fingerprint: fingerprint)
+        } catch {
+            let message = HumanErrorFormatter.describe(error)
+            statuses[connection.id] = .failed(message: message)
+            return .failure(message: message)
+        }
+    }
+
+    func openOnboardingGuide() { showOnboarding = true }
 
     // MARK: - Domain bootstrap
 

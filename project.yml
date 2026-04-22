@@ -51,6 +51,10 @@ targets:
         NSHumanReadableCopyright: "© 2026 Later."
         NSSupportsAutomaticTermination: YES
         NSSupportsSuddenTermination: YES
+        CFBundleURLTypes:
+          - CFBundleURLName: co.later.Moor
+            CFBundleURLSchemes:
+              - moor
     entitlements:
       path: Moor/Moor.entitlements
       properties:
@@ -95,6 +99,10 @@ targets:
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).FileProviderExtension
           NSExtensionFileProviderSupportsEnumeration: YES
           NSExtensionFileProviderDocumentGroup: group.3VB6MP29FK.co.later.Moor
+          NSExtensionFileProviderActions:
+            - NSExtensionFileProviderActionIdentifier: co.later.Moor.showInApp
+              NSExtensionFileProviderActionName: Show in Moor
+              NSExtensionFileProviderActionActivationRule: TRUEPREDICATE
     entitlements:
       path: FileProviderExtension/FileProviderExtension.entitlements
       properties:

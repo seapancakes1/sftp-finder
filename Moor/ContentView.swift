@@ -19,6 +19,10 @@ struct ContentView: View {
         }
         .navigationTitle("Moor")
         .task { await list.refresh() }
+        .onReceive(list.$pendingSelection.compactMap { $0 }) { id in
+            selection = id
+            list.pendingSelection = nil
+        }
         .sheet(isPresented: $list.addConnectionRequested) {
             AddConnectionSheet()
                 .environmentObject(list)

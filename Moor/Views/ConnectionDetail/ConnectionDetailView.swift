@@ -104,21 +104,13 @@ struct ConnectionDetailView: View {
 
     private func runTest() async {
         testState = .testing
-        do {
-            let credentials = try list.vault.resolve(for: connection)
-            guard connection.networkProtocol == .sftp else {
-                testState = .failure(message: "Only SFTP testing is implemented in Phase 2.")
-                return
-            }
-            let result = try await SFTPClientCitadel.testConnection(
-                host: connection.host,
-                port: connection.port,
-                username: connection.username,
-                credentials: credentials
-            )
-            testState = .success(fingerprint: result.fingerprint?.display ?? "Connected")
-        } catch {
-            testState = .failure(message: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+        guard connection.networkProtocol == .sftp else {
+            testState = .failure(message: "Only SFTP testing is implemented right now.")
+            return
+        }
+        switch await list.testAndTrackConnection(connection) {
+        case .success(let fingerprint): testState = .success(fingerprint: fingerprint)
+        case .failure(let message): testState = .failure(message: message)
         }
     }
 

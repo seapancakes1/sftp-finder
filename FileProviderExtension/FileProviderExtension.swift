@@ -1,5 +1,6 @@
 import FileProvider
 import UniformTypeIdentifiers
+import AppKit
 import os
 import MoorCore
 
@@ -294,6 +295,35 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                 completionHandler(FileProviderErrorMapper.map(error))
             }
         }
+        return Progress()
+    }
+
+    // MARK: - Custom actions (Finder right-click menu)
+
+    func performAction(
+        identifier actionIdentifier: NSFileProviderExtensionActionIdentifier,
+        onItemsWithIdentifiers itemIdentifiers: [NSFileProviderItemIdentifier],
+        completionHandler: @escaping (Error?) -> Void
+    ) -> Progress {
+        MoorLog.fileProvider.info("performAction \(actionIdentifier.rawValue, privacy: .public) on \(itemIdentifiers.count, privacy: .public) items")
+        if actionIdentifier.rawValue == "co.later.Moor.showInApp" {
+            let serverID = itemIdentifiers.lazy.compactMap { ItemLocation.decode($0)?.serverID }.first
+            var components = URLComponents()
+            components.scheme = "moor"
+            components.host = "connection"
+            if let serverID {
+                components.queryItems = [URLQueryItem(name: "id", value: serverID.uuidString)]
+            }
+            if let url = components.url {
+                // Extensions can request URL opens from the host app through
+                // NSWorkspace.shared.open — the system routes it correctly even
+                // from a file-provider sandbox.
+                NSWorkspace.shared.open(url)
+            }
+            completionHandler(nil)
+            return Progress()
+        }
+        completionHandler(NSFileProviderError(.cannotSynchronize))
         return Progress()
     }
 
