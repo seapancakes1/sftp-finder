@@ -99,6 +99,16 @@ targets:
         CFBundleVersion: "1"
         CFBundleIconName: AppIcon
         CFBundleIconFile: AppIcon
+        # Finder's Locations sidebar specifically reads
+        # CFBundleIcons > CFBundlePrimaryIcon > CFBundleSymbolName for
+        # File Provider domain entries. Top-level icon keys drive
+        # LaunchServices/Dock/Get Info but NOT the sidebar (verified
+        # against Apple's FruitBasket sample and the "Setting the
+        # Finder Sidebar Icon" documentation).
+        CFBundleIcons:
+          CFBundlePrimaryIcon:
+            CFBundleSymbolName: sailboat.fill
+            CFBundleIconFile: AppIcon
         NSExtension:
           NSExtensionPointIdentifier: com.apple.fileprovider-nonui
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).FileProviderExtension
