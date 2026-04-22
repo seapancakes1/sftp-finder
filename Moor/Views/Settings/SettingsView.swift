@@ -24,6 +24,7 @@ struct SettingsView: View {
 
 private struct GeneralSettingsView: View {
     @EnvironmentObject private var list: ConnectionListViewModel
+    @AppStorage("moor.showMenuBarIcon") private var showMenuBarIcon: Bool = true
     @AppStorage("moor.showDockIcon") private var showDockIcon: Bool = true
     @State private var isResetting = false
     @State private var resetDidComplete = false
@@ -31,10 +32,20 @@ private struct GeneralSettingsView: View {
     var body: some View {
         Form {
             Section {
+                Toggle("Show in the menu bar", isOn: $showMenuBarIcon)
+                Text("The sailboat icon in the top-right menu bar. Takes effect immediately.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Toggle("Show in the Dock", isOn: $showDockIcon)
                 Text("Turn off to run Moor as a menu bar app only. Takes effect on next launch.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            } footer: {
+                if !showMenuBarIcon && !showDockIcon {
+                    Text("⚠︎ With both off, Moor won't appear anywhere. Reopen from Spotlight to get back to Settings.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
             }
 
             Section("Finder") {

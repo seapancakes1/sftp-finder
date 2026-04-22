@@ -35,6 +35,12 @@ struct MoorApp: App {
                 .onOpenURL { url in
                     handleIncomingURL(url)
                 }
+                .onAppear {
+                    // Connect the AppKit menu bar to the live view model once
+                    // the view hierarchy is up. Safe to call repeatedly;
+                    // controller re-subscribes cleanly.
+                    appDelegate.menuBar.bind(list: list, openMainWindow: openMainWindow)
+                }
         }
         .windowResizability(.contentMinSize)
         .commands {
@@ -51,11 +57,8 @@ struct MoorApp: App {
             SettingsView()
                 .environmentObject(list)
         }
-
-        MenuBarExtra("Moor", systemImage: "sailboat.fill") {
-            MenuBarContent(list: list, openMainWindow: openMainWindow)
-        }
-        .menuBarExtraStyle(.window)
+        // Menu bar is owned by AppDelegate.menuBar (AppKit NSStatusItem) so
+        // the "Show in the menu bar" toggle can add/remove the icon live.
     }
 
     private func openMainWindow() {
@@ -95,7 +98,13 @@ struct MoorApp: App {
 /// - Dock reopen: when the user clicks the dock icon after closing the window,
 ///   bring the main window back rather than quitting.
 /// - Dock icon toggle: reads the "Show in Dock" preference on launch.
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// AppKit-managed menu bar icon + menu. Lives on the delegate (not the
+    /// SwiftUI App) so it survives scene lifecycle and can create/destroy
+    /// the status item in response to the "Show in the menu bar" toggle.
+    let menuBar = MenuBarController()
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let showDock = UserDefaults.standard.object(forKey: "moor.showDockIcon") as? Bool ?? true
         NSApp.setActivationPolicy(showDock ? .regular : .accessory)
