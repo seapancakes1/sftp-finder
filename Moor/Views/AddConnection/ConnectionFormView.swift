@@ -96,6 +96,16 @@ struct ConnectionFormView: View {
                 form.privateKeyURL = url
             }
         }
+        .hostKeyMismatchAlert(
+            Binding(
+                get: {
+                    guard let mismatch = form.hostKeyMismatch else { return nil }
+                    return .init(expected: mismatch.expected, actualDisplay: mismatch.actual.display)
+                },
+                set: { if $0 == nil { form.hostKeyMismatch = nil } }
+            ),
+            onAccept: { await form.acceptHostKeyChange() }
+        )
     }
 
     @ViewBuilder

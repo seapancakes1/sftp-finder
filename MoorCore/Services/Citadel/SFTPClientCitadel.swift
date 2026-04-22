@@ -18,48 +18,69 @@ public enum SFTPError: LocalizedError, Equatable {
 public struct ConnectionTestResult: Sendable, Equatable {
     public let fingerprint: HostKeyFingerprint?
     public let serverBanner: String?
+    /// True when this connect was the first for this connection UUID and the
+    /// host key has just been persisted to the known-hosts store.
+    public let trustedOnFirstUse: Bool
 }
 
 public actor SFTPClientCitadel: SFTPClient {
+    private let connectionID: UUID
     private let host: String
     private let port: Int
     private let username: String
     private let resolvedCredentials: ResolvedCredentials
+    private let knownHosts: KnownHostStore
 
     private var sshClient: SSHClient?
     private var sftpClient: Citadel.SFTPClient?
     private var lastFingerprint: HostKeyFingerprint?
 
     public init(
+        connectionID: UUID,
         host: String,
         port: Int,
         username: String,
-        credentials: ResolvedCredentials
+        credentials: ResolvedCredentials,
+        knownHosts: KnownHostStore = KnownHostStore()
     ) {
+        self.connectionID = connectionID
         self.host = host
         self.port = port
         self.username = username
         self.resolvedCredentials = credentials
+        self.knownHosts = knownHosts
     }
 
     public var fingerprint: HostKeyFingerprint? { lastFingerprint }
 
+    /// Establishes the SSH + SFTP session. Applies our known-host policy:
+    /// - unknown host → TOFU-accept, persist on success
+    /// - matching host → accept
+    /// - mismatched host → throw HostKeyMismatchError (never auto-accept)
+    /// Retries transient network/timeout failures with exponential backoff; does
+    /// not retry auth failures or host-key mismatches.
     public func connect() async throws {
         if sshClient != nil { return }
-        let capture = HostKeyCaptureDelegate()
-        let auth = try SSHAuthBuilder.buildMethod(username: username, resolved: resolvedCredentials)
+        try await Retry.withExponentialBackoff(maxAttempts: 3, initialDelay: .seconds(1)) {
+            try await self.connectOnce()
+        }
+    }
 
+    private func connectOnce() async throws {
+        let validator = HostKeyValidator(store: knownHosts, connectionID: connectionID, host: host, port: port)
+        let auth = try SSHAuthBuilder.buildMethod(username: username, resolved: resolvedCredentials)
         let settings = SSHClientSettings(
             host: host,
             port: port,
             authenticationMethod: { auth },
-            hostKeyValidator: .custom(capture)
+            hostKeyValidator: .custom(validator)
         )
         let client = try await SSHClient.connect(to: settings)
         let sftp = try await client.openSFTP()
         self.sshClient = client
         self.sftpClient = sftp
-        self.lastFingerprint = capture.capturedKey?.moorFingerprint()
+        self.lastFingerprint = validator.capturedFingerprint
+        validator.persistIfNeeded()
         MoorLog.sftp.info("Connected to \(self.host, privacy: .public):\(self.port, privacy: .public)")
     }
 
@@ -74,18 +95,34 @@ public actor SFTPClientCitadel: SFTPClient {
         sshClient = nil
     }
 
-    /// Connects, captures the fingerprint, and disconnects. Used by the Test Connection button.
+    /// Connects, captures the fingerprint, and disconnects. Used by the Test
+    /// Connection button. Persists the host key on a first-time success so
+    /// later connects (from the extension or elsewhere) auto-verify.
     public static func testConnection(
+        connectionID: UUID,
         host: String,
         port: Int,
         username: String,
-        credentials: ResolvedCredentials
+        credentials: ResolvedCredentials,
+        knownHosts: KnownHostStore = KnownHostStore()
     ) async throws -> ConnectionTestResult {
-        let client = SFTPClientCitadel(host: host, port: port, username: username, credentials: credentials)
+        let priorHost = knownHosts.host(for: connectionID)
+        let client = SFTPClientCitadel(
+            connectionID: connectionID,
+            host: host,
+            port: port,
+            username: username,
+            credentials: credentials,
+            knownHosts: knownHosts
+        )
         try await client.connect()
         let fingerprint = await client.fingerprint
         await client.disconnect()
-        return ConnectionTestResult(fingerprint: fingerprint, serverBanner: nil)
+        return ConnectionTestResult(
+            fingerprint: fingerprint,
+            serverBanner: nil,
+            trustedOnFirstUse: priorHost == nil
+        )
     }
 
     public func listDirectory(at path: String) async throws -> [RemoteFile] {

@@ -7,6 +7,7 @@ struct ConnectionDetailView: View {
 
     @State private var showDeleteConfirm = false
     @State private var testState: ConnectionFormModel.TestState = .idle
+    @State private var mismatchInfo: HostKeyMismatchAlert.MismatchInfo?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -61,6 +62,9 @@ struct ConnectionDetailView: View {
         } message: {
             Text("This removes the saved connection and its keychain entries. The remote server isn't touched.")
         }
+        .hostKeyMismatchAlert($mismatchInfo) {
+            await acceptNewHostKey()
+        }
     }
 
     private var authLabel: String {
@@ -111,7 +115,18 @@ struct ConnectionDetailView: View {
         switch await list.testAndTrackConnection(connection) {
         case .success(let fingerprint): testState = .success(fingerprint: fingerprint)
         case .failure(let message): testState = .failure(message: message)
+        case .hostKeyMismatch(let expected, let actualDisplay):
+            testState = .failure(message: "The server's identity has changed — review before trusting.")
+            mismatchInfo = .init(expected: expected, actualDisplay: actualDisplay)
         }
     }
 
+    private func acceptNewHostKey() async {
+        testState = .testing
+        switch await list.acceptNewHostKey(for: connection) {
+        case .success(let fp): testState = .success(fingerprint: fp)
+        case .failure(let msg): testState = .failure(message: msg)
+        case .hostKeyMismatch: testState = .failure(message: "Host key still mismatches after retry.")
+        }
+    }
 }

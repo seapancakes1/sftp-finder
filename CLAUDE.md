@@ -15,7 +15,7 @@ Native macOS SFTP/FTP app with Finder integration via File Provider Extension.
 
 ## Project State
 
-- **Current phase:** Phase 4 (Polish) complete — menu bar extra, first-launch onboarding, per-connection status indicators, human-readable errors, four notification types with preferences, Settings scene, dual-mode (dock + menu bar) activation, "Show in Moor" Finder right-click action, `moor://` URL scheme. Phase 5 (Hardening) pending.
+- **Current phase:** Phase 5 (Hardening) complete — host key verification with TOFU + mismatch alert, known-hosts store in shared Keychain, Trusted Hosts settings tab, retry with exponential backoff, transient-only retry filtering (auth/mismatch/DNS never retry), pooled client eviction on transient connection errors, Finder sidebar icon fix via `CFBundleIcons>CFBundlePrimaryIcon>CFBundleSymbolName`, README with architecture/build/test/notarization. 45 MoorCore tests pass. v1 feature-complete; awaiting distribution-workflow work (Developer ID cert, notarization run).
 - **App name:** Moor
 - **Team ID:** 3VB6MP29FK
 - **Min macOS target:** 14.0 Sonoma (bumped from 13.0 Ventura — Citadel 0.12.1 requires 14.0)

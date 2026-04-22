@@ -8,11 +8,15 @@ struct SettingsView: View {
         TabView {
             GeneralSettingsView()
                 .tabItem { Label("General", systemImage: "gearshape") }
-                .frame(width: 460, height: 300)
+                .frame(width: 460, height: 320)
 
             NotificationSettingsView()
                 .tabItem { Label("Notifications", systemImage: "bell") }
                 .frame(width: 460, height: 260)
+
+            TrustedHostsView()
+                .tabItem { Label("Trusted Hosts", systemImage: "lock.shield") }
+                .frame(width: 520, height: 320)
         }
         .padding(20)
     }
@@ -49,7 +53,6 @@ private struct GeneralSettingsView: View {
                         Label("Done", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.green)
                             .font(.caption)
-                            .transition(.opacity)
                     }
                 }
                 Text("Fixes stale folders, ghost connections, or a missing app icon in the sidebar by unregistering and re-registering the Moor domain.")
@@ -89,5 +92,71 @@ private struct NotificationSettingsView: View {
                 store.save(prefs)
             }
         )
+    }
+}
+
+private struct TrustedHostsView: View {
+    @EnvironmentObject private var list: ConnectionListViewModel
+    @State private var hosts: [KnownHost] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Servers whose identity Moor has memorized. Removing a host forces re-verification on the next connect.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if hosts.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "lock.shield")
+                        .font(.title)
+                        .foregroundStyle(.tertiary)
+                    Text("No trusted hosts yet")
+                        .font(.headline)
+                    Text("Connect to a server (Test Connection) to record its host key here.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.vertical, 24)
+            } else {
+                Table(hosts) {
+                    TableColumn("Server") { host in
+                        Text(displayName(for: host))
+                    }
+                    TableColumn("Fingerprint") { host in
+                        Text(host.fingerprintSHA256)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                    }
+                    TableColumn("First trusted") { host in
+                        Text(host.firstSeen.formatted(date: .abbreviated, time: .omitted))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    TableColumn("") { host in
+                        Button("Forget") {
+                            try? list.knownHosts.forget(connectionID: host.connectionID)
+                            reload()
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(.red)
+                        .font(.caption)
+                    }
+                }
+            }
+        }
+        .onAppear(perform: reload)
+    }
+
+    private func reload() {
+        hosts = list.knownHosts.all().sorted { $0.host < $1.host }
+    }
+
+    private func displayName(for host: KnownHost) -> String {
+        if let connection = list.connections.first(where: { $0.id == host.connectionID }) {
+            return "\(connection.nickname) — \(host.host):\(String(host.port))"
+        }
+        return "\(host.host):\(String(host.port))"
     }
 }

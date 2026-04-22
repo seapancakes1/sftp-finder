@@ -105,6 +105,16 @@ final class ConnectionListViewModel: ObservableObject {
     enum TestOutcome: Equatable {
         case success(fingerprint: String)
         case failure(message: String)
+        case hostKeyMismatch(expected: KnownHost, actual: String)
+    }
+
+    let knownHosts = KnownHostStore()
+
+    /// Forgets the stored fingerprint for a connection. The next Test
+    /// Connection will TOFU-accept and persist whatever the server presents.
+    func acceptNewHostKey(for connection: ServerConnection) async -> TestOutcome {
+        try? knownHosts.forget(connectionID: connection.id)
+        return await testAndTrackConnection(connection)
     }
 
     @discardableResult
@@ -113,6 +123,7 @@ final class ConnectionListViewModel: ObservableObject {
         do {
             let credentials = try vault.resolve(for: connection)
             let result = try await SFTPClientCitadel.testConnection(
+                connectionID: connection.id,
                 host: connection.host,
                 port: connection.port,
                 username: connection.username,
@@ -122,6 +133,9 @@ final class ConnectionListViewModel: ObservableObject {
             await notifications.post(.connectionEstablished(nickname: connection.nickname))
             let fingerprint = result.fingerprint?.display ?? "Connected"
             return .success(fingerprint: fingerprint)
+        } catch let mismatch as HostKeyMismatchError {
+            statuses[connection.id] = .failed(message: "Server identity changed")
+            return .hostKeyMismatch(expected: mismatch.expected, actual: mismatch.actual.display)
         } catch {
             let message = HumanErrorFormatter.describe(error)
             statuses[connection.id] = .failed(message: message)

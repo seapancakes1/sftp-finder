@@ -35,11 +35,19 @@ final class ConnectionFormModel: ObservableObject {
     @Published var passphrase: String = ""
 
     @Published var testState: TestState = .idle
+    @Published var hostKeyMismatch: HostKeyMismatchError?
+    private let knownHosts = KnownHostStore()
 
-    let existingID: UUID?
+    /// Stable across Test Connection and Save so the known-host fingerprint we
+    /// trust during test is the same one the saved connection will verify
+    /// against. Reuses the existing ID on edit, otherwise preallocates.
+    let connectionID: UUID
+    var existingID: UUID? { /* nil when creating new */ return self.isEditingExisting ? connectionID : nil }
+    private let isEditingExisting: Bool
 
     init(existing: ServerConnection? = nil) {
-        self.existingID = existing?.id
+        self.connectionID = existing?.id ?? UUID()
+        self.isEditingExisting = (existing != nil)
         guard let existing else { return }
         nickname = existing.nickname
         networkProtocol = existing.networkProtocol
@@ -80,16 +88,16 @@ final class ConnectionFormModel: ObservableObject {
         let auth: AuthenticationMethod
         switch authKind {
         case .password:
-            auth = .password(keychainReference: (existingID ?? UUID()).uuidString)
+            auth = .password(keychainReference: connectionID.uuidString)
         case .privateKey:
             let url = privateKeyURL ?? URL(fileURLWithPath: "/dev/null")
             auth = .privateKey(
                 path: url,
-                passphraseKeychainReference: passphrase.isEmpty ? nil : (existingID ?? UUID()).uuidString
+                passphraseKeychainReference: passphrase.isEmpty ? nil : connectionID.uuidString
             )
         }
         return ServerConnection(
-            id: existingID ?? UUID(),
+            id: connectionID,
             nickname: nickname.trimmingCharacters(in: .whitespaces),
             networkProtocol: networkProtocol,
             host: host.trimmingCharacters(in: .whitespaces),
@@ -118,6 +126,7 @@ final class ConnectionFormModel: ObservableObject {
         }
         do {
             let result = try await SFTPClientCitadel.testConnection(
+                connectionID: connectionID,
                 host: host.trimmingCharacters(in: .whitespaces),
                 port: resolvedPort,
                 username: username.trimmingCharacters(in: .whitespaces),
@@ -125,8 +134,20 @@ final class ConnectionFormModel: ObservableObject {
             )
             let fp = result.fingerprint?.display ?? "Connected (no fingerprint)"
             testState = .success(fingerprint: fp)
+        } catch let mismatch as HostKeyMismatchError {
+            hostKeyMismatch = mismatch
+            testState = .failure(message: "The server's identity changed — review before trusting.")
         } catch {
             testState = .failure(message: HumanErrorFormatter.describe(error))
         }
+    }
+
+    /// Called when the user explicitly accepts a new (changed) host key during
+    /// an Add/Edit flow. Forgets the old fingerprint and re-runs Test Connection
+    /// so the new fingerprint is captured and persisted via TOFU.
+    func acceptHostKeyChange() async {
+        try? knownHosts.forget(connectionID: connectionID)
+        hostKeyMismatch = nil
+        await testConnection()
     }
 }

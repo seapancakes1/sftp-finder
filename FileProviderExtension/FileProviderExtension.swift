@@ -67,11 +67,26 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         }
 
         if let existing {
-            try await existing.connect()
-            return (existing, connection)
+            do {
+                try await existing.connect()
+                return (existing, connection)
+            } catch {
+                // Pool entry is bad (stale socket, server restarted, etc). Drop
+                // it and fall through to create a fresh client. Don't retry
+                // auth failures or host-key mismatches though — those are
+                // permanent and should bubble up.
+                if Retry.isTransient(error) {
+                    MoorLog.fileProvider.info("Evicting stale pooled client for \(serverID.uuidString, privacy: .public)")
+                    await existing.disconnect()
+                    clientsByServer.withLock { $0[serverID] = nil }
+                } else {
+                    throw error
+                }
+            }
         }
         let creds = try vault.resolve(for: connection)
         let client = SFTPClientCitadel(
+            connectionID: connection.id,
             host: connection.host,
             port: connection.port,
             username: connection.username,
