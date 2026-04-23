@@ -27,19 +27,37 @@ struct ConnectionSidebar: View {
         }
         .listStyle(.sidebar)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if list.connections.isEmpty {
-                SidebarEmptyHints()
+            VStack(spacing: 0) {
+                if list.connections.isEmpty {
+                    SidebarEmptyHints()
+                }
+                SidebarBottomBar {
+                    list.addConnectionRequested = true
+                }
             }
         }
-        .toolbar {
-            ToolbarItem(placement: .navigation) {
-                Button {
-                    list.addConnectionRequested = true
-                } label: {
-                    Label("Add Connection", systemImage: "plus")
+    }
+}
+
+private struct SidebarBottomBar: View {
+    let onAdd: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 0) {
+                Button(action: onAdd) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.borderless)
                 .help("Add Connection (⌘N)")
+                Spacer()
             }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
         }
     }
 }
@@ -98,8 +116,12 @@ private struct ConnectionRow: View {
     let connection: ServerConnection
     let status: ConnectionStatus
     let isSelected: Bool
+    @EnvironmentObject private var list: ConnectionListViewModel
 
     var body: some View {
+        // Observing detectionVersion so a newly detected server immediately
+        // gets its sidebar badge without needing a navigation round-trip.
+        let _ = list.detectionVersion
         HStack(spacing: 8) {
             ConnectionStatusDot(status: status, isSelected: isSelected)
             Label {
@@ -108,6 +130,24 @@ private struct ConnectionRow: View {
                 Image(systemName: "externaldrive.connected.to.line.below")
                     .foregroundStyle(.secondary)
             }
+            Spacer()
+            if let badge = firstBadge {
+                Image(systemName: badge.iconSystemName)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .help(badge.accessibilityLabel ?? badge.label)
+                    .accessibilityLabel(badge.accessibilityLabel ?? badge.label)
+            }
         }
+    }
+
+    @MainActor
+    private var firstBadge: PluginDetailBadge? {
+        for provider in MoorPluginRegistry.shared.detailSectionProviders() {
+            if let badge = provider.badge(for: connection) {
+                return badge
+            }
+        }
+        return nil
     }
 }

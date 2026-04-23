@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import MoorCore
 
 struct ConnectionDetailView: View {
@@ -8,15 +9,27 @@ struct ConnectionDetailView: View {
     @State private var showDeleteConfirm = false
     @State private var testState: ConnectionFormModel.TestState = .idle
     @State private var mismatchInfo: HostKeyMismatchAlert.MismatchInfo?
+    @State private var didCopy = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(connection.nickname).font(.largeTitle)
-                Text("\(connection.networkProtocol.displayName.lowercased())://\(connection.username)@\(connection.host):\(connection.port)")
-                    .font(.callout.monospaced())
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
+                HStack(spacing: 6) {
+                    Text(connectionURLString)
+                        .font(.callout.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                    Button {
+                        copyURL()
+                    } label: {
+                        Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                    .help("Copy URL")
+                }
+                ConnectionDetailBadgeStrip(connection: connection)
             }
 
             GroupBox {
@@ -29,6 +42,8 @@ struct ConnectionDetailView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
+            ConnectionDetailPluginSections(connection: connection)
+
             testSection
 
             HStack(spacing: 12) {
@@ -36,12 +51,13 @@ struct ConnectionDetailView: View {
                     .keyboardShortcut("e", modifiers: .command)
                 Button("Delete", role: .destructive) { showDeleteConfirm = true }
                     .keyboardShortcut(.delete, modifiers: .command)
+                    .tint(.red)
                 Spacer()
                 Button("Refresh") {
                     Task { await list.refreshFinder(connection) }
                 }
                 .help("Reload this folder in Finder")
-                Button("Reveal in Finder") {
+                Button("Show in Finder") {
                     Task { await list.revealInFinder(connection) }
                 }
                 .keyboardShortcut("r", modifiers: .command)
@@ -64,6 +80,21 @@ struct ConnectionDetailView: View {
         }
         .hostKeyMismatchAlert($mismatchInfo) {
             await acceptNewHostKey()
+        }
+    }
+
+    private var connectionURLString: String {
+        "\(connection.networkProtocol.displayName.lowercased())://\(connection.username)@\(connection.host):\(connection.port)"
+    }
+
+    private func copyURL() {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(connectionURLString, forType: .string)
+        didCopy = true
+        Task {
+            try? await Task.sleep(for: .milliseconds(1200))
+            didCopy = false
         }
     }
 

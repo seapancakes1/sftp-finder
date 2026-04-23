@@ -11,6 +11,27 @@ final class ConnectionListViewModel: ObservableObject {
     @Published var statuses: [UUID: ConnectionStatus] = [:]
     @Published var showOnboarding: Bool = false
     @Published var pendingSelection: UUID?
+    /// Bumped whenever a `ServerTypeDetector` writes new state. Views that
+    /// render plugin-contributed badges/sections observe this to re-query.
+    @Published var detectionVersion: Int = 0
+    /// Set when the File Provider extension rejects a protected delete and
+    /// deep-links back via `moor://delete-request`. Drives the
+    /// `DeleteRemoteFolderSheet` presentation.
+    @Published var pendingDeleteRequest: DeleteRemoteFolderRequest?
+
+    /// Identifies a user intent to delete a protected remote folder. Created
+    /// from the `moor://delete-request` URL or, in future, from an in-app
+    /// action. Includes the reason string supplied by the extension so the
+    /// sheet can surface "what this folder contains" without re-reading the
+    /// `ProtectedPathRegistry`.
+    struct DeleteRemoteFolderRequest: Identifiable, Equatable {
+        let id: UUID = UUID()
+        let connectionID: UUID
+        let path: String
+        let humanName: String
+        let reason: String
+        let requiresTypedConfirmation: Bool
+    }
 
     let manager: ConnectionManager
     let vault: CredentialVault
@@ -133,6 +154,10 @@ final class ConnectionListViewModel: ObservableObject {
 
     func remove(id: UUID) async throws {
         try await manager.remove(id: id)
+        // Clear any per-plugin cached state + protected-path registry entries
+        // so stale detection blobs don't linger after the connection is gone.
+        PluginStateStore().clearAll(connectionID: id)
+        ProtectedPathRegistry().clear(connectionID: id)
         // Evict the server subfolder explicitly, then re-signal the root.
         // The two together make the removal visible in Finder without the
         // user having to hit Reset Finder Registration.
@@ -198,6 +223,14 @@ final class ConnectionListViewModel: ObservableObject {
             // "Connected to X" banners; only user-initiated tests notify.
             if !silent {
                 await notifications.post(.connectionEstablished(nickname: connection.nickname))
+                // User-initiated test implies the user is interested in
+                // this server; run plugin detection as a follow-up so the
+                // detail view gets badge + Quick Access without a second
+                // explicit action. Fire-and-forget — detection failure
+                // doesn't regress the test-success result.
+                Task { @MainActor [weak self] in
+                    await self?.detectServerTypes(for: connection)
+                }
             }
             let fingerprint = result.fingerprint?.display ?? "Connected"
             return .success(fingerprint: fingerprint)
@@ -209,6 +242,61 @@ final class ConnectionListViewModel: ObservableObject {
             statuses[connection.id] = .failed(message: message)
             return .failure(message: message)
         }
+    }
+
+    /// Connects to the server once, runs every enabled `ServerTypeDetector`,
+    /// then disconnects. Intended to run after a user-initiated Test
+    /// Connection succeeds; detectors persist their own state into
+    /// `PluginStateStore`, so all this method does at the end is bump
+    /// `detectionVersion` to trigger badge/section re-render.
+    func detectServerTypes(for connection: ServerConnection) async {
+        let detectors = MoorPluginRegistry.shared.serverTypeDetectors()
+        guard !detectors.isEmpty else { return }
+        do {
+            let credentials = try vault.resolve(for: connection)
+            let client = try RemoteFileClientFactory.make(
+                connection: connection,
+                credentials: credentials,
+                knownHosts: knownHosts
+            )
+            try await client.connect()
+            let rootPath = connection.defaultRemotePath.map { $0.isEmpty ? "/" : $0 } ?? "/"
+            for detector in detectors {
+                do {
+                    _ = try await detector.detect(connection: connection, client: client, rootPath: rootPath)
+                } catch {
+                    MoorLog.plugin.error(
+                        "detector \(detector.id, privacy: .public) failed: \(String(describing: error), privacy: .public)"
+                    )
+                }
+            }
+            await client.disconnect()
+            detectionVersion &+= 1
+        } catch {
+            MoorLog.plugin.error(
+                "detectServerTypes failed for \(connection.id, privacy: .public): \(String(describing: error), privacy: .public)"
+            )
+        }
+    }
+
+    /// Entry point for the `moor://delete-request` URL scheme: the File
+    /// Provider extension refused a delete on a protected path and asked the
+    /// main app to confirm. Resolves the matching `ProtectedPath` to pick up
+    /// the reason + typed-confirmation flag, then surfaces
+    /// `pendingDeleteRequest` so the sheet binds to it.
+    func presentDeleteConfirmation(connectionID: UUID, path: String) {
+        let all = ProtectedPathRegistry().protectedPaths(connectionID: connectionID)
+        let match = ProtectedPathMatcher.match(deletePath: path, against: all)
+        let humanName = match?.humanName ?? (path as NSString).lastPathComponent
+        let reason = match?.reason ?? "This folder was marked protected by a plugin."
+        let requiresTyped = match?.requiresTypedConfirmation ?? true
+        pendingDeleteRequest = DeleteRemoteFolderRequest(
+            connectionID: connectionID,
+            path: path,
+            humanName: humanName,
+            reason: reason,
+            requiresTypedConfirmation: requiresTyped
+        )
     }
 
     /// Full-reset Finder state: unregisters and re-registers the Moor domain so

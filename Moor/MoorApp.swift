@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import MoorCore
+import MoorMinecraft
 
 @main
 struct MoorApp: App {
@@ -12,6 +13,11 @@ struct MoorApp: App {
         // Activation policy is applied in AppDelegate.applicationDidFinishLaunching
         // so it happens after the dock icon is placed; setting it here too
         // early doesn't stick.
+
+        // Plugin registration runs unconditionally; each plugin's hooks
+        // internally gate on their enabled flag, so toggling mid-session is
+        // safe without an unregister/re-register dance.
+        MoorPluginRegistry.shared.register(MoorMinecraftPlugin())
     }
 
     var body: some Scene {
@@ -31,6 +37,23 @@ struct MoorApp: App {
                         list.addConnectionRequested = true
                     })
                     .onDisappear { hasSeenOnboarding = true }
+                }
+                .sheet(item: $list.pendingDeleteRequest) { request in
+                    if let connection = list.connections.first(where: { $0.id == request.connectionID }) {
+                        DeleteRemoteFolderSheet(
+                            model: DeleteRemoteFolderModel(
+                                connection: connection,
+                                path: request.path,
+                                humanName: request.humanName,
+                                reason: request.reason,
+                                requiresTypedConfirmation: request.requiresTypedConfirmation,
+                                vault: list.vault,
+                                knownHosts: list.knownHosts,
+                                domains: list.domains
+                            ),
+                            onDismiss: { list.pendingDeleteRequest = nil }
+                        )
+                    }
                 }
                 .onOpenURL { url in
                     handleIncomingURL(url)
@@ -81,15 +104,33 @@ struct MoorApp: App {
     private func handleIncomingURL(_ url: URL) {
         NSApplication.shared.activate(ignoringOtherApps: true)
         guard url.scheme == "moor" else { return }
-        if url.host == "connection",
-           let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-           let idValue = components.queryItems?.first(where: { $0.name == "id" })?.value,
-           let uuid = UUID(uuidString: idValue) {
-            // Select the connection once the list is loaded.
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
+
+        switch url.host {
+        case "connection":
+            if let idValue = components.queryItems?.first(where: { $0.name == "id" })?.value,
+               let uuid = UUID(uuidString: idValue) {
+                Task { @MainActor in
+                    await list.refresh()
+                    list.pendingSelection = uuid
+                }
+            }
+
+        case "delete-request":
+            guard let serverValue = components.queryItems?.first(where: { $0.name == "server" })?.value,
+                  let serverID = UUID(uuidString: serverValue),
+                  let path = components.queryItems?.first(where: { $0.name == "path" })?.value,
+                  !path.isEmpty else {
+                return
+            }
             Task { @MainActor in
                 await list.refresh()
-                list.pendingSelection = uuid
+                list.pendingSelection = serverID
+                list.presentDeleteConfirmation(connectionID: serverID, path: path)
             }
+
+        default:
+            break
         }
     }
 }

@@ -15,6 +15,9 @@ packages:
     from: "0.12.1"
   CLibcurl:
     path: Vendor/CLibcurl
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation
+    from: "0.9.20"
 
 settings:
   base:
@@ -77,6 +80,8 @@ targets:
           - "@executable_path/../Frameworks"
     dependencies:
       - target: MoorCore
+        embed: true
+      - target: MoorMinecraft
         embed: true
       - target: FileProviderExtension
         embed: true
@@ -194,6 +199,44 @@ targets:
     dependencies:
       - target: MoorCore
 
+  MoorMinecraft:
+    type: framework
+    platform: macOS
+    sources:
+      - path: MoorMinecraft
+        excludes:
+          - "Resources/**"
+      - path: MoorMinecraft/Resources
+        buildPhase: resources
+    dependencies:
+      - target: MoorCore
+      - package: ZIPFoundation
+        product: ZIPFoundation
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: co.later.MoorMinecraft
+        DEFINES_MODULE: YES
+        DYLIB_COMPATIBILITY_VERSION: "1"
+        DYLIB_CURRENT_VERSION: "1"
+        SKIP_INSTALL: YES
+        BUILD_LIBRARY_FOR_DISTRIBUTION: NO
+        GENERATE_INFOPLIST_FILE: YES
+        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "0.1.0"
+
+  MoorMinecraftTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/MoorMinecraftTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: co.later.MoorMinecraftTests
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: MoorMinecraft
+      - target: MoorCore
+
 schemes:
   Moor:
     build:
@@ -201,11 +244,13 @@ schemes:
         Moor: all
         FileProviderExtension: all
         MoorCore: all
+        MoorMinecraft: all
     run:
       config: Debug
     test:
       config: Debug
       targets:
         - MoorCoreTests
+        - MoorMinecraftTests
     archive:
       config: Release

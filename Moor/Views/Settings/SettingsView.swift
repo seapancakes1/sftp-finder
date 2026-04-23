@@ -14,11 +14,87 @@ struct SettingsView: View {
                 .tabItem { Label("Notifications", systemImage: "bell") }
                 .frame(width: 460, height: 260)
 
+            PluginsSettingsView()
+                .tabItem { Label("Plugins", systemImage: "puzzlepiece.extension") }
+                .frame(width: 520, height: 320)
+
             TrustedHostsView()
                 .tabItem { Label("Trusted Hosts", systemImage: "lock.shield") }
                 .frame(width: 520, height: 320)
         }
         .padding(20)
+    }
+}
+
+private struct PluginsSettingsView: View {
+    private let plugins: [any MoorPlugin] = MoorPluginRegistry.shared.allPlugins()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Plugins add optional feature layers to Moor. Turn one off to hide its contributions everywhere — its code stays compiled in but inactive.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if plugins.isEmpty {
+                emptyState
+            } else {
+                Form {
+                    Section {
+                        ForEach(plugins, id: \.id) { plugin in
+                            PluginRow(plugin: plugin)
+                        }
+                    }
+                }
+                .formStyle(.grouped)
+            }
+        }
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "puzzlepiece.extension")
+                .font(.title)
+                .foregroundStyle(.tertiary)
+            Text("No plugins installed")
+                .font(.headline)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.vertical, 24)
+    }
+}
+
+private struct PluginRow: View {
+    let plugin: any MoorPlugin
+    @AppStorage private var enabled: Bool
+
+    init(plugin: any MoorPlugin) {
+        self.plugin = plugin
+        self._enabled = AppStorage(
+            wrappedValue: plugin.defaultEnabled,
+            "moor.plugin.\(plugin.id).enabled",
+            store: UserDefaults(suiteName: PluginEnabledStore.defaultSuiteName) ?? .standard
+        )
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: plugin.iconSystemName)
+                .font(.title2)
+                .frame(width: 28, height: 28)
+                .foregroundStyle(.tint)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(plugin.displayName)
+                    .font(.body)
+                    .fontWeight(.medium)
+                Text(plugin.id)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Toggle("", isOn: $enabled)
+                .labelsHidden()
+        }
+        .padding(.vertical, 2)
     }
 }
 

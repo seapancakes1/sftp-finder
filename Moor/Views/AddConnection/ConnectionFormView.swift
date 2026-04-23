@@ -8,6 +8,7 @@ struct ConnectionFormView: View {
     let onSave: () -> Void
 
     @State private var keyImporter = false
+    @State private var showPresetPicker = false
 
     var body: some View {
         formBody
@@ -20,11 +21,42 @@ struct ConnectionFormView: View {
                 }
                 form.syncDefaultPortOnProtocolChange()
             }
+            .sheet(isPresented: $showPresetPicker) {
+                PresetPickerSheet { preset in
+                    form.apply(preset: preset)
+                }
+            }
+    }
+
+    private var hasAnyPresetProvider: Bool {
+        !MoorPluginRegistry.shared.presetProviders().isEmpty
     }
 
     @ViewBuilder
     private var formBody: some View {
         Form {
+            if hasAnyPresetProvider {
+                Section {
+                    Button {
+                        showPresetPicker = true
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "square.grid.2x2")
+                            Text("Browse Presets…")
+                            Spacer()
+                            if let name = form.appliedPresetName {
+                                Text(name)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.tint)
+                }
+            }
+
             Section("Server") {
                 TextField("Nickname", text: $form.nickname)
                     .autocorrectionDisabled()
@@ -38,9 +70,11 @@ struct ConnectionFormView: View {
                 }
                 TextField("Host", text: $form.host)
                     .textContentType(.URL)
+                    .autocorrectionDisabled()
                 TextField("Port", text: $form.portText)
                     .frame(maxWidth: 100)
                 TextField("Default path (optional)", text: $form.defaultRemotePath)
+                    .autocorrectionDisabled()
             }
 
             Section("Authentication") {
@@ -73,6 +107,29 @@ struct ConnectionFormView: View {
                     }
                     .buttonStyle(.plain)
                     SecureField("Passphrase (optional)", text: $form.passphrase)
+                }
+
+                if let helpText = form.credentialHelpText {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "info.circle")
+                                .foregroundStyle(.secondary)
+                                .font(.caption)
+                            Text(helpText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let helpURL = form.credentialHelpURL {
+                            Link(destination: helpURL) {
+                                HStack(spacing: 4) {
+                                    Text("Open host's guide")
+                                    Image(systemName: "arrow.up.right.square")
+                                }
+                                .font(.caption)
+                            }
+                        }
+                    }
                 }
             }
 

@@ -76,6 +76,19 @@ public struct DomainManager: Sendable {
         return try await manager.getUserVisibleURL(for: .rootContainer)
     }
 
+    /// User-visible URL of an arbitrary path inside a server's subtree. Used
+    /// for plugin-driven "Reveal in Finder" actions (Quick Access folders).
+    /// Falls back to the server's root URL if the deep path can't be resolved.
+    public func userVisibleURL(connectionID: UUID, path: String) async throws -> URL? {
+        guard let manager = await moorManager() else { return nil }
+        let identifier = ItemLocation.file(serverID: connectionID, path: path).identifier
+        do {
+            return try await manager.getUserVisibleURL(for: identifier)
+        } catch {
+            return try await userVisibleURL(for: connectionID)
+        }
+    }
+
     public func domains() async throws -> [NSFileProviderDomain] {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[NSFileProviderDomain], Error>) in
             NSFileProviderManager.getDomainsWithCompletionHandler { domains, error in

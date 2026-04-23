@@ -303,6 +303,26 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             completionHandler(NSFileProviderError(.noSuchItem))
             return Progress()
         }
+
+        // Protected-path guard: if any enabled plugin has claimed this path
+        // for confirmation, bounce the delete back to the main app and
+        // refuse the File Provider delete. The rejection error's
+        // localizedDescription is what Finder shows in its error sheet.
+        if let match = Self.protectedPath(for: serverID, path: path) {
+            MoorLog.fileProvider.info(
+                "deleteItem refused — protected by plugin \(match.pluginID, privacy: .public) (\(match.humanName, privacy: .public))"
+            )
+            Self.openDeleteRequest(connectionID: serverID, path: path, reason: match.reason)
+            let message = "Moor is protecting \"\(match.humanName)\". Check Moor for a confirmation dialog."
+            let error = NSError(
+                domain: NSFileProviderErrorDomain,
+                code: NSFileProviderError.cannotSynchronize.rawValue,
+                userInfo: [NSLocalizedDescriptionKey: message]
+            )
+            completionHandler(error)
+            return Progress()
+        }
+
         Task {
             do {
                 let (client, _) = try await client(for: serverID)
@@ -314,6 +334,34 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             }
         }
         return Progress()
+    }
+
+    /// Looks up the protected path (if any) that matches a delete against the
+    /// given server. Filters disabled plugins so turning a plugin off lifts
+    /// its protection immediately.
+    private static func protectedPath(for serverID: UUID, path: String) -> ProtectedPath? {
+        let registry = ProtectedPathRegistry()
+        let enabled = PluginEnabledStore()
+        let all = registry.protectedPaths(connectionID: serverID)
+        let active = all.filter { enabled.isEnabled(pluginID: $0.pluginID, default: true) }
+        guard !active.isEmpty else { return nil }
+        return ProtectedPathMatcher.match(deletePath: path, against: active)
+    }
+
+    /// Deep-links the main app to show the delete-confirmation sheet. Uses
+    /// `NSWorkspace.shared.open` with a `moor://delete-request` URL — the
+    /// same scheme handler in `MoorApp` resolves it to the sheet.
+    private static func openDeleteRequest(connectionID: UUID, path: String, reason: String) {
+        var components = URLComponents()
+        components.scheme = "moor"
+        components.host = "delete-request"
+        components.queryItems = [
+            URLQueryItem(name: "server", value: connectionID.uuidString),
+            URLQueryItem(name: "path", value: path),
+            URLQueryItem(name: "reason", value: reason)
+        ]
+        guard let url = components.url else { return }
+        NSWorkspace.shared.open(url)
     }
 
     // MARK: - Custom actions (Finder right-click menu)
