@@ -46,6 +46,8 @@ struct ConnectionDetailView: View {
 
             ConnectionDetailPluginSections(connection: connection)
 
+            ConnectionDropZone(connection: connection)
+
             testSection
 
             HStack(spacing: 12) {

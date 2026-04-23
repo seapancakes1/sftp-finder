@@ -1,6 +1,7 @@
 import SwiftUI
 import MoorCore
 import MoorMinecraft
+import AppKit
 
 struct ModpackInstallSheet: View {
     @ObservedObject var model: ModpackInstallModel
@@ -14,7 +15,7 @@ struct ModpackInstallSheet: View {
             Divider()
             footer
         }
-        .frame(width: 560)
+        .frame(width: 640, height: 600)
         .onAppear { model.start() }
     }
 
@@ -40,10 +41,11 @@ struct ModpackInstallSheet: View {
 
     private var titleString: String {
         switch model.phase {
-        case .preview(let index, _, _, _): return "Install: \(index.name)"
+        case .preview(let index, _, _): return "Install: \(index.name)"
         case .done: return "Install Complete"
         case .failed: return "Install Failed"
         case .readFailed: return "Can't Read Modpack"
+        case .planning(let name): return "Install: \(name)"
         default: return "Modpack"
         }
     }
@@ -52,98 +54,165 @@ struct ModpackInstallSheet: View {
 
     @ViewBuilder
     private var content: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                switch model.phase {
-                case .reading:
-                    readingSection
-                case .readFailed(let message):
-                    errorSection(title: "Could not read this .mrpack", message: message)
-                case .preview(let index, let overrideCount, let installCount, let skipCount):
-                    previewSection(
-                        index: index,
-                        overrideCount: overrideCount,
-                        installCount: installCount,
-                        skipCount: skipCount
-                    )
-                case .installing(let progress):
-                    installingSection(progress: progress)
-                case .done(let summary):
-                    doneSection(summary: summary)
-                case .failed(let message):
-                    errorSection(title: "Install failed", message: message)
-                }
-            }
-            .padding(16)
+        switch model.phase {
+        case .reading:
+            loadingView(label: "Reading modpack manifest…")
+        case .readFailed(let message):
+            errorView(title: "Could not read this .mrpack", message: message)
+        case .planning:
+            loadingView(label: "Checking server for existing mods…")
+        case .preview(let index, let plan, let overrideCount):
+            previewView(index: index, plan: plan, overrideCount: overrideCount)
+        case .installing(let progress):
+            installingView(progress: progress)
+        case .done(let summary):
+            doneView(summary: summary)
+        case .failed(let message):
+            errorView(title: "Install failed", message: message)
         }
     }
 
-    // MARK: - Sections
-
-    private var readingSection: some View {
-        HStack(spacing: 8) {
-            ProgressView().controlSize(.small)
-            Text("Reading modpack manifest…")
+    private func loadingView(label: String) -> some View {
+        VStack(spacing: 8) {
+            ProgressView().controlSize(.large)
+            Text(label)
                 .foregroundStyle(.secondary)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func previewSection(
-        index: ModrinthIndex,
-        overrideCount: Int,
-        installCount: Int,
-        skipCount: Int
-    ) -> some View {
+    // MARK: - Preview (with per-mod checkboxes)
+
+    @ViewBuilder
+    private func previewView(index: ModrinthIndex, plan: ModUpdatePlan, overrideCount: Int) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            GroupBox {
-                VStack(alignment: .leading, spacing: 6) {
-                    metadataRow("Pack version", index.versionId)
-                    if let mc = index.minecraftVersion {
-                        metadataRow("Minecraft", mc)
-                    }
-                    if let loader = index.loader {
-                        let text = index.loaderVersion.map { "\(loader.rawValue.capitalized) \($0)" } ?? loader.rawValue.capitalized
-                        metadataRow("Loader", text)
-                    }
-                    if let summary = index.summary, !summary.isEmpty {
-                        metadataRow("Summary", summary)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+            packMetadataBox(index: index)
+            selectionStatsRow(plan: plan)
+            selectionControlBar(plan: plan)
+            modList(plan: plan)
+            if overrideCount > 0 {
+                overridesToggle(count: overrideCount)
             }
+        }
+        .padding(16)
+    }
 
-            GroupBox {
-                VStack(alignment: .leading, spacing: 6) {
-                    countRow(symbol: "checkmark.circle.fill",
-                             tint: .green,
-                             text: "\(installCount) server mods will be installed")
-                    if skipCount > 0 {
-                        countRow(symbol: "xmark.circle",
-                                 tint: .secondary,
-                                 text: "\(skipCount) client-only mods will be skipped")
-                    }
-                    if overrideCount > 0 {
-                        countRow(symbol: "doc.on.doc",
-                                 tint: .blue,
-                                 text: "\(overrideCount) override files will be copied")
-                    }
+    private func packMetadataBox(index: ModrinthIndex) -> some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 6) {
+                metadataRow("Pack version", index.versionId)
+                if let mc = index.minecraftVersion {
+                    metadataRow("Minecraft", mc)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                if let loader = index.loader {
+                    let text = index.loaderVersion.map { "\(loader.rawValue.capitalized) \($0)" } ?? loader.rawValue.capitalized
+                    metadataRow("Loader", text)
+                }
+                if let summary = index.summary, !summary.isEmpty {
+                    metadataRow("Summary", summary)
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
 
-            Text("Files will upload to the connection's default path. Client-only mods (`env.server == \"unsupported\"`) are skipped.")
+    private func selectionStatsRow(plan: ModUpdatePlan) -> some View {
+        let selected = model.selectedPaths
+        var newCount = 0, updateCount = 0, skipCount = 0, clientOnlyCount = 0
+        for decision in plan.decisions {
+            let isSelected = selected.contains(decision.incoming.path)
+            let clientOnly = !decision.incoming.shouldInstallOnServer
+            if !isSelected {
+                if clientOnly { clientOnlyCount += 1 }
+                continue
+            }
+            switch decision.classification {
+            case .new: newCount += 1
+            case .replacingExistingVersion: updateCount += 1
+            case .alreadyInstalled: skipCount += 1
+            }
+        }
+        return HStack(spacing: 12) {
+            statPill(count: newCount, label: "new", tint: .blue, systemImage: "plus.circle.fill")
+            statPill(count: updateCount, label: "updates", tint: .orange, systemImage: "arrow.up.circle.fill")
+            statPill(count: skipCount, label: "already installed", tint: .secondary, systemImage: "checkmark.seal.fill")
+            if clientOnlyCount > 0 {
+                statPill(count: clientOnlyCount, label: "client-only skipped", tint: .gray, systemImage: "xmark.circle")
+            }
+            Spacer()
+        }
+    }
+
+    private func statPill(count: Int, label: String, tint: Color, systemImage: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: systemImage).foregroundStyle(tint)
+            Text("\(count)").fontWeight(.medium)
+            Text(label).foregroundStyle(.secondary)
+        }
+        .font(.caption)
+    }
+
+    private func selectionControlBar(plan: ModUpdatePlan) -> some View {
+        HStack(spacing: 12) {
+            Button("Select All") { model.selectAll(in: plan) }
+                .buttonStyle(.link)
                 .font(.caption)
+            Button("Defaults") { model.selectDefaults(in: plan) }
+                .buttonStyle(.link)
+                .font(.caption)
+            Button("None") { model.deselectAll() }
+                .buttonStyle(.link)
+                .font(.caption)
+            Spacer()
+            Text("\(model.selectedPaths.count) of \(plan.decisions.count) selected")
+                .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
         }
     }
 
-    private func installingSection(progress: ModpackInstaller.Progress) -> some View {
+    private func modList(plan: ModUpdatePlan) -> some View {
+        ScrollView {
+            LazyVStack(spacing: 2) {
+                ForEach(plan.decisions, id: \.incoming.path) { decision in
+                    ModRowView(
+                        decision: decision,
+                        isSelected: model.selectedPaths.contains(decision.incoming.path),
+                        onToggle: { model.toggleSelection(path: decision.incoming.path) }
+                    )
+                }
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color(nsColor: .textBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.5)
+        )
+        .frame(maxHeight: .infinity)
+    }
+
+    private func overridesToggle(count: Int) -> some View {
+        Toggle(isOn: $model.includeOverrides) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Copy \(count) override file\(count == 1 ? "" : "s")")
+                Text("Configs, scripts, and resource packs bundled with the modpack.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    // MARK: - Installing
+
+    private func installingView(progress: ModpackInstaller.Progress) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(phaseLabel(progress.phase))
                 .font(.subheadline.weight(.medium))
             if progress.filesTotal > 0 {
                 ProgressView(value: Double(progress.filesDone), total: Double(progress.filesTotal))
-                Text("\(progress.filesDone) of \(progress.filesTotal) files")
+                Text("\(progress.filesDone) of \(progress.filesTotal)")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             } else {
@@ -155,23 +224,29 @@ struct ModpackInstallSheet: View {
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
             }
+            Spacer()
         }
+        .padding(16)
     }
 
-    private func doneSection(summary: ModpackInstallModel.SummaryDisplay) -> some View {
+    // MARK: - Done
+
+    private func doneView(summary: ModpackInstallModel.SummaryDisplay) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("Installed \(summary.installed) file\(summary.installed == 1 ? "" : "s").",
-                  systemImage: "checkmark.circle.fill")
+            Label(doneHeadline(summary: summary), systemImage: "checkmark.circle.fill")
                 .foregroundStyle(.green)
-            if summary.overridesCopied > 0 {
-                Text("Copied \(summary.overridesCopied) override file\(summary.overridesCopied == 1 ? "" : "s").")
+            Text(doneDetailLine(summary: summary))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if let backupURL = summary.backupArchiveURL {
+                HStack(spacing: 6) {
+                    Text("Replaced jars backed up:").font(.caption).foregroundStyle(.secondary)
+                    Button(backupURL.lastPathComponent) {
+                        NSWorkspace.shared.activateFileViewerSelecting([backupURL])
+                    }
+                    .buttonStyle(.link)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            if summary.skippedClientOnly > 0 {
-                Text("Skipped \(summary.skippedClientOnly) client-only mod\(summary.skippedClientOnly == 1 ? "" : "s").")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                }
             }
             if !summary.failures.isEmpty {
                 GroupBox {
@@ -192,17 +267,39 @@ struct ModpackInstallSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+            Spacer()
         }
+        .padding(16)
     }
 
-    private func errorSection(title: String, message: String) -> some View {
+    private func doneHeadline(summary: ModpackInstallModel.SummaryDisplay) -> String {
+        let total = summary.installed + summary.updated
+        if total == 0 { return "Nothing to install." }
+        var parts: [String] = []
+        if summary.installed > 0 { parts.append("\(summary.installed) installed") }
+        if summary.updated > 0 { parts.append("\(summary.updated) updated") }
+        return parts.joined(separator: ", ") + "."
+    }
+
+    private func doneDetailLine(summary: ModpackInstallModel.SummaryDisplay) -> String {
+        var parts: [String] = []
+        if summary.overridesCopied > 0 { parts.append("\(summary.overridesCopied) override file\(summary.overridesCopied == 1 ? "" : "s") copied") }
+        if summary.alreadyInstalled > 0 { parts.append("\(summary.alreadyInstalled) already installed (skipped)") }
+        return parts.isEmpty ? "" : parts.joined(separator: " · ")
+    }
+
+    // MARK: - Error
+
+    private func errorView(title: String, message: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Label(title, systemImage: "exclamationmark.octagon.fill")
                 .foregroundStyle(.red)
             Text(message)
                 .font(.callout)
                 .foregroundStyle(.secondary)
+            Spacer()
         }
+        .padding(16)
     }
 
     // MARK: - Footer
@@ -222,6 +319,7 @@ struct ModpackInstallSheet: View {
                 }
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
+                .disabled(model.selectedPaths.isEmpty && !model.includeOverrides)
             case .installing:
                 Button("Cancel") {
                     model.cancelActive()
@@ -232,7 +330,7 @@ struct ModpackInstallSheet: View {
                 Spacer()
                 Button("Done") { onDismiss() }
                     .keyboardShortcut(.defaultAction)
-            case .reading:
+            case .reading, .planning:
                 Spacer()
                 Button("Cancel") {
                     model.cancelActive()
@@ -258,21 +356,133 @@ struct ModpackInstallSheet: View {
         .font(.callout)
     }
 
-    private func countRow(symbol: String, tint: Color, text: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: symbol).foregroundStyle(tint)
-            Text(text)
-            Spacer()
-        }
-        .font(.callout)
-    }
-
     private func phaseLabel(_ phase: ModpackInstaller.Progress.Phase) -> String {
         switch phase {
         case .preparing: return "Preparing…"
+        case .backingUp: return "Backing up jars that will be replaced…"
+        case .removingOldVersions: return "Removing old versions from server…"
         case .downloading: return "Downloading + uploading mods…"
         case .applyingOverrides: return "Copying overrides to server…"
         case .done: return "Finishing up…"
         }
+    }
+}
+
+// MARK: - Mod row
+
+private struct ModRowView: View {
+    let decision: ModUpdateDecision
+    let isSelected: Bool
+    let onToggle: () -> Void
+
+    var body: some View {
+        Button(action: onToggle) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: isSelected ? "checkmark.square.fill" : "square")
+                    .font(.body)
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                    .frame(width: 18)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(filename)
+                            .font(.callout)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        Text(sizeString)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 6) {
+                        ForEach(tagModels, id: \.id) { tag in
+                            tagView(tag)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Derived
+
+    private var filename: String {
+        (decision.incoming.path as NSString).lastPathComponent
+    }
+
+    private var sizeString: String {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        return formatter.string(fromByteCount: decision.incoming.fileSize)
+    }
+
+    private struct TagModel: Identifiable {
+        let id: String
+        let text: String
+        let systemImage: String
+        let tint: Color
+    }
+
+    private var tagModels: [TagModel] {
+        var tags: [TagModel] = []
+
+        // Classification tag
+        switch decision.classification {
+        case .new:
+            tags.append(TagModel(id: "cls", text: "New", systemImage: "plus.circle.fill", tint: .blue))
+        case .replacingExistingVersion(_, let oldFilename):
+            tags.append(TagModel(
+                id: "cls",
+                text: "Update (was \(oldFilename))",
+                systemImage: "arrow.up.circle.fill",
+                tint: .orange
+            ))
+        case .alreadyInstalled:
+            tags.append(TagModel(
+                id: "cls",
+                text: "Already installed",
+                systemImage: "checkmark.seal.fill",
+                tint: .secondary
+            ))
+        }
+
+        // Env tag
+        switch decision.incoming.env?.server {
+        case .some(.unsupported):
+            tags.append(TagModel(
+                id: "env",
+                text: "Client-only",
+                systemImage: "xmark.shield.fill",
+                tint: .red
+            ))
+        case .some(.optional):
+            tags.append(TagModel(
+                id: "env",
+                text: "Optional",
+                systemImage: "questionmark.circle",
+                tint: .secondary
+            ))
+        default:
+            break
+        }
+
+        return tags
+    }
+
+    private func tagView(_ tag: TagModel) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: tag.systemImage)
+            Text(tag.text)
+        }
+        .font(.caption2)
+        .foregroundStyle(tag.tint)
+        .padding(.horizontal, 5)
+        .padding(.vertical, 1)
+        .background(
+            Capsule().fill(tag.tint.opacity(0.12))
+        )
     }
 }

@@ -102,7 +102,10 @@ struct MoorApp: App {
                         knownHosts: list.knownHosts,
                         domains: list.domains
                     ),
-                    onDismiss: { list.pendingDropAction = nil }
+                    onDismiss: {
+                        list.pendingDropAction = nil
+                        ConnectionListViewModel.cleanupSandboxCopies([fileURL])
+                    }
                 )
             }
         }

@@ -54,6 +54,12 @@ struct MinecraftDetailSection: View {
                 return
             }
             await MainActor.run {
+                // Highlight the folder in its parent Finder window. We'd
+                // rather land inside the folder for mods/plugins/config, but
+                // App Sandbox blocks every NSWorkspace path that takes a URL
+                // outside our container, and the AppleScript → Finder route
+                // didn't fire reliably either. Revisit when there's a
+                // sandbox-friendly way.
                 NSWorkspace.shared.activateFileViewerSelecting([url])
             }
         } catch {

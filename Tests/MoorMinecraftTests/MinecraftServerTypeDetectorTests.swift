@@ -123,6 +123,127 @@ final class MinecraftServerTypeDetectorTests: XCTestCase {
         let paths = MinecraftProtectedPaths.paths(for: connection(), detection: unwrapped)
         XCTAssertTrue(paths.isEmpty, "No world/config => no protected paths")
     }
+
+    // MARK: - Subfolder fallback (common on hosting panels)
+
+    func testFallsBackToSubfolderWhenRootEmpty() async throws {
+        let client = StubClient(entries: [
+            "/mc": [
+                .dir("servers"),
+                .file("readme.txt")
+            ],
+            "/mc/servers": [
+                .dir("mods"),
+                .dir("world"),
+                .file("server.properties")
+            ]
+        ])
+        let detection = try await MinecraftServerTypeDetector().detect(
+            connection: connection(),
+            client: client,
+            rootPath: "/mc"
+        )
+        let unwrapped = try XCTUnwrap(detection)
+        XCTAssertEqual(unwrapped.rootPath, "/mc/servers",
+                       "Detection must record the subfolder so Quick Access + protected paths target the real server")
+    }
+
+    func testFallsBackToSubfolderWhereServerLives() async throws {
+        // Hosting-panel layout: defaultRemotePath lands in homedir, server is
+        // one folder deeper under a panel-chosen name.
+        let client = StubClient(entries: [
+            "/home/container": [
+                .dir("minecraft"),
+                .dir("logs"),
+                .file("readme.md")
+            ],
+            "/home/container/minecraft": [
+                .dir("mods"),
+                .dir("plugins"),
+                .dir("world"),
+                .dir("config"),
+                .file("eula.txt")
+            ]
+        ])
+        let detection = try await MinecraftServerTypeDetector().detect(
+            connection: connection(),
+            client: client,
+            rootPath: "/home/container"
+        )
+        let unwrapped = try XCTUnwrap(detection)
+        XCTAssertEqual(unwrapped.rootPath, "/home/container/minecraft")
+        XCTAssertTrue(unwrapped.existingFolders.contains(.mods))
+        XCTAssertTrue(unwrapped.existingFolders.contains(.plugins))
+        XCTAssertTrue(unwrapped.existingFolders.contains(.world))
+    }
+
+    func testPrefersRootMatchOverSubfolder() async throws {
+        // If both root and a subfolder qualify, root wins (higher confidence).
+        let client = StubClient(entries: [
+            "/mc": [
+                .dir("mods"),
+                .dir("backups"),
+                .file("eula.txt")
+            ],
+            "/mc/backups": [
+                .dir("world"),
+                .file("server.properties")
+            ]
+        ])
+        let detection = try await MinecraftServerTypeDetector().detect(
+            connection: connection(),
+            client: client,
+            rootPath: "/mc"
+        )
+        let unwrapped = try XCTUnwrap(detection)
+        XCTAssertEqual(unwrapped.rootPath, "/mc")
+    }
+
+    func testSkipsHiddenSubfoldersDuringFallback() async throws {
+        let client = StubClient(entries: [
+            "/mc": [
+                .dir(".cache"),
+                .file("readme.txt")
+            ],
+            "/mc/.cache": [
+                // Pretend-Minecraft folder inside a hidden dir; should NOT be picked up.
+                .dir("mods"),
+                .dir("world"),
+                .file("server.properties")
+            ]
+        ])
+        let detection = try await MinecraftServerTypeDetector().detect(
+            connection: connection(),
+            client: client,
+            rootPath: "/mc"
+        )
+        XCTAssertNil(detection)
+    }
+
+    func testContinuesPastSubfolderThatFailsToList() async throws {
+        // `permission-denied-dir` errors on listDirectory; detector should
+        // silently continue to the next candidate rather than aborting.
+        let client = StubClient(
+            entries: [
+                "/mc": [
+                    .dir("permission-denied-dir"),
+                    .dir("minecraft")
+                ],
+                "/mc/minecraft": [
+                    .dir("mods"),
+                    .file("server.properties")
+                ]
+            ],
+            failingPaths: ["/mc/permission-denied-dir"]
+        )
+        let detection = try await MinecraftServerTypeDetector().detect(
+            connection: connection(),
+            client: client,
+            rootPath: "/mc"
+        )
+        let unwrapped = try XCTUnwrap(detection)
+        XCTAssertEqual(unwrapped.rootPath, "/mc/minecraft")
+    }
 }
 
 // MARK: - Stub client
@@ -140,16 +261,23 @@ private final class StubClient: RemoteFileClient, @unchecked Sendable {
         }
     }
 
-    private let entriesByPath: [String: [Entry]]
+    struct ListFailure: Error {}
 
-    init(entries: [String: [Entry]]) {
+    private let entriesByPath: [String: [Entry]]
+    private let failingPaths: Set<String>
+
+    init(entries: [String: [Entry]], failingPaths: Set<String> = []) {
         self.entriesByPath = entries
+        self.failingPaths = failingPaths
     }
 
     func connect() async throws {}
     func disconnect() async {}
 
     func listDirectory(at path: String) async throws -> [RemoteFile] {
+        if failingPaths.contains(path) {
+            throw ListFailure()
+        }
         let entries = entriesByPath[path] ?? []
         return entries.map { entry in
             let name = entry.name

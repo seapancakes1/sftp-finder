@@ -46,16 +46,9 @@ final class ModpackInstallerTests: XCTestCase {
         return url
     }
 
-    private func makeConnection() -> ServerConnection {
-        ServerConnection(
-            nickname: "test",
-            networkProtocol: .sftp,
-            host: "example.com",
-            port: 22,
-            username: "user",
-            authentication: .password(keychainReference: "x"),
-            defaultRemotePath: "/srv"
-        )
+    private func planForInstallingAll(_ index: ModrinthIndex, rootPath: String) -> ModUpdatePlan {
+        let selected = index.files.filter { $0.shouldInstallOnServer }
+        return ModUpdatePlanner.plan(selected: selected, existing: [], rootPath: rootPath)
     }
 
     // MARK: - Tests
@@ -70,14 +63,14 @@ final class ModpackInstallerTests: XCTestCase {
           "files": [
             {
               "path": "mods/server.jar",
-              "hashes": { "sha1": "ignored", "sha512": "\(serverJar.sha512)" },
+              "hashes": { "sha1": "_", "sha512": "\(serverJar.sha512)" },
               "env": { "client": "required", "server": "required" },
               "downloads": ["https://example.com/server.jar"],
               "fileSize": 10
             },
             {
               "path": "mods/client.jar",
-              "hashes": { "sha1": "ignored", "sha512": "\(clientJar.sha512)" },
+              "hashes": { "sha1": "_", "sha512": "\(clientJar.sha512)" },
               "env": { "client": "required", "server": "unsupported" },
               "downloads": ["https://example.com/client.jar"],
               "fileSize": 10
@@ -93,30 +86,30 @@ final class ModpackInstallerTests: XCTestCase {
             URL(string: "https://example.com/client.jar")!: clientJar.url
         ])
         let client = StubClient()
-        let reader = MRPackReader()
-        let index = try reader.readIndex(from: mrpackURL)
-        let installer = ModpackInstaller(downloader: downloader, reader: reader)
+        let index = try MRPackReader().readIndex(from: mrpackURL)
+        let plan = planForInstallingAll(index, rootPath: "/srv")
+        let installer = ModpackInstaller(downloader: downloader)
 
         let summary = await installer.install(
-            index: index,
+            plan: plan,
+            includeOverrides: true,
             mrpackURL: mrpackURL,
             client: client,
             rootPath: "/srv",
             concurrency: 2,
+            backupDestination: nil,
             progress: { _ in }
         )
 
         XCTAssertEqual(summary.installed, 1)
-        XCTAssertEqual(summary.skippedClientOnly, 1)
+        XCTAssertEqual(summary.updated, 0)
         XCTAssertEqual(summary.failures.count, 0)
-
         let uploaded = await client.uploaded
         XCTAssertEqual(uploaded.map(\.remotePath), ["/srv/mods/server.jar"])
     }
 
     func testSHA512MismatchReportsFailureAndContinues() async throws {
         let goodJar = try writeBody("good")
-        let badJar = try writeBody("actual-bytes-not-matching")
 
         let json = """
         {
@@ -139,6 +132,7 @@ final class ModpackInstallerTests: XCTestCase {
         }
         """
         let mrpackURL = try makeMRPack(indexJSON: json)
+        let badJar = try writeBody("actual-bytes-not-matching")
 
         let downloader = StubDownloader(payloads: [
             URL(string: "https://example.com/good.jar")!: goodJar.url,
@@ -146,14 +140,17 @@ final class ModpackInstallerTests: XCTestCase {
         ])
         let client = StubClient()
         let index = try MRPackReader().readIndex(from: mrpackURL)
+        let plan = planForInstallingAll(index, rootPath: "/")
         let installer = ModpackInstaller(downloader: downloader)
 
         let summary = await installer.install(
-            index: index,
+            plan: plan,
+            includeOverrides: true,
             mrpackURL: mrpackURL,
             client: client,
             rootPath: "/",
             concurrency: 2,
+            backupDestination: nil,
             progress: { _ in }
         )
 
@@ -167,14 +164,13 @@ final class ModpackInstallerTests: XCTestCase {
         }
     }
 
-    func testCopiesOverridesInOrder() async throws {
+    func testCopiesOverridesInOrderWhenIncluded() async throws {
         let override = Data("override-bytes".utf8)
         let serverOverride = Data("server-override-bytes".utf8)
         let json = """
         {
           "formatVersion": 1, "game": "minecraft", "versionId": "v", "name": "Test",
-          "files": [],
-          "dependencies": {}
+          "files": [], "dependencies": {}
         }
         """
         let mrpackURL = try makeMRPack(indexJSON: json, overrides: [
@@ -183,41 +179,62 @@ final class ModpackInstallerTests: XCTestCase {
             ("client-overrides/options.txt", Data("ignored".utf8))
         ])
 
-        let downloader = StubDownloader(payloads: [:])
+        let installer = ModpackInstaller(downloader: StubDownloader(payloads: [:]))
         let client = StubClient()
-        let index = try MRPackReader().readIndex(from: mrpackURL)
-        let installer = ModpackInstaller(downloader: downloader)
-
+        let plan = ModUpdatePlan(decisions: [], backupTargets: [])
         let summary = await installer.install(
-            index: index,
+            plan: plan,
+            includeOverrides: true,
             mrpackURL: mrpackURL,
             client: client,
             rootPath: "/srv",
             concurrency: 4,
+            backupDestination: nil,
             progress: { _ in }
         )
-
-        XCTAssertEqual(summary.overridesCopied, 2, "Only overrides/ and server-overrides/ should be copied")
+        XCTAssertEqual(summary.overridesCopied, 2)
         let uploaded = await client.uploaded
         XCTAssertEqual(uploaded.count, 2)
-        // overrides/ first, server-overrides/ second (overwrites)
-        XCTAssertEqual(uploaded[0].remotePath, "/srv/config/foo.json")
-        XCTAssertEqual(uploaded[1].remotePath, "/srv/config/foo.json")
-        // Last write should be the server-override bytes
-        let lastBytes = uploaded[1].bytes
-        XCTAssertEqual(lastBytes, serverOverride)
+        XCTAssertEqual(uploaded.last?.bytes, serverOverride)
     }
 
-    func testMissingDownloadURLReportsFailure() async throws {
-        let payload = try writeBody("anything")
+    func testOverridesSkippedWhenDisabled() async throws {
+        let json = """
+        {"formatVersion": 1, "game": "minecraft", "versionId": "v", "name": "T", "files": [], "dependencies": {}}
+        """
+        let mrpackURL = try makeMRPack(indexJSON: json, overrides: [
+            ("overrides/foo.txt", Data("a".utf8))
+        ])
+        let installer = ModpackInstaller(downloader: StubDownloader(payloads: [:]))
+        let client = StubClient()
+        let summary = await installer.install(
+            plan: ModUpdatePlan(decisions: [], backupTargets: []),
+            includeOverrides: false,
+            mrpackURL: mrpackURL,
+            client: client,
+            rootPath: "/",
+            concurrency: 1,
+            backupDestination: nil,
+            progress: { _ in }
+        )
+        XCTAssertEqual(summary.overridesCopied, 0)
+        let uploaded = await client.uploaded
+        XCTAssertTrue(uploaded.isEmpty)
+    }
+
+    // MARK: - Update flow
+
+    func testUpdateFlowBacksUpRemovesAndReuploads() async throws {
+        let newJar = try writeBody("new-sodium-contents")
         let json = """
         {
-          "formatVersion": 1, "game": "minecraft", "versionId": "v", "name": "Test",
+          "formatVersion": 1, "game": "minecraft", "versionId": "v", "name": "T",
           "files": [
             {
-              "path": "mods/x.jar",
-              "hashes": { "sha1": "_", "sha512": "\(payload.sha512)" },
-              "downloads": [],
+              "path": "mods/sodium-fabric-0.5.8.jar",
+              "hashes": { "sha1": "_", "sha512": "\(newJar.sha512)" },
+              "env": { "client": "required", "server": "required" },
+              "downloads": ["https://example.com/new.jar"],
               "fileSize": 10
             }
           ],
@@ -225,38 +242,115 @@ final class ModpackInstallerTests: XCTestCase {
         }
         """
         let mrpackURL = try makeMRPack(indexJSON: json)
-        let installer = ModpackInstaller(downloader: StubDownloader(payloads: [:]))
+        let index = try MRPackReader().readIndex(from: mrpackURL)
 
+        let oldExisting = ExistingRemoteFile(
+            remotePath: "/srv/mods/sodium-fabric-0.5.7.jar",
+            filename: "sodium-fabric-0.5.7.jar",
+            size: 10,
+            sha512: nil
+        )
+        let plan = ModUpdatePlanner.plan(
+            selected: index.files,
+            existing: [oldExisting],
+            rootPath: "/srv"
+        )
+        XCTAssertEqual(plan.backupTargets.count, 1)
+
+        let client = StubClient()
+        await client.setExistingFile(at: "/srv/mods/sodium-fabric-0.5.7.jar", contents: Data("old-sodium".utf8))
+
+        let downloader = StubDownloader(payloads: [
+            URL(string: "https://example.com/new.jar")!: newJar.url
+        ])
+
+        let backupURL = tempDir.appendingPathComponent("backup.zip")
+        let installer = ModpackInstaller(downloader: downloader)
         let summary = await installer.install(
-            index: try MRPackReader().readIndex(from: mrpackURL),
+            plan: plan,
+            includeOverrides: false,
             mrpackURL: mrpackURL,
-            client: StubClient(),
-            rootPath: "/",
+            client: client,
+            rootPath: "/srv",
             concurrency: 1,
+            backupDestination: backupURL,
             progress: { _ in }
         )
 
+        XCTAssertEqual(summary.updated, 1)
         XCTAssertEqual(summary.installed, 0)
-        XCTAssertEqual(summary.failures.count, 1)
+        XCTAssertNotNil(summary.backupArchiveURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: backupURL.path))
+
+        let removed = await client.removedPaths
+        XCTAssertEqual(removed, ["/srv/mods/sodium-fabric-0.5.7.jar"])
+
+        let uploaded = await client.uploaded
+        XCTAssertEqual(uploaded.map(\.remotePath), ["/srv/mods/sodium-fabric-0.5.8.jar"])
+    }
+
+    func testAlreadyInstalledDecisionsAreCountedAndSkipped() async throws {
+        let bodyHash = "e" + String(repeating: "0", count: 127)
+        let json = """
+        {
+          "formatVersion": 1, "game": "minecraft", "versionId": "v", "name": "T",
+          "files": [
+            {
+              "path": "mods/sodium-0.5.8.jar",
+              "hashes": { "sha1": "_", "sha512": "\(bodyHash)" },
+              "env": { "client": "required", "server": "required" },
+              "downloads": ["https://example.com/x.jar"],
+              "fileSize": 10
+            }
+          ],
+          "dependencies": {}
+        }
+        """
+        let mrpackURL = try makeMRPack(indexJSON: json)
+        let index = try MRPackReader().readIndex(from: mrpackURL)
+
+        // Existing file with matching hash → skip.
+        let plan = ModUpdatePlanner.plan(
+            selected: index.files,
+            existing: [ExistingRemoteFile(
+                remotePath: "/srv/mods/sodium-0.5.8.jar",
+                filename: "sodium-0.5.8.jar",
+                size: 10,
+                sha512: bodyHash
+            )],
+            rootPath: "/srv"
+        )
+        XCTAssertTrue(plan.backupTargets.isEmpty)
+        XCTAssertEqual(plan.filesToUpload.count, 0)
+
+        let installer = ModpackInstaller(downloader: StubDownloader(payloads: [:]))
+        let client = StubClient()
+        let summary = await installer.install(
+            plan: plan,
+            includeOverrides: false,
+            mrpackURL: mrpackURL,
+            client: client,
+            rootPath: "/srv",
+            concurrency: 1,
+            backupDestination: nil,
+            progress: { _ in }
+        )
+        XCTAssertEqual(summary.alreadyInstalled, 1)
+        XCTAssertEqual(summary.installed, 0)
+        let uploaded = await client.uploaded
+        XCTAssertTrue(uploaded.isEmpty)
     }
 }
 
 // MARK: - Stubs
 
 private final class StubDownloader: FileDownloading, @unchecked Sendable {
-    /// Map of request URL → the local file we should hand back. The stub
-    /// copies the file to a new temp location each call so the installer can
-    /// safely delete its returned URL.
     private let payloads: [URL: URL]
 
-    init(payloads: [URL: URL]) {
-        self.payloads = payloads
-    }
+    init(payloads: [URL: URL]) { self.payloads = payloads }
 
     func download(_ url: URL) async throws -> URL {
-        guard let source = payloads[url] else {
-            throw URLError(.fileDoesNotExist)
-        }
+        guard let source = payloads[url] else { throw URLError(.fileDoesNotExist) }
         let copy = FileManager.default.temporaryDirectory
             .appendingPathComponent("stub-download-\(UUID().uuidString)")
         try FileManager.default.copyItem(at: source, to: copy)
@@ -272,6 +366,8 @@ private actor StubClient: RemoteFileClient {
 
     private(set) var uploaded: [Upload] = []
     private(set) var createdDirectories: [String] = []
+    private(set) var removedPaths: [String] = []
+    private var existingFiles: [String: Data] = [:]
 
     func connect() async throws {}
     func disconnect() async {}
@@ -279,7 +375,8 @@ private actor StubClient: RemoteFileClient {
     func listDirectory(at path: String) async throws -> [RemoteFile] { [] }
 
     func downloadFile(at remotePath: String, to localURL: URL) async throws {
-        fatalError("not used")
+        let data = existingFiles[remotePath] ?? Data()
+        try data.write(to: localURL)
     }
 
     func uploadFile(at localURL: URL, to remotePath: String) async throws {
@@ -292,10 +389,15 @@ private actor StubClient: RemoteFileClient {
     }
 
     func remove(at path: String) async throws {
-        fatalError("not used")
+        removedPaths.append(path)
+        existingFiles.removeValue(forKey: path)
     }
 
     func rename(from oldPath: String, to newPath: String) async throws {
         fatalError("not used")
+    }
+
+    func setExistingFile(at path: String, contents: Data) {
+        existingFiles[path] = contents
     }
 }

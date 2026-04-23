@@ -129,15 +129,17 @@ final class ConnectionListViewModel: ObservableObject {
             try vault.setPassphrase(passphrase, for: connection.id)
         }
         try await manager.add(connection)
-        // A single umbrella domain hosts all servers — just prod Finder to
-        // re-list the root so the new server folder appears.
+        // Guarantee the umbrella domain exists before signalling — otherwise
+        // signalEnumerator no-ops and the new server won't appear the next
+        // time the user opens Finder. Belt-and-braces against a race with
+        // bootstrapDomainsOnce() on first launch.
+        try? await domains.ensureMoorDomainRegistered()
+        // A single umbrella domain hosts all servers. signalEnumerator marks
+        // the root as dirty inside fileproviderd, so next time Finder lists
+        // the Moor folder (whether now or hours later) it re-enumerates and
+        // picks up the new server from the shared Keychain.
         await domains.signalMoorRootRefresh()
         await refresh()
-        // Automatically open Finder on the new server's folder — same effect
-        // as the user clicking Reveal in Finder. activateFileViewerSelecting
-        // surfaces Finder and forces the extension to enumerate, so the new
-        // server appears without a manual refresh.
-        await revealInFinder(connection)
     }
 
     func update(_ connection: ServerConnection, password: String?, passphrase: String?) async throws {
@@ -283,25 +285,82 @@ final class ConnectionListViewModel: ObservableObject {
         }
     }
 
+    /// Entry point for drop-on-detail-view. Iterates enabled
+    /// `ConnectionDropHandler`s in registration order; the first one that
+    /// claims the files gets to resolve them into a `ConnectionDropAction`.
+    ///
+    /// Files are copied into Moor's sandbox first so that downstream reads
+    /// (archive open, entry extract, install pipeline) never touch the
+    /// user-provided URL again. Without this, a `.mrpack` located inside
+    /// another app's container (e.g. a launcher's Containers directory)
+    /// triggers macOS's "access data from other apps" consent prompt on
+    /// every read.
+    func handleDrop(_ fileURLs: [URL], onto connection: ServerConnection) {
+        guard !fileURLs.isEmpty else { return }
+        Task.detached { [weak self] in
+            let sandboxed = Self.copyIntoSandbox(fileURLs)
+            await MainActor.run {
+                guard let self else { return }
+                guard !sandboxed.isEmpty else {
+                    MoorLog.plugin.error("Drop file copy failed; nothing to hand to plugins")
+                    return
+                }
+                for handler in MoorPluginRegistry.shared.connectionDropHandlers() {
+                    guard handler.canHandle(fileURLs: sandboxed) else { continue }
+                    if let action = handler.resolve(fileURLs: sandboxed, connection: connection) {
+                        self.pendingDropAction = action
+                        return
+                    }
+                }
+                MoorLog.plugin.info("No plugin claimed drop of \(sandboxed.count, privacy: .public) file(s)")
+                Self.cleanupSandboxCopies(sandboxed)
+            }
+        }
+    }
+
+    /// Copies each source URL into a fresh per-drop subdirectory under
+    /// `FileManager.temporaryDirectory`. Wraps access in
+    /// `startAccessingSecurityScopedResource` to honor the security scope
+    /// macOS hands us via drag-drop / file pickers. Returns only the URLs it
+    /// successfully copied.
+    nonisolated static func copyIntoSandbox(_ sources: [URL]) -> [URL] {
+        var copies: [URL] = []
+        for source in sources {
+            let accessing = source.startAccessingSecurityScopedResource()
+            defer { if accessing { source.stopAccessingSecurityScopedResource() } }
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("moor-drop-\(UUID().uuidString)", isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let dest = dir.appendingPathComponent(source.lastPathComponent)
+                try FileManager.default.copyItem(at: source, to: dest)
+                copies.append(dest)
+            } catch {
+                MoorLog.app.error(
+                    "Drop file copy failed for \(source.lastPathComponent, privacy: .public): \(String(describing: error), privacy: .public)"
+                )
+                try? FileManager.default.removeItem(at: dir)
+            }
+        }
+        return copies
+    }
+
+    /// Deletes the `moor-drop-<uuid>/` parent of each URL. Safe to call more
+    /// than once; a missing path is not an error.
+    nonisolated static func cleanupSandboxCopies(_ urls: [URL]) {
+        for url in urls {
+            let parent = url.deletingLastPathComponent()
+            if parent.lastPathComponent.hasPrefix("moor-drop-") {
+                try? FileManager.default.removeItem(at: parent)
+            }
+        }
+    }
+
     /// Entry point for the `moor://delete-request` URL scheme: the File
     /// Provider extension refused a delete on a protected path and asked the
     /// main app to confirm. Resolves the matching `ProtectedPath` to pick up
     /// the reason + typed-confirmation flag, then surfaces
     /// `pendingDeleteRequest` so the sheet binds to it.
-    /// Entry point for drop-on-detail-view. Iterates enabled
-    /// `ConnectionDropHandler`s in registration order; the first one that
-    /// claims the files gets to resolve them into a `ConnectionDropAction`.
-    func handleDrop(_ fileURLs: [URL], onto connection: ServerConnection) {
-        guard !fileURLs.isEmpty else { return }
-        for handler in MoorPluginRegistry.shared.connectionDropHandlers() {
-            guard handler.canHandle(fileURLs: fileURLs) else { continue }
-            if let action = handler.resolve(fileURLs: fileURLs, connection: connection) {
-                pendingDropAction = action
-                return
-            }
-        }
-        MoorLog.plugin.info("No plugin claimed drop of \(fileURLs.count, privacy: .public) file(s)")
-    }
 
     func presentDeleteConfirmation(connectionID: UUID, path: String) {
         let all = ProtectedPathRegistry().protectedPaths(connectionID: connectionID)

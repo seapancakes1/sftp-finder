@@ -36,13 +36,18 @@ public struct URLSessionDownloader: FileDownloading {
 /// `.mrpack` zip and uploaded after mods, with `server-overrides/` layered
 /// on top of `overrides/` per spec.
 ///
-/// Concurrency: a single `TaskGroup` keeps `concurrency` file pipelines
-/// in-flight. Each pipeline is download → hash-verify → upload. Uploads
-/// serialize naturally on the shared client actor.
+/// M3-plus: install is **update-aware**. Callers pass in a
+/// `ModUpdatePlan` computed from the pre-listed server mods folder — the
+/// installer backs up any "about to be replaced" jars to a local zip (via
+/// `ModBackup`) and removes them from the server before uploading the new
+/// versions. "Already installed" decisions are reported in the summary but
+/// do no I/O.
 public actor ModpackInstaller {
     public struct Progress: Sendable {
         public enum Phase: String, Sendable {
             case preparing
+            case backingUp
+            case removingOldVersions
             case downloading
             case applyingOverrides
             case done
@@ -67,7 +72,8 @@ public actor ModpackInstaller {
 
         public enum Status: Sendable, Equatable {
             case installed
-            case skippedClientOnly
+            case updated(oldFilename: String)
+            case alreadyInstalled
             case failed(reason: String)
         }
 
@@ -80,9 +86,12 @@ public actor ModpackInstaller {
 
     public struct Summary: Sendable {
         public let installed: Int
-        public let skippedClientOnly: Int
+        public let updated: Int
+        public let alreadyInstalled: Int
         public let overridesCopied: Int
         public let outcomes: [Outcome]
+        /// Path to the zip of replaced jars, if any were backed up.
+        public let backupArchiveURL: URL?
 
         public var failures: [Outcome] {
             outcomes.filter {
@@ -94,28 +103,107 @@ public actor ModpackInstaller {
 
     private let downloader: any FileDownloading
     private let reader: MRPackReader
+    private let modBackup: ModBackup
 
     public init(
         downloader: any FileDownloading = URLSessionDownloader(),
-        reader: MRPackReader = MRPackReader()
+        reader: MRPackReader = MRPackReader(),
+        modBackup: ModBackup = ModBackup()
     ) {
         self.downloader = downloader
         self.reader = reader
+        self.modBackup = modBackup
     }
 
     public func install(
-        index: ModrinthIndex,
+        plan: ModUpdatePlan,
+        includeOverrides: Bool,
         mrpackURL: URL,
         client: any RemoteFileClient,
         rootPath: String,
         concurrency: Int = 4,
+        backupDestination: URL?,
         progress: @Sendable @escaping (Progress) -> Void
     ) async -> Summary {
         progress(Progress(phase: .preparing, filesDone: 0, filesTotal: 0, currentFile: nil))
 
-        let toInstall = index.files.filter { $0.shouldInstallOnServer }
-        let skippedClientOnly = index.files.count - toInstall.count
+        var outcomes: [Outcome] = []
+        var backupArchiveURL: URL? = nil
 
+        // 1. Back up any jars that will be replaced. If the user asked for a
+        // backup destination and there are targets, we do this first — a
+        // failed backup aborts the whole install so the user never loses old
+        // jars to a partial update.
+        if let backupDestination, !plan.backupTargets.isEmpty {
+            progress(Progress(
+                phase: .backingUp,
+                filesDone: 0,
+                filesTotal: plan.backupTargets.count,
+                currentFile: nil
+            ))
+            do {
+                try await modBackup.backup(
+                    targets: plan.backupTargets,
+                    client: client,
+                    destination: backupDestination,
+                    onProgress: { done, total in
+                        progress(Progress(
+                            phase: .backingUp,
+                            filesDone: done,
+                            filesTotal: total,
+                            currentFile: nil
+                        ))
+                    }
+                )
+                backupArchiveURL = backupDestination
+            } catch {
+                outcomes.append(Outcome(
+                    path: "<backup>",
+                    status: .failed(reason: "Backup failed: \(error). Install aborted.")
+                ))
+                progress(Progress(phase: .done, filesDone: 0, filesTotal: 0, currentFile: nil))
+                return makeSummary(outcomes: outcomes, overridesCopied: 0, backupArchiveURL: nil)
+            }
+        }
+
+        // 2. Remove old-version jars from the server. Only runs after a
+        // successful backup (or if no targets existed).
+        if !plan.backupTargets.isEmpty {
+            progress(Progress(
+                phase: .removingOldVersions,
+                filesDone: 0,
+                filesTotal: plan.backupTargets.count,
+                currentFile: nil
+            ))
+            for (idx, target) in plan.backupTargets.enumerated() {
+                if Task.isCancelled { break }
+                do {
+                    try await client.remove(at: target.remotePath)
+                } catch {
+                    outcomes.append(Outcome(
+                        path: target.remotePath,
+                        status: .failed(reason: "Couldn't remove old version: \(error)")
+                    ))
+                }
+                progress(Progress(
+                    phase: .removingOldVersions,
+                    filesDone: idx + 1,
+                    filesTotal: plan.backupTargets.count,
+                    currentFile: target.filename
+                ))
+            }
+        }
+
+        // 3. Record skip decisions up front so they show in the summary.
+        for decision in plan.filesToSkip {
+            outcomes.append(Outcome(
+                path: decision.incoming.path,
+                status: .alreadyInstalled
+            ))
+        }
+
+        // 4. Download + verify + upload the files the plan says to install.
+        let toInstall = plan.filesToUpload
         progress(Progress(
             phase: .downloading,
             filesDone: 0,
@@ -123,9 +211,7 @@ public actor ModpackInstaller {
             currentFile: nil
         ))
 
-        var outcomes: [Outcome] = []
         var done = 0
-
         await withTaskGroup(of: Outcome.self) { group in
             let limit = max(1, min(concurrency, toInstall.count))
             var iterator = toInstall.makeIterator()
@@ -153,78 +239,85 @@ public actor ModpackInstaller {
             }
         }
 
-        // Overrides. Spec: apply `overrides/` first, then `server-overrides/`
-        // (overwrites). Within each, path order for reproducibility.
-        let overrideEntries: [MRPackReader.OverrideEntry]
-        do {
-            overrideEntries = try reader.listOverrides(from: mrpackURL)
-        } catch {
-            outcomes.append(Outcome(
-                path: "<overrides>",
-                status: .failed(reason: "Could not list overrides: \(error)")
-            ))
-            let summary = makeSummary(outcomes: outcomes, skippedClientOnly: skippedClientOnly, overridesCopied: 0)
-            progress(Progress(phase: .done, filesDone: done, filesTotal: toInstall.count, currentFile: nil))
-            return summary
-        }
-
-        let sortedOverrides = overrideEntries.sorted { a, b in
-            if a.kind == b.kind { return a.relativePath < b.relativePath }
-            return a.kind == .overrides
-        }
-
-        progress(Progress(
-            phase: .applyingOverrides,
-            filesDone: 0,
-            filesTotal: sortedOverrides.count,
-            currentFile: nil
-        ))
-
+        // 5. Overrides. Optional per user's checkbox. Apply `overrides/` first,
+        // then `server-overrides/` (overwrites). Within each, path order for
+        // reproducibility.
         var overridesCopied = 0
-        for (idx, entry) in sortedOverrides.enumerated() {
-            if Task.isCancelled {
-                outcomes.append(Outcome(path: entry.relativePath, status: .failed(reason: "Cancelled")))
-                continue
-            }
-            let temp = FileManager.default.temporaryDirectory
-                .appendingPathComponent("moor-override-\(UUID().uuidString)")
-            defer { try? FileManager.default.removeItem(at: temp) }
+        if includeOverrides {
+            let overrideEntries: [MRPackReader.OverrideEntry]
             do {
-                try reader.extract(entry, from: mrpackURL, to: temp)
-                let remotePath = Self.joining(entry.relativePath, under: rootPath)
-                try await Self.ensureParentDirectories(for: remotePath, client: client)
-                try await client.uploadFile(at: temp, to: remotePath)
-                overridesCopied += 1
+                overrideEntries = try reader.listOverrides(from: mrpackURL)
             } catch {
                 outcomes.append(Outcome(
-                    path: entry.relativePath,
-                    status: .failed(reason: "override: \(error)")
+                    path: "<overrides>",
+                    status: .failed(reason: "Could not list overrides: \(error)")
                 ))
+                progress(Progress(phase: .done, filesDone: done, filesTotal: toInstall.count, currentFile: nil))
+                return makeSummary(
+                    outcomes: outcomes,
+                    overridesCopied: 0,
+                    backupArchiveURL: backupArchiveURL
+                )
             }
+
+            let sortedOverrides = overrideEntries.sorted { a, b in
+                if a.kind == b.kind { return a.relativePath < b.relativePath }
+                return a.kind == .overrides
+            }
+
             progress(Progress(
                 phase: .applyingOverrides,
-                filesDone: idx + 1,
+                filesDone: 0,
                 filesTotal: sortedOverrides.count,
-                currentFile: entry.relativePath
+                currentFile: nil
             ))
+
+            for (idx, entry) in sortedOverrides.enumerated() {
+                if Task.isCancelled {
+                    outcomes.append(Outcome(path: entry.relativePath, status: .failed(reason: "Cancelled")))
+                    continue
+                }
+                let temp = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("moor-override-\(UUID().uuidString)")
+                defer { try? FileManager.default.removeItem(at: temp) }
+                do {
+                    try reader.extract(entry, from: mrpackURL, to: temp)
+                    let remotePath = Self.joining(entry.relativePath, under: rootPath)
+                    try await Self.ensureParentDirectories(for: remotePath, client: client)
+                    try await client.uploadFile(at: temp, to: remotePath)
+                    overridesCopied += 1
+                } catch {
+                    outcomes.append(Outcome(
+                        path: entry.relativePath,
+                        status: .failed(reason: "override: \(error)")
+                    ))
+                }
+                progress(Progress(
+                    phase: .applyingOverrides,
+                    filesDone: idx + 1,
+                    filesTotal: sortedOverrides.count,
+                    currentFile: entry.relativePath
+                ))
+            }
         }
 
         progress(Progress(phase: .done, filesDone: done, filesTotal: toInstall.count, currentFile: nil))
         return makeSummary(
             outcomes: outcomes,
-            skippedClientOnly: skippedClientOnly,
-            overridesCopied: overridesCopied
+            overridesCopied: overridesCopied,
+            backupArchiveURL: backupArchiveURL
         )
     }
 
     // MARK: - Per-file pipeline
 
     private func installFile(
-        _ file: ModrinthIndex.FileEntry,
+        _ decision: ModUpdateDecision,
         client: any RemoteFileClient,
         rootPath: String,
         downloader: any FileDownloading
     ) async -> Outcome {
+        let file = decision.incoming
         guard let downloadURL = file.downloads.first else {
             return Outcome(path: file.path, status: .failed(reason: "Empty downloads[] in index"))
         }
@@ -244,7 +337,13 @@ public actor ModpackInstaller {
             let remotePath = Self.joining(file.path, under: rootPath)
             try await Self.ensureParentDirectories(for: remotePath, client: client)
             try await client.uploadFile(at: localURL, to: remotePath)
-            return Outcome(path: file.path, status: .installed)
+
+            switch decision.classification {
+            case .replacingExistingVersion(_, let oldFilename):
+                return Outcome(path: file.path, status: .updated(oldFilename: oldFilename))
+            case .new, .alreadyInstalled:
+                return Outcome(path: file.path, status: .installed)
+            }
         } catch {
             return Outcome(path: file.path, status: .failed(reason: String(describing: error)))
         }
@@ -254,18 +353,25 @@ public actor ModpackInstaller {
 
     private func makeSummary(
         outcomes: [Outcome],
-        skippedClientOnly: Int,
-        overridesCopied: Int
+        overridesCopied: Int,
+        backupArchiveURL: URL?
     ) -> Summary {
-        let installed = outcomes.filter {
-            if case .installed = $0.status { return true }
-            return false
-        }.count
+        var installed = 0, updated = 0, alreadyInstalled = 0
+        for outcome in outcomes {
+            switch outcome.status {
+            case .installed: installed += 1
+            case .updated: updated += 1
+            case .alreadyInstalled: alreadyInstalled += 1
+            case .failed: break
+            }
+        }
         return Summary(
             installed: installed,
-            skippedClientOnly: skippedClientOnly,
+            updated: updated,
+            alreadyInstalled: alreadyInstalled,
             overridesCopied: overridesCopied,
-            outcomes: outcomes
+            outcomes: outcomes,
+            backupArchiveURL: backupArchiveURL
         )
     }
 
@@ -277,10 +383,6 @@ public actor ModpackInstaller {
         return "\(leading)\(trimmedRoot)/\(relative)"
     }
 
-    /// Best-effort recursive parent-directory creation. `RemoteFileClient.createDirectory`
-    /// per-protocol treats "already exists" as a non-error in our implementations;
-    /// `try?` absorbs any residual ambiguity so uploads aren't blocked by a
-    /// harmless "already exists".
     static func ensureParentDirectories(for path: String, client: any RemoteFileClient) async throws {
         var segments: [String] = []
         var current = (path as NSString).deletingLastPathComponent
