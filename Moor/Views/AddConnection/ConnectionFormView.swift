@@ -27,6 +27,7 @@ struct ConnectionFormView: View {
         Form {
             Section("Server") {
                 TextField("Nickname", text: $form.nickname)
+                    .autocorrectionDisabled()
                 HStack {
                     Picker("Protocol", selection: $form.networkProtocol) {
                         ForEach(NetworkProtocol.allCases, id: \.self) { p in

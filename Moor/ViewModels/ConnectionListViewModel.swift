@@ -37,6 +37,63 @@ final class ConnectionListViewModel: ObservableObject {
     func refresh() async {
         connections = await manager.list()
         await bootstrapDomainsOnce()
+        refreshAllStatuses()
+    }
+
+    // MARK: - Background status refresh
+
+    /// Per-connection timestamp of the last background status check. Keeps us
+    /// from re-testing a server we just tested on every window focus event.
+    private var lastStatusCheckAt: [UUID: Date] = [:]
+    private var inFlightStatusChecks: Set<UUID> = []
+    private let statusCacheLifetime: TimeInterval = 120
+    private let maxConcurrentStatusChecks = 3
+
+    /// Kicks off status checks for every connection whose last check is stale
+    /// (or missing). Fire-and-forget — status dots update as each check lands.
+    /// Skips connections already being tested, and throttles per-connection so
+    /// rapid `.active` scene-phase transitions don't re-hammer servers.
+    func refreshAllStatuses(force: Bool = false) {
+        let now = Date()
+        let targets = connections.filter { conn in
+            if inFlightStatusChecks.contains(conn.id) { return false }
+            if force { return true }
+            guard let last = lastStatusCheckAt[conn.id] else { return true }
+            return now.timeIntervalSince(last) >= statusCacheLifetime
+        }
+        guard !targets.isEmpty else { return }
+        for conn in targets { inFlightStatusChecks.insert(conn.id) }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runStatusChecks(targets: targets, limit: self.maxConcurrentStatusChecks)
+        }
+    }
+
+    private func runStatusChecks(targets: [ServerConnection], limit: Int) async {
+        await withTaskGroup(of: Void.self) { group in
+            var index = 0
+            let initial = min(limit, targets.count)
+            for _ in 0..<initial {
+                let conn = targets[index]; index += 1
+                group.addTask { @MainActor [weak self] in
+                    await self?.performStatusCheck(connection: conn)
+                }
+            }
+            for await _ in group {
+                guard index < targets.count else { continue }
+                let conn = targets[index]; index += 1
+                group.addTask { @MainActor [weak self] in
+                    await self?.performStatusCheck(connection: conn)
+                }
+            }
+        }
+    }
+
+    private func performStatusCheck(connection: ServerConnection) async {
+        _ = await testAndTrackConnection(connection, silent: true)
+        lastStatusCheckAt[connection.id] = Date()
+        inFlightStatusChecks.remove(connection.id)
     }
 
     func add(_ connection: ServerConnection, password: String?, passphrase: String?) async throws {
@@ -51,6 +108,11 @@ final class ConnectionListViewModel: ObservableObject {
         // re-list the root so the new server folder appears.
         await domains.signalMoorRootRefresh()
         await refresh()
+        // Automatically open Finder on the new server's folder — same effect
+        // as the user clicking Reveal in Finder. activateFileViewerSelecting
+        // surfaces Finder and forces the extension to enumerate, so the new
+        // server appears without a manual refresh.
+        await revealInFinder(connection)
     }
 
     func update(_ connection: ServerConnection, password: String?, passphrase: String?) async throws {
@@ -122,7 +184,7 @@ final class ConnectionListViewModel: ObservableObject {
     }
 
     @discardableResult
-    func testAndTrackConnection(_ connection: ServerConnection) async -> TestOutcome {
+    func testAndTrackConnection(_ connection: ServerConnection, silent: Bool = false) async -> TestOutcome {
         statuses[connection.id] = .connecting
         do {
             let credentials = try vault.resolve(for: connection)
@@ -132,7 +194,11 @@ final class ConnectionListViewModel: ObservableObject {
                 knownHosts: knownHosts
             )
             statuses[connection.id] = .connected(since: Date())
-            await notifications.post(.connectionEstablished(nickname: connection.nickname))
+            // Background refreshes shouldn't spam the user with OS-level
+            // "Connected to X" banners; only user-initiated tests notify.
+            if !silent {
+                await notifications.post(.connectionEstablished(nickname: connection.nickname))
+            }
             let fingerprint = result.fingerprint?.display ?? "Connected"
             return .success(fingerprint: fingerprint)
         } catch let mismatch as HostKeyMismatchError {

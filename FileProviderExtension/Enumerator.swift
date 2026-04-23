@@ -12,17 +12,23 @@ final class MoorEnumerator: NSObject, NSFileProviderEnumerator {
     private let container: ItemLocation
     private let connect: ClientFactory
     private let connectionsLookup: ConnectionsLookup
+    private let childCountCache: FolderCountCache
+    private let errorTracker: EnumerationErrorTracker
 
     init(
         containerItemIdentifier: NSFileProviderItemIdentifier,
         container: ItemLocation,
         connect: @escaping ClientFactory,
-        connections: @escaping ConnectionsLookup
+        connections: @escaping ConnectionsLookup,
+        childCountCache: FolderCountCache,
+        errorTracker: EnumerationErrorTracker
     ) {
         self.containerItemIdentifier = containerItemIdentifier
         self.container = container
         self.connect = connect
         self.connectionsLookup = connections
+        self.childCountCache = childCountCache
+        self.errorTracker = errorTracker
         super.init()
     }
 
@@ -35,6 +41,7 @@ final class MoorEnumerator: NSObject, NSFileProviderEnumerator {
         if containerItemIdentifier == .workingSet {
             observer.didEnumerate([])
             observer.finishEnumerating(upTo: nil)
+            errorTracker.clearIfNeeded(for: containerItemIdentifier)
             return
         }
 
@@ -46,6 +53,7 @@ final class MoorEnumerator: NSObject, NSFileProviderEnumerator {
             MoorLog.fileProvider.info("enumerateItems: moorRoot returning \(items.count, privacy: .public) server folders")
             observer.didEnumerate(items)
             observer.finishEnumerating(upTo: nil)
+            errorTracker.clearIfNeeded(for: containerItemIdentifier)
 
         case .serverRoot(let serverID):
             enumerateRemote(serverID: serverID, remotePath: nil, observer: observer)
@@ -59,6 +67,8 @@ final class MoorEnumerator: NSObject, NSFileProviderEnumerator {
         let container = self.container
         let parentIdentifier = containerItemIdentifier
         let connect = self.connect
+        let cache = self.childCountCache
+        let errorTracker = self.errorTracker
         Task {
             do {
                 MoorLog.fileProvider.info("enumerateItems: connecting to \(serverID.uuidString, privacy: .public)")
@@ -66,22 +76,46 @@ final class MoorEnumerator: NSObject, NSFileProviderEnumerator {
                 let path = remotePath ?? (connection.defaultRemotePath.map(RemotePath.normalize) ?? RemotePath.rootPath)
                 MoorLog.fileProvider.info("enumerateItems: listDirectory(\(path, privacy: .public))")
                 let entries = try await client.listDirectory(at: path)
-                let items = entries.map { MoorFileProviderItem.forRemote($0, serverID: serverID, parent: parentIdentifier) }
+                cache.record(serverID: serverID, path: path, count: entries.count)
+                let items = entries.map { entry in
+                    let cachedCount = entry.isDirectory
+                        ? cache.count(serverID: serverID, path: entry.path)
+                        : nil
+                    return MoorFileProviderItem.forRemote(
+                        entry,
+                        serverID: serverID,
+                        parent: parentIdentifier,
+                        childItemCount: cachedCount
+                    )
+                }
                 MoorLog.fileProvider.info("enumerateItems: returning \(items.count, privacy: .public) items")
                 observer.didEnumerate(items)
                 observer.finishEnumerating(upTo: nil)
+                errorTracker.clearIfNeeded(for: parentIdentifier)
             } catch {
-                MoorLog.fileProvider.error("enumerateItems FAILED location=\(String(describing: container), privacy: .public): \(String(describing: error), privacy: .public)")
-                observer.finishEnumeratingWithError(FileProviderErrorMapper.map(error))
+                let mapped = FileProviderErrorMapper.map(error)
+                MoorLog.fileProvider.error("enumerateItems FAILED location=\(String(describing: container), privacy: .public) raw=\(String(reflecting: error), privacy: .public) mapped=\(mapped.domain, privacy: .public)/\(mapped.code, privacy: .public)")
+                errorTracker.record(mapped, for: parentIdentifier)
+                observer.finishEnumeratingWithError(mapped)
             }
         }
     }
 
     func enumerateChanges(for observer: NSFileProviderChangeObserver, from syncAnchor: NSFileProviderSyncAnchor) {
+        // We don't track incremental changes — the remote server is the
+        // source of truth and we re-list on every enumeration. We also return
+        // nil from currentSyncAnchor below, so fileproviderd shouldn't call
+        // this path. If it does anyway, say "no changes" rather than throwing
+        // syncAnchorExpired — that used to trigger a hot loop with
+        // fileproviderd re-enumerating forever.
         observer.finishEnumeratingChanges(upTo: syncAnchor, moreComing: false)
     }
 
     func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {
-        completionHandler(NSFileProviderSyncAnchor(Data("v1".utf8)))
+        // Opt out of incremental change tracking. Returning nil tells
+        // fileproviderd not to call enumerateChanges at all — user-initiated
+        // refresh still works via NSFileProviderManager.signalEnumerator,
+        // which triggers a fresh enumerateItems regardless of anchor state.
+        completionHandler(nil)
     }
 }

@@ -28,6 +28,7 @@ private struct GeneralSettingsView: View {
     @AppStorage("moor.showDockIcon") private var showDockIcon: Bool = true
     @State private var isResetting = false
     @State private var resetDidComplete = false
+    @State private var showFinderTip = false
 
     var body: some View {
         Form {
@@ -70,6 +71,15 @@ private struct GeneralSettingsView: View {
                 Text("Use this if Moor's folders in Finder look stale, show the wrong icon, or fail to refresh.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                Button("Not seeing Moor in Finder?") { showFinderTip = true }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                    .popover(isPresented: $showFinderTip, arrowEdge: .bottom) {
+                        FinderSidebarTip()
+                            .padding(14)
+                            .frame(width: 280)
+                    }
             }
         }
         .formStyle(.grouped)

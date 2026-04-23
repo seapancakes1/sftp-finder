@@ -65,7 +65,9 @@ public struct KeychainStore: Sendable {
         }
     }
 
-    private func baseQuery(account: String) -> [String: Any] {
+    // Internal for @testable access — KeychainStoreTests asserts the
+    // data-protection flag is set whenever an access group is configured.
+    internal func baseQuery(account: String) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -73,7 +75,14 @@ public struct KeychainStore: Sendable {
             kSecAttrSynchronizable as String: false,
         ]
         if let accessGroup {
+            // On macOS, `keychain-access-groups` only silences the
+            // cross-process "wants to use your confidential information"
+            // prompt when items live in the data-protection keychain.
+            // Without this flag items land in the file-based login
+            // keychain, which gates every read by a different signed
+            // process (here: the File Provider extension).
             query[kSecAttrAccessGroup as String] = accessGroup
+            query[kSecUseDataProtectionKeychain as String] = true
         }
         return query
     }

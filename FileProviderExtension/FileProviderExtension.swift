@@ -13,9 +13,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     private let vault = CredentialVault()
     private let cachedConnections = OSAllocatedUnfairLock<[ServerConnection]>(initialState: [])
     private let clientsByServer = OSAllocatedUnfairLock<[UUID: any RemoteFileClient]>(initialState: [:])
+    private let childCountCache = FolderCountCache()
+    private let errorTracker: EnumerationErrorTracker
 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
+        self.errorTracker = EnumerationErrorTracker(domain: domain)
         super.init()
         MoorLog.fileProvider.info("init(domain: \(domain.identifier.rawValue, privacy: .public))")
         reloadConnections()
@@ -63,6 +66,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 
         reloadConnections()
         guard let connection = connection(for: serverID) else {
+            MoorLog.fileProvider.error("client(for:): no connection with id=\(serverID.uuidString, privacy: .public); cached=\(self.connections().count, privacy: .public)")
             throw NSFileProviderError(.noSuchItem)
         }
 
@@ -217,6 +221,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     }
                     try await client.uploadFile(at: url, to: newPath)
                 }
+                childCountCache.invalidate(serverID: serverID, path: parentPath)
                 let created = MoorFileProviderItem(
                     itemIdentifier: ItemLocation.file(serverID: serverID, path: newPath).identifier,
                     parentItemIdentifier: itemTemplate.parentItemIdentifier,
@@ -262,6 +267,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 let pathChanged = changedFields.contains(.parentItemIdentifier) || changedFields.contains(.filename)
                 if pathChanged && oldPath != newPath {
                     try await client.rename(from: oldPath, to: newPath)
+                    let oldParentPath = RemotePath.parent(of: oldPath)
+                    childCountCache.invalidate(serverID: serverID, path: oldParentPath)
+                    childCountCache.invalidate(serverID: serverID, path: newParentPath)
                 }
                 if changedFields.contains(.contents), let newContents {
                     try await client.uploadFile(at: newContents, to: newPath)
@@ -299,6 +307,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             do {
                 let (client, _) = try await client(for: serverID)
                 try await client.remove(at: path)
+                childCountCache.invalidate(serverID: serverID, path: RemotePath.parent(of: path))
                 completionHandler(nil)
             } catch {
                 completionHandler(FileProviderErrorMapper.map(error))
@@ -401,7 +410,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             containerItemIdentifier: containerItemIdentifier,
             container: location,
             connect: connectFn,
-            connections: lookupFn
+            connections: lookupFn,
+            childCountCache: childCountCache,
+            errorTracker: errorTracker
         )
     }
 

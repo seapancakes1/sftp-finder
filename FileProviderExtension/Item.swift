@@ -6,7 +6,13 @@ import MoorCore
 /// about on macOS. `contentType` is mandatory or items silently fail to appear.
 /// `itemVersion` is also required by fileproviderd — missing it force-kills
 /// the extension.
-final class MoorFileProviderItem: NSObject, NSFileProviderItem {
+final class MoorFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderItemDecorating {
+    /// Decoration declared in the FPE Info.plist under
+    /// `NSExtension.NSFileProviderDecorations`. Applied to connection-root
+    /// items so Finder overlays a drive glyph, visually separating servers
+    /// from regular folders nested inside them.
+    static let serverDecoration = NSFileProviderItemDecorationIdentifier("co.later.Moor.decoration.server")
+
     let itemIdentifier: NSFileProviderItemIdentifier
     let parentItemIdentifier: NSFileProviderItemIdentifier
     let filename: String
@@ -14,6 +20,8 @@ final class MoorFileProviderItem: NSObject, NSFileProviderItem {
     let documentSize: NSNumber?
     let contentModificationDate: Date?
     let capabilities: NSFileProviderItemCapabilities
+    let decorations: [NSFileProviderItemDecorationIdentifier]?
+    let childItemCount: NSNumber?
     private let versionSeed: Data
 
     var itemVersion: NSFileProviderItemVersion {
@@ -35,7 +43,8 @@ final class MoorFileProviderItem: NSObject, NSFileProviderItem {
         filename: String,
         isDirectory: Bool,
         size: Int64?,
-        modificationDate: Date?
+        modificationDate: Date?,
+        childItemCount: Int? = nil
     ) {
         self.itemIdentifier = itemIdentifier
         self.parentItemIdentifier = parentItemIdentifier
@@ -57,6 +66,8 @@ final class MoorFileProviderItem: NSObject, NSFileProviderItem {
         }
         self.documentSize = size.map { NSNumber(value: $0) }
         self.contentModificationDate = modificationDate
+        self.decorations = nil
+        self.childItemCount = isDirectory ? childItemCount.map { NSNumber(value: $0) } : nil
         self.versionSeed = Data([0])
         super.init()
     }
@@ -67,6 +78,7 @@ final class MoorFileProviderItem: NSObject, NSFileProviderItem {
         filename: String,
         contentType: UTType,
         capabilities: NSFileProviderItemCapabilities,
+        decorations: [NSFileProviderItemDecorationIdentifier]? = nil,
         versionSeed: String
     ) {
         self.itemIdentifier = itemIdentifier
@@ -76,15 +88,21 @@ final class MoorFileProviderItem: NSObject, NSFileProviderItem {
         self.capabilities = capabilities
         self.documentSize = nil
         self.contentModificationDate = nil
+        self.decorations = decorations
+        self.childItemCount = nil
         self.versionSeed = Data(versionSeed.utf8)
         super.init()
     }
 
     /// Item for a real remote file/folder hosted on a specific server.
+    /// `childItemCount` is consulted only for directories — pass the cached
+    /// entry count so Finder can render the "has content" icon variant
+    /// without the user opening the folder first.
     static func forRemote(
         _ remote: RemoteFile,
         serverID: UUID,
-        parent: NSFileProviderItemIdentifier
+        parent: NSFileProviderItemIdentifier,
+        childItemCount: Int? = nil
     ) -> MoorFileProviderItem {
         MoorFileProviderItem(
             itemIdentifier: ItemLocation.file(serverID: serverID, path: remote.path).identifier,
@@ -92,7 +110,8 @@ final class MoorFileProviderItem: NSObject, NSFileProviderItem {
             filename: remote.name,
             isDirectory: remote.isDirectory,
             size: remote.size,
-            modificationDate: remote.modifiedAt
+            modificationDate: remote.modifiedAt,
+            childItemCount: childItemCount
         )
     }
 
@@ -120,7 +139,8 @@ final class MoorFileProviderItem: NSObject, NSFileProviderItem {
                 .allowsReading, .allowsWriting, .allowsAddingSubItems,
                 .allowsContentEnumerating
             ],
-            versionSeed: "server:\(connection.id.uuidString):\(connection.nickname)"
+            decorations: [Self.serverDecoration],
+            versionSeed: "server:v9:\(connection.id.uuidString):\(connection.nickname)"
         )
     }
 }

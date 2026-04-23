@@ -8,12 +8,20 @@ struct ConnectionSidebar: View {
     var body: some View {
         List(selection: $selection) {
             Section("Connections") {
-                ForEach(list.connections) { connection in
-                    ConnectionRow(
-                        connection: connection,
-                        status: list.status(for: connection)
-                    )
-                    .tag(connection.id)
+                if list.connections.isEmpty {
+                    Divider()
+                        .listRowInsets(EdgeInsets(top: -8, leading: 10, bottom: 0, trailing: 10))
+                        .listRowSeparator(.hidden)
+                        .selectionDisabled()
+                } else {
+                    ForEach(list.connections) { connection in
+                        ConnectionRow(
+                            connection: connection,
+                            status: list.status(for: connection),
+                            isSelected: selection == connection.id
+                        )
+                        .tag(connection.id)
+                    }
                 }
             }
         }
@@ -89,10 +97,11 @@ private struct KeyCap: View {
 private struct ConnectionRow: View {
     let connection: ServerConnection
     let status: ConnectionStatus
+    let isSelected: Bool
 
     var body: some View {
         HStack(spacing: 8) {
-            ConnectionStatusDot(status: status)
+            ConnectionStatusDot(status: status, isSelected: isSelected)
             Label {
                 Text(connection.nickname)
             } icon: {

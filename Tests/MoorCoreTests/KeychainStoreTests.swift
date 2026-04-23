@@ -38,4 +38,22 @@ final class KeychainStoreTests: XCTestCase {
         let store = makeStore()
         XCTAssertNoThrow(try store.remove(account: "ghost"))
     }
+
+    // Regression: on macOS, `keychain-access-groups` only suppresses the
+    // cross-process prompt in the data-protection keychain. If this flag
+    // falls off the query, the File Provider extension will prompt for
+    // the login keychain password on every credential read.
+    func testAccessGroupQueryOptsIntoDataProtectionKeychain() {
+        let store = KeychainStore(service: testService, accessGroup: "3VB6MP29FK.co.later.Moor.shared")
+        let query = store.baseQuery(account: "anyone")
+        XCTAssertEqual(query[kSecUseDataProtectionKeychain as String] as? Bool, true)
+        XCTAssertEqual(query[kSecAttrAccessGroup as String] as? String, "3VB6MP29FK.co.later.Moor.shared")
+    }
+
+    func testNoAccessGroupStaysOnFileBasedKeychain() {
+        let store = KeychainStore(service: testService, accessGroup: nil)
+        let query = store.baseQuery(account: "anyone")
+        XCTAssertNil(query[kSecUseDataProtectionKeychain as String])
+        XCTAssertNil(query[kSecAttrAccessGroup as String])
+    }
 }

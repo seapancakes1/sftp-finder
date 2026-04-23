@@ -4,6 +4,7 @@ import MoorCore
 struct ContentView: View {
     @EnvironmentObject private var list: ConnectionListViewModel
     @State private var selection: UUID?
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         NavigationSplitView {
@@ -19,6 +20,9 @@ struct ContentView: View {
         }
         .navigationTitle("Moor")
         .task { await list.refresh() }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active { list.refreshAllStatuses() }
+        }
         .onReceive(list.$pendingSelection.compactMap { $0 }) { id in
             selection = id
             list.pendingSelection = nil

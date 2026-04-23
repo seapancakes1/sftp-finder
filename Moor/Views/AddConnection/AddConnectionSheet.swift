@@ -146,6 +146,7 @@ struct AddConnectionSheet: View {
                     return nil
                 }()
                 try await list.add(connection, password: password, passphrase: passphrase)
+                list.pendingSelection = connection.id
                 dismiss()
             } catch {
                 saveError = error.localizedDescription

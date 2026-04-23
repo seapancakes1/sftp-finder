@@ -3,13 +3,19 @@ import Foundation
 public actor PersistentConnectionManager: ConnectionManager {
     private let store: ConnectionStore
     private let vault: CredentialVault
+    private let knownHosts: KnownHostStore
     private var cache: [ServerConnection] = []
     private var statuses: [UUID: ConnectionStatus] = [:]
     private var loaded = false
 
-    public init(store: ConnectionStore, vault: CredentialVault = CredentialVault()) {
+    public init(
+        store: ConnectionStore,
+        vault: CredentialVault = CredentialVault(),
+        knownHosts: KnownHostStore = KnownHostStore()
+    ) {
         self.store = store
         self.vault = vault
+        self.knownHosts = knownHosts
     }
 
     public func list() async -> [ServerConnection] {
@@ -38,6 +44,7 @@ public actor PersistentConnectionManager: ConnectionManager {
         cache.removeAll { $0.id == id }
         statuses.removeValue(forKey: id)
         try? vault.removeAll(for: id)
+        try? knownHosts.forget(connectionID: id)
         try store.save(cache)
     }
 

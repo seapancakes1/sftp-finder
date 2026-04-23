@@ -123,6 +123,20 @@ targets:
             - NSExtensionFileProviderActionIdentifier: co.later.Moor.refresh
               NSExtensionFileProviderActionName: ↻ Refresh from Server
               NSExtensionFileProviderActionActivationRule: TRUEPREDICATE
+          # Corner badge on connection-root folders so servers read as
+          # distinct from nested regular folders. Using an Apple built-in
+          # `com.apple.icon-decoration.badge.*` glyph because custom UTIs
+          # with `UTTypeGlyphName` don't reliably resolve their asset on
+          # current macOS — the documented `FolderBadge` + `.emboss`
+          # pattern from Apple's FruitBasket sample either silently drops
+          # the glyph (Assets.xcassets layout) or renders a fallback shape
+          # (loose .icns layout). `syncing` is the closest built-in to the
+          # "this folder is a live remote connection" semantic.
+          NSFileProviderDecorations:
+            - Identifier: co.later.Moor.decoration.server
+              Label: Server
+              Category: Badge
+              BadgeImageType: com.apple.icon-decoration.badge.syncing
     entitlements:
       path: FileProviderExtension/FileProviderExtension.entitlements
       properties:
