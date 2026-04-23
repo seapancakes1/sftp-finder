@@ -99,4 +99,12 @@ public final class MoorPluginRegistry: @unchecked Sendable {
             return provider
         }
     }
+
+    public func connectionDropHandlers() -> [any ConnectionDropHandler] {
+        allPlugins().compactMap { plugin -> (any ConnectionDropHandler)? in
+            guard let handler = plugin as? any ConnectionDropHandler else { return nil }
+            guard isEnabled(handler) else { return nil }
+            return handler
+        }
+    }
 }

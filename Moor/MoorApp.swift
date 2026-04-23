@@ -55,6 +55,9 @@ struct MoorApp: App {
                         )
                     }
                 }
+                .sheet(item: $list.pendingDropAction) { action in
+                    dropActionSheet(for: action)
+                }
                 .onOpenURL { url in
                     handleIncomingURL(url)
                 }
@@ -82,6 +85,27 @@ struct MoorApp: App {
         }
         // Menu bar is owned by AppDelegate.menuBar (AppKit NSStatusItem) so
         // the "Show in the menu bar" toggle can add/remove the icon live.
+    }
+
+    /// Closed-universe switch on every `ConnectionDropAction.Kind` — maps each
+    /// plugin-returned drop action to the specific sheet that handles it.
+    @ViewBuilder
+    private func dropActionSheet(for action: ConnectionDropAction) -> some View {
+        switch action.kind {
+        case .installModpack(let fileURL, let connectionID):
+            if let connection = list.connections.first(where: { $0.id == connectionID }) {
+                ModpackInstallSheet(
+                    model: ModpackInstallModel(
+                        connection: connection,
+                        mrpackURL: fileURL,
+                        vault: list.vault,
+                        knownHosts: list.knownHosts,
+                        domains: list.domains
+                    ),
+                    onDismiss: { list.pendingDropAction = nil }
+                )
+            }
+        }
     }
 
     private func openMainWindow() {

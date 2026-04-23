@@ -13,7 +13,8 @@ public struct MoorMinecraftPlugin: MoorPlugin,
                                    ConnectionPresetProvider,
                                    ServerTypeDetector,
                                    ConnectionDetailSectionProvider,
-                                   BulkModifyGuardProvider {
+                                   BulkModifyGuardProvider,
+                                   ConnectionDropHandler {
     public static let pluginID = "co.later.moor.minecraft"
 
     public let id: String = MoorMinecraftPlugin.pluginID
@@ -25,6 +26,7 @@ public struct MoorMinecraftPlugin: MoorPlugin,
     private let detector: MinecraftServerTypeDetector
     private let stateStore: PluginStateStore
     private let protectedRegistry: ProtectedPathRegistry
+    private let dropHandler: ModpackDropHandler
 
     public init(
         presets: [ConnectionPreset]? = nil,
@@ -47,6 +49,7 @@ public struct MoorMinecraftPlugin: MoorPlugin,
         self.detector = detector
         self.stateStore = stateStore
         self.protectedRegistry = protectedRegistry
+        self.dropHandler = ModpackDropHandler()
     }
 
     // MARK: - ConnectionPresetProvider
@@ -110,6 +113,16 @@ public struct MoorMinecraftPlugin: MoorPlugin,
     public func protectedPaths(for connection: ServerConnection) -> [ProtectedPath] {
         guard let detection = cachedDetection(for: connection) else { return [] }
         return MinecraftProtectedPaths.paths(for: connection, detection: detection)
+    }
+
+    // MARK: - ConnectionDropHandler
+
+    public func canHandle(fileURLs: [URL]) -> Bool {
+        dropHandler.canHandle(fileURLs: fileURLs)
+    }
+
+    public func resolve(fileURLs: [URL], connection: ServerConnection) -> ConnectionDropAction? {
+        dropHandler.resolve(fileURLs: fileURLs, connection: connection)
     }
 
     // MARK: - Internals

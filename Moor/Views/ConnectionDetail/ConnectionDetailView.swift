@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 import MoorCore
 
 struct ConnectionDetailView: View {
@@ -10,6 +11,7 @@ struct ConnectionDetailView: View {
     @State private var testState: ConnectionFormModel.TestState = .idle
     @State private var mismatchInfo: HostKeyMismatchAlert.MismatchInfo?
     @State private var didCopy = false
+    @State private var isDropTargeted = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -67,6 +69,29 @@ struct ConnectionDetailView: View {
         }
         .padding(24)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleDrop(providers: providers)
+        }
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6]))
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.06))
+                    )
+                    .overlay {
+                        Label("Drop modpack to install", systemImage: "shippingbox.and.arrow.backward")
+                            .font(.headline)
+                            .foregroundStyle(.tint)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
+                    .padding(8)
+                    .allowsHitTesting(false)
+            }
+        }
         .confirmationDialog(
             "Delete \"\(connection.nickname)\"?",
             isPresented: $showDeleteConfirm,
@@ -111,6 +136,23 @@ struct ConnectionDetailView: View {
             Text(label).foregroundStyle(.secondary).frame(width: 110, alignment: .leading)
             Text(value)
         }
+    }
+
+    private func handleDrop(providers: [NSItemProvider]) -> Bool {
+        var urls: [URL] = []
+        let group = DispatchGroup()
+        for provider in providers {
+            group.enter()
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                if let url { urls.append(url) }
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) {
+            guard !urls.isEmpty else { return }
+            list.handleDrop(urls, onto: connection)
+        }
+        return !providers.isEmpty
     }
 
     @ViewBuilder

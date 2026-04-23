@@ -18,6 +18,10 @@ final class ConnectionListViewModel: ObservableObject {
     /// deep-links back via `moor://delete-request`. Drives the
     /// `DeleteRemoteFolderSheet` presentation.
     @Published var pendingDeleteRequest: DeleteRemoteFolderRequest?
+    /// Set when a plugin claims a file drop on a connection's detail view.
+    /// Drives whichever sheet corresponds to the action's `kind` (e.g.
+    /// `ModpackInstallSheet` for `.installModpack`).
+    @Published var pendingDropAction: ConnectionDropAction?
 
     /// Identifies a user intent to delete a protected remote folder. Created
     /// from the `moor://delete-request` URL or, in future, from an in-app
@@ -284,6 +288,21 @@ final class ConnectionListViewModel: ObservableObject {
     /// main app to confirm. Resolves the matching `ProtectedPath` to pick up
     /// the reason + typed-confirmation flag, then surfaces
     /// `pendingDeleteRequest` so the sheet binds to it.
+    /// Entry point for drop-on-detail-view. Iterates enabled
+    /// `ConnectionDropHandler`s in registration order; the first one that
+    /// claims the files gets to resolve them into a `ConnectionDropAction`.
+    func handleDrop(_ fileURLs: [URL], onto connection: ServerConnection) {
+        guard !fileURLs.isEmpty else { return }
+        for handler in MoorPluginRegistry.shared.connectionDropHandlers() {
+            guard handler.canHandle(fileURLs: fileURLs) else { continue }
+            if let action = handler.resolve(fileURLs: fileURLs, connection: connection) {
+                pendingDropAction = action
+                return
+            }
+        }
+        MoorLog.plugin.info("No plugin claimed drop of \(fileURLs.count, privacy: .public) file(s)")
+    }
+
     func presentDeleteConfirmation(connectionID: UUID, path: String) {
         let all = ProtectedPathRegistry().protectedPaths(connectionID: connectionID)
         let match = ProtectedPathMatcher.match(deletePath: path, against: all)
