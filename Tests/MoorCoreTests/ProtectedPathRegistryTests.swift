@@ -22,7 +22,7 @@ final class ProtectedPathRegistryTests: XCTestCase {
         [
             ProtectedPath(
                 connectionID: connectionID,
-                pluginID: "co.later.moor.minecraft",
+                pluginID: "io.moor.moor.minecraft",
                 path: "/mc/world",
                 humanName: "World",
                 reason: "All player state.",
@@ -30,7 +30,7 @@ final class ProtectedPathRegistryTests: XCTestCase {
             ),
             ProtectedPath(
                 connectionID: connectionID,
-                pluginID: "co.later.moor.minecraft",
+                pluginID: "io.moor.moor.minecraft",
                 path: "/mc/config",
                 humanName: "Config",
                 reason: "Mod configs.",

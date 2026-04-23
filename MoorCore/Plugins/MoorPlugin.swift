@@ -12,7 +12,7 @@ import Foundation
 /// re-using that word for our in-process feature modules would conflate two
 /// genuinely different things.
 public protocol MoorPlugin: Sendable {
-    /// Reverse-DNS identifier, e.g. "co.later.moor.minecraft". Stable across
+    /// Reverse-DNS identifier, e.g. "io.moor.moor.minecraft". Stable across
     /// versions; used as the key for the user-facing enable/disable flag.
     var id: String { get }
 

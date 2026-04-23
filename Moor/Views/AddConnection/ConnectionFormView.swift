@@ -8,9 +8,21 @@ struct ConnectionFormView: View {
     let onSave: () -> Void
 
     @State private var keyImporter = false
+    @FocusState private var focusedField: Field?
+
+    private enum Field: Hashable {
+        case nickname, host, port, defaultPath, username, password, passphrase
+    }
 
     var body: some View {
         formBody
+            .onAppear {
+                // Focus the first empty field so the insertion point is
+                // visible and the user can start typing immediately. If
+                // the form was pre-filled from a pasted URL, jump to the
+                // first still-empty field instead of stomping on it.
+                focusedField = firstEmptyField()
+            }
             .onChange(of: form.networkProtocol) { _, new in
                 // Switching away from SFTP: force password auth (private keys
                 // are SSH-only). Also sync default port if the user hasn't
@@ -28,6 +40,7 @@ struct ConnectionFormView: View {
             Section("Server") {
                 TextField("Nickname", text: $form.nickname)
                     .autocorrectionDisabled()
+                    .focused($focusedField, equals: .nickname)
                 HStack {
                     Picker("Protocol", selection: $form.networkProtocol) {
                         ForEach(NetworkProtocol.allCases, id: \.self) { p in
@@ -39,15 +52,19 @@ struct ConnectionFormView: View {
                 TextField("Host", text: $form.host)
                     .textContentType(.URL)
                     .autocorrectionDisabled()
+                    .focused($focusedField, equals: .host)
                 TextField("Port", text: $form.portText)
                     .frame(maxWidth: 100)
+                    .focused($focusedField, equals: .port)
                 TextField("Default path (optional)", text: $form.defaultRemotePath)
                     .autocorrectionDisabled()
+                    .focused($focusedField, equals: .defaultPath)
             }
 
             Section("Authentication") {
                 TextField("Username", text: $form.username)
                     .textContentType(.username)
+                    .focused($focusedField, equals: .username)
                 // Private-key auth is SSH-only. FTP/FTPS get a password-only picker
                 // (hidden when that's the only option, so the field doesn't
                 // look like a control the user needs to interact with).
@@ -63,6 +80,7 @@ struct ConnectionFormView: View {
                 switch form.authKind {
                 case .password:
                     SecureField("Password", text: $form.password)
+                        .focused($focusedField, equals: .password)
                 case .privateKey:
                     Button { keyImporter = true } label: {
                         HStack {
@@ -75,6 +93,7 @@ struct ConnectionFormView: View {
                     }
                     .buttonStyle(.plain)
                     SecureField("Passphrase (optional)", text: $form.passphrase)
+                        .focused($focusedField, equals: .passphrase)
                 }
             }
 
@@ -132,6 +151,14 @@ struct ConnectionFormView: View {
             ),
             onAccept: { await form.acceptHostKeyChange() }
         )
+    }
+
+    private func firstEmptyField() -> Field {
+        if form.nickname.isEmpty { return .nickname }
+        if form.host.isEmpty { return .host }
+        if form.username.isEmpty { return .username }
+        if form.authKind == .password, form.password.isEmpty { return .password }
+        return .nickname
     }
 
     @ViewBuilder

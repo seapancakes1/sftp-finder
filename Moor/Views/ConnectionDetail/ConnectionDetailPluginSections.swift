@@ -48,15 +48,126 @@ struct ConnectionDetailPluginSections: View {
 
     // MARK: - Minecraft-aware actions (app-side)
 
-    private var hasMinecraftDetection: Bool {
+    private var cachedDetection: MinecraftDetection? {
         PluginStateStore().read(
             MinecraftDetection.self,
             pluginID: MoorMinecraftPlugin.pluginID,
             connectionID: connection.id
-        ) != nil
+        )
+    }
+
+    private var hasMinecraftDetection: Bool { cachedDetection != nil }
+
+    /// `true` when the server has `mods/` at its detected root — drives
+    /// the Scan Mods button visibility. Forge/Fabric/NeoForge servers
+    /// (including Mohist/Arclight hybrids) will have this; pure Paper
+    /// servers won't.
+    private var hasModsFolder: Bool {
+        cachedDetection?.existingFolders.contains(.mods) ?? false
+    }
+
+    /// `true` when the server has `plugins/` — drives Scan Plugins
+    /// visibility. Paper/Spigot/Bukkit + hybrids will have this; pure
+    /// Forge/Fabric servers won't.
+    private var hasPluginsFolder: Bool {
+        cachedDetection?.existingFolders.contains(.plugins) ?? false
     }
 
     private var minecraftActions: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let snapshot = list.modUpdateSnapshot(for: connection.id),
+               snapshot.updateCount > 0 {
+                updateBanner(snapshot: snapshot)
+            }
+            if hasModsFolder {
+                modScanRow
+            }
+            if hasPluginsFolder {
+                pluginScanRow
+            }
+            configsRow
+            logsRow
+        }
+    }
+
+    /// Non-intrusive banner above Scan Mods — surfaces the background-
+    /// check result when N mods have newer Modrinth versions. Clicking
+    /// Review opens Scan Mods; clicking the × dismisses the banner until
+    /// the next daily check finds a fresher snapshot.
+    private func updateBanner(snapshot: ModUpdateSnapshot) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.up.circle.fill")
+                .foregroundStyle(.blue)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(snapshot.updateCount) mod update\(snapshot.updateCount == 1 ? "" : "s") available")
+                    .font(.subheadline.weight(.medium))
+                Text("Modrinth has newer versions compatible with this server.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Review") {
+                list.startReviewUpdates(for: connection, snapshot: snapshot)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            Button {
+                list.dismissUpdateBanner(
+                    for: connection.id,
+                    snapshotCheckedAt: snapshot.checkedAt
+                )
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(4)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss until the next daily update check")
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.blue.opacity(0.1))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.blue.opacity(0.3), lineWidth: 0.5)
+        )
+    }
+
+    /// M8 entry point. Shown whenever a Minecraft server is detected —
+    /// even bare installs have `server.properties` + `eula.txt` to edit,
+    /// so no folder-presence gating.
+    private var configsRow: some View {
+        HStack(spacing: 10) {
+            Button {
+                list.startConfigEditor(for: connection)
+            } label: {
+                Label("Server Configs", systemImage: "slider.horizontal.3")
+            }
+            .help("Browse server.properties, plugin configs, and mod configs. Typed editors for known keys; raw-text fallback for everything else. Backups before every save.")
+            Spacer()
+        }
+    }
+
+    /// M9 entry point. Separate row since logs are diagnostic (reactive)
+    /// rather than proactive — but common enough to warrant primary-tier
+    /// placement rather than hiding in a menu.
+    private var logsRow: some View {
+        HStack(spacing: 10) {
+            Button {
+                list.startLogsViewer(for: connection)
+            } label: {
+                Label("Server Logs", systemImage: "doc.text.magnifyingglass")
+            }
+            .help("Open the server log (tail of logs/latest.log) + any crash reports. One-shot fetch with a Refresh button — no background polling.")
+            Spacer()
+        }
+    }
+
+    private var modScanRow: some View {
         HStack(spacing: 10) {
             if let activeScan = list.activeScans[connection.id] {
                 ScanProgressIndicator(
@@ -85,6 +196,43 @@ struct ConnectionDetailPluginSections: View {
             .menuIndicator(.hidden)
             .fixedSize()
             .help("More Minecraft options")
+            Spacer()
+        }
+    }
+
+    private var pluginScanRow: some View {
+        HStack(spacing: 10) {
+            if let activeScan = list.activePluginScans[connection.id] {
+                PluginScanProgressIndicator(
+                    model: activeScan,
+                    onOpen: { list.startScanPlugins(for: connection) },
+                    onCancel: { list.cancelScanPlugins(for: connection.id) }
+                )
+            } else {
+                Button {
+                    list.startScanPlugins(for: connection)
+                } label: {
+                    Label("Scan Plugins", systemImage: "puzzlepiece.extension")
+                }
+                .help("List the plugins/ folder and let you remove jars. No Modrinth lookup — plugin data there is sparse.")
+            }
+            if !hasModsFolder {
+                // Only show the ellipsis menu on the plugin row when
+                // there's no mods row to carry it.
+                Menu {
+                    Button {
+                        list.startManualMCFolder(for: connection)
+                    } label: {
+                        Label("Set Minecraft folder…", systemImage: "folder.badge.gearshape")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("More Minecraft options")
+            }
             Spacer()
         }
     }
@@ -195,6 +343,93 @@ private struct ScanProgressIndicator: View {
         if summary.updated > 0 { parts.append("\(summary.updated) updated") }
         if parts.isEmpty { return "Scan finished — no changes" }
         return parts.joined(separator: ", ")
+    }
+}
+
+/// M7 parallel of `ScanProgressIndicator` for the plugins-folder scan.
+/// Same visual shape; simpler phase set (no scanning sub-phase, no
+/// updates). Kept separate from the mods version because the two models
+/// have slightly different `Phase` enums and merging them would force a
+/// lowest-common-denominator switch at every call site.
+private struct PluginScanProgressIndicator: View {
+    @ObservedObject var model: ScanPluginsModel
+    let onOpen: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "puzzlepiece.extension")
+                .foregroundStyle(.tint)
+            leading
+            Spacer(minLength: 6)
+            trailing
+        }
+        .font(.caption)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.5)
+        )
+        .frame(maxWidth: 360)
+    }
+
+    @ViewBuilder
+    private var leading: some View {
+        switch model.phase {
+        case .listing:
+            ProgressView().controlSize(.small)
+            Text("Listing plugins…").foregroundStyle(.secondary)
+        case .listFailed:
+            Image(systemName: "exclamationmark.octagon.fill").foregroundStyle(.red)
+            Text("Scan failed — couldn't list plugins").foregroundStyle(.secondary)
+        case .results:
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+            Text("Scan complete — \(model.rows.count) plugin\(model.rows.count == 1 ? "" : "s")")
+                .foregroundStyle(.secondary)
+        case .applying(let step, let done, let total):
+            ProgressView().controlSize(.small)
+            Text(applyingLabel(step: step, done: done, total: total))
+                .foregroundStyle(.secondary)
+        case .done(let summary):
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+            if summary.removed > 0 {
+                Text("\(summary.removed) removed").foregroundStyle(.secondary)
+            } else {
+                Text("Scan finished — no changes").foregroundStyle(.secondary)
+            }
+        case .failed(let message):
+            Image(systemName: "exclamationmark.octagon.fill").foregroundStyle(.red)
+            Text(message).foregroundStyle(.secondary).lineLimit(1)
+        }
+    }
+
+    @ViewBuilder
+    private var trailing: some View {
+        switch model.phase {
+        case .listing:
+            Button("Cancel", action: onCancel)
+                .buttonStyle(.link).font(.caption)
+        case .results, .applying:
+            Button("Review", action: onOpen)
+                .buttonStyle(.link).font(.caption)
+        case .done, .failed, .listFailed:
+            Button("Dismiss", action: onCancel)
+                .buttonStyle(.link).font(.caption)
+        }
+    }
+
+    private func applyingLabel(step: ScanPluginsModel.ApplyStep, done: Int, total: Int) -> String {
+        let detail = total > 0 ? " \(done)/\(total)" : ""
+        switch step {
+        case .backingUp: return "Backing up plugins…\(detail)"
+        case .removing: return "Removing plugins…\(detail)"
+        case .signalling: return "Refreshing Finder…"
+        }
     }
 }
 

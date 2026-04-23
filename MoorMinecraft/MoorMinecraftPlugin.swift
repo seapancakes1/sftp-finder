@@ -14,7 +14,7 @@ public struct MoorMinecraftPlugin: MoorPlugin,
                                    ConnectionDetailSectionProvider,
                                    BulkModifyGuardProvider,
                                    ConnectionDropHandler {
-    public static let pluginID = "co.later.moor.minecraft"
+    public static let pluginID = "io.moor.moor.minecraft"
 
     public let id: String = MoorMinecraftPlugin.pluginID
     public let displayName: String = "Minecraft"

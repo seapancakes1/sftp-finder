@@ -13,9 +13,9 @@ final class MoorFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderIt
     /// reflects the live connection status (green check / spinning /
     /// warning). `.idle` returns nil — the server folder renders as a
     /// plain folder until the user runs Test Connection.
-    static let connectedDecoration = NSFileProviderItemDecorationIdentifier("co.later.Moor.decoration.server.connected")
-    static let syncingDecoration = NSFileProviderItemDecorationIdentifier("co.later.Moor.decoration.server.syncing")
-    static let failedDecoration = NSFileProviderItemDecorationIdentifier("co.later.Moor.decoration.server.failed")
+    static let connectedDecoration = NSFileProviderItemDecorationIdentifier("io.moor.Moor.decoration.server.connected")
+    static let syncingDecoration = NSFileProviderItemDecorationIdentifier("io.moor.Moor.decoration.server.syncing")
+    static let failedDecoration = NSFileProviderItemDecorationIdentifier("io.moor.Moor.decoration.server.failed")
 
     private static func decoration(for snapshot: ConnectionStatusStore.Snapshot) -> NSFileProviderItemDecorationIdentifier? {
         switch snapshot {
@@ -33,7 +33,11 @@ final class MoorFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderIt
     let documentSize: NSNumber?
     let contentModificationDate: Date?
     let capabilities: NSFileProviderItemCapabilities
-    let decorations: [NSFileProviderItemDecorationIdentifier]?
+    // `NSFileProviderItemDecorating.decorations` is an @objc protocol
+    // requirement; making it explicitly @objc here rules out any
+    // Swift-to-ObjC bridging surprise when fileproviderd asks for the
+    // decoration array via KVC on the host side.
+    @objc let decorations: [NSFileProviderItemDecorationIdentifier]?
     let childItemCount: NSNumber?
     private let versionSeed: Data
 
@@ -152,6 +156,9 @@ final class MoorFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderIt
     ) -> MoorFileProviderItem {
         let snapshot = statusStore.read(connectionID: connection.id)
         let decoration = Self.decoration(for: snapshot)
+        MoorLog.fileProvider.info(
+            "serverFolder nickname=\(connection.nickname, privacy: .public) snapshot=\(snapshot.rawValue, privacy: .public) decoration=\(decoration?.rawValue ?? "nil", privacy: .public)"
+        )
         return MoorFileProviderItem(
             itemIdentifier: ItemLocation.serverRoot(serverID: connection.id).identifier,
             parentItemIdentifier: .rootContainer,

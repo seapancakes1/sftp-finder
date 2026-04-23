@@ -12,7 +12,7 @@ public struct KeychainStore: Sendable {
     public let accessGroup: String?
     public let service: String
 
-    public init(service: String = "co.later.Moor", accessGroup: String? = "3VB6MP29FK.co.later.Moor.shared") {
+    public init(service: String = "io.moor.Moor", accessGroup: String? = "3VB6MP29FK.io.moor.Moor.shared") {
         self.service = service
         self.accessGroup = accessGroup
     }

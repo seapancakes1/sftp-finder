@@ -38,7 +38,74 @@ public struct JarsDropHandler: Sendable {
 
     public func resolve(fileURLs: [URL], connection: ServerConnection) -> ConnectionDropAction? {
         guard canHandle(fileURLs: fileURLs) else { return nil }
-        return ConnectionDropAction(kind: .uploadJars(sourceURLs: fileURLs, connectionID: connection.id))
+        let target = inferTarget(fileURLs: fileURLs, connection: connection)
+        return ConnectionDropAction(
+            kind: .uploadJars(sourceURLs: fileURLs, target: target, connectionID: connection.id)
+        )
+    }
+
+    /// Decides whether a drop should land in `mods/` or `plugins/` using
+    /// two signals:
+    ///
+    /// 1. **Per-jar manifest sniff** on loose `.jar` drops only. A jar
+    ///    carrying `plugin.yml` / `paper-plugin.yml` is a plugin; one
+    ///    carrying `fabric.mod.json` / `mods.toml` is a mod. When all
+    ///    sniffed jars agree, that wins.
+    /// 2. **Server folder fallback** via the cached `MinecraftDetection`:
+    ///    if the drop is ambiguous or came from a folder/zip we won't
+    ///    expand here, and the server only has `plugins/` (pure Paper),
+    ///    route to plugins; otherwise default to `mods/`.
+    ///
+    /// Mixed drops (some mods + some plugins) default to the majority;
+    /// on a tie, `mods/` wins because a plugins-only server will have
+    /// created `plugins/` already and we don't want to accidentally
+    /// materialize a `mods/` folder on a Paper-only server unless we
+    /// have to.
+    func inferTarget(fileURLs: [URL], connection: ServerConnection) -> JarTarget {
+        let serverFolders = cachedMinecraftFolders(connection: connection)
+        let pureLooseDrop = fileURLs.allSatisfy { $0.pathExtension.lowercased() == "jar" }
+
+        if pureLooseDrop {
+            let inspector = JarInspector()
+            var modCount = 0
+            var pluginCount = 0
+            for url in fileURLs {
+                switch inspector.inspectKind(jar: url) {
+                case .mod:     modCount += 1
+                case .plugin:  pluginCount += 1
+                case .hybrid:  modCount += 1; pluginCount += 1
+                case .unknown: break
+                }
+            }
+            if pluginCount > 0 && modCount == 0 { return .plugins }
+            if modCount > 0 && pluginCount == 0 { return .mods }
+            if pluginCount > modCount { return .plugins }
+            if modCount > pluginCount { return .mods }
+        }
+
+        // Ambiguous (all-unknown, mixed tie, or folder/zip drop) — fall
+        // back to server-folder presence.
+        if let folders = serverFolders {
+            let hasMods = folders.contains(MinecraftDetection.MinecraftFolder.mods.rawValue)
+            let hasPlugins = folders.contains(MinecraftDetection.MinecraftFolder.plugins.rawValue)
+            if hasPlugins && !hasMods { return .plugins }
+        }
+        return .mods
+    }
+
+    /// Reads the cached `MinecraftDetection.existingFolders` for the
+    /// target connection via `PluginStateStore`, returning the folder
+    /// raw-value set. Nil when no detection is cached — caller should
+    /// default to `.mods` in that case. Kept as `[String]` so this
+    /// helper stays testable without importing the enum into fakes.
+    private func cachedMinecraftFolders(connection: ServerConnection) -> Set<String>? {
+        let store = PluginStateStore()
+        guard let detection = store.read(
+            MinecraftDetection.self,
+            pluginID: MoorMinecraftPlugin.pluginID,
+            connectionID: connection.id
+        ) else { return nil }
+        return Set(detection.existingFolders.map(\.rawValue))
     }
 
     /// Expands a set of drop sources (possibly mixed folders / zips / loose

@@ -3,7 +3,7 @@ import XCTest
 
 final class KeychainStoreTests: XCTestCase {
     // Dedicated service namespace so tests never touch real credentials.
-    private let testService = "co.later.Moor.tests.\(UUID().uuidString)"
+    private let testService = "io.moor.Moor.tests.\(UUID().uuidString)"
 
     func makeStore() -> KeychainStore {
         // accessGroup is nil in tests — the xctest host isn't in the shared keychain group.
@@ -44,10 +44,10 @@ final class KeychainStoreTests: XCTestCase {
     // falls off the query, the File Provider extension will prompt for
     // the login keychain password on every credential read.
     func testAccessGroupQueryOptsIntoDataProtectionKeychain() {
-        let store = KeychainStore(service: testService, accessGroup: "3VB6MP29FK.co.later.Moor.shared")
+        let store = KeychainStore(service: testService, accessGroup: "3VB6MP29FK.io.moor.Moor.shared")
         let query = store.baseQuery(account: "anyone")
         XCTAssertEqual(query[kSecUseDataProtectionKeychain as String] as? Bool, true)
-        XCTAssertEqual(query[kSecAttrAccessGroup as String] as? String, "3VB6MP29FK.co.later.Moor.shared")
+        XCTAssertEqual(query[kSecAttrAccessGroup as String] as? String, "3VB6MP29FK.io.moor.Moor.shared")
     }
 
     func testNoAccessGroupStaysOnFileBasedKeychain() {

@@ -102,6 +102,7 @@ private struct GeneralSettingsView: View {
     @EnvironmentObject private var list: ConnectionListViewModel
     @AppStorage("moor.showMenuBarIcon") private var showMenuBarIcon: Bool = true
     @AppStorage("moor.showDockIcon") private var showDockIcon: Bool = true
+    @AppStorage(ConnectionListViewModel.updateCheckerEnabledKey) private var updateCheckerEnabled: Bool = true
     @State private var isResetting = false
     @State private var resetDidComplete = false
     @State private var showFinderTip = false
@@ -124,6 +125,13 @@ private struct GeneralSettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
+            }
+
+            Section("Minecraft") {
+                Toggle("Check for mod updates in the background", isOn: $updateCheckerEnabled)
+                Text("Once per day on app launch, Moor queries Modrinth for each Minecraft server's mods and shows a badge in the sidebar when newer compatible versions exist. Off to disable entirely; no data is sent to Modrinth when off.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("Finder") {

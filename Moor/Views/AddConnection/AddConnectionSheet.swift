@@ -16,6 +16,7 @@ struct AddConnectionSheet: View {
     @State private var urlText: String = ""
     @State private var urlError: String?
     @State private var saveError: String?
+    @FocusState private var urlFieldFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -98,6 +99,7 @@ struct AddConnectionSheet: View {
                 .font(.caption).foregroundStyle(.secondary)
             TextField("sftp://user@host", text: $urlText)
                 .textFieldStyle(.roundedBorder)
+                .focused($urlFieldFocused)
                 .onSubmit(applyURL)
             if let urlError {
                 Text(urlError).font(.callout).foregroundStyle(.red)
@@ -110,6 +112,7 @@ struct AddConnectionSheet: View {
                     .disabled(urlText.isEmpty)
             }
         }
+        .onAppear { urlFieldFocused = true }
     }
 
     private func applyURL() {

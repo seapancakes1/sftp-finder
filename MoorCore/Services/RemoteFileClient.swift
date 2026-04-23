@@ -41,6 +41,13 @@ public protocol RemoteFileClient: Sendable {
     /// preserves "no persistent local file" semantics but still uses
     /// brief temp-disk space.
     func readChunks(at path: String, chunkSize: Int) -> AsyncThrowingStream<Data, Error>
+
+    /// Like `readChunks` but starts reading at `fromOffset` bytes into
+    /// the file. Used by the log viewer to tail the last N bytes of a
+    /// potentially-large log without pulling the whole file. Default
+    /// implementation downloads the whole file to temp then seeks;
+    /// SFTP overrides to pread directly.
+    func readChunks(at path: String, fromOffset: UInt64, chunkSize: Int) -> AsyncThrowingStream<Data, Error>
 }
 
 public extension RemoteFileClient {
@@ -49,6 +56,18 @@ public extension RemoteFileClient {
     /// conformers that don't have protocol-level chunk support (the FTP
     /// client). SFTP overrides this with a real offset-based read loop.
     func readChunks(at path: String, chunkSize: Int = 64 * 1024) -> AsyncThrowingStream<Data, Error> {
+        readChunks(at: path, fromOffset: 0, chunkSize: chunkSize)
+    }
+
+    /// Default ranged-read implementation: downloads the whole file,
+    /// seeks to `fromOffset`, reads the rest in chunks. Wasteful vs.
+    /// SFTP's protocol-level pread (which the SFTP conformer overrides)
+    /// but correct for FTP and other conformers that lack seek.
+    func readChunks(
+        at path: String,
+        fromOffset: UInt64,
+        chunkSize: Int = 64 * 1024
+    ) -> AsyncThrowingStream<Data, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 let tempURL = FileManager.default.temporaryDirectory
@@ -58,6 +77,9 @@ public extension RemoteFileClient {
                     defer { try? FileManager.default.removeItem(at: tempURL) }
                     let handle = try FileHandle(forReadingFrom: tempURL)
                     defer { try? handle.close() }
+                    if fromOffset > 0 {
+                        try handle.seek(toOffset: fromOffset)
+                    }
                     while true {
                         try Task.checkCancellation()
                         let chunk = try handle.read(upToCount: chunkSize) ?? Data()

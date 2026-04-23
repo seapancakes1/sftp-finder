@@ -379,7 +379,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         MoorLog.fileProvider.info("performAction \(actionIdentifier.rawValue, privacy: .public) on \(itemIdentifiers.count, privacy: .public) items")
 
         switch actionIdentifier.rawValue {
-        case "co.later.Moor.showInApp":
+        case "io.moor.Moor.showInApp":
             let serverID = itemIdentifiers.lazy.compactMap { ItemLocation.decode($0)?.serverID }.first
             var components = URLComponents()
             components.scheme = "moor"
@@ -393,7 +393,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             completionHandler(nil)
             return Progress()
 
-        case "co.later.Moor.refresh":
+        case "io.moor.Moor.refresh":
             // Signal re-enumeration of every container the right-click hit.
             // For a file/folder item we signal its parent; for server roots
             // and the Moor root itself we signal that container.

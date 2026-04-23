@@ -34,6 +34,12 @@ final class ScanModsModel: ObservableObject {
         let remotePath: String
         let filename: String
         let size: Int64
+        /// SHA-1 of the jar bytes, computed during the scan. Optional
+        /// because a read failure leaves the row in an `.unknown` state
+        /// with no hash. Drives per-jar persistence (client-only
+        /// override store) — renaming the file doesn't lose the
+        /// override because the key is the bytes, not the name.
+        let sha1: String?
         let classification: ClientModClassification
         /// M5: MC + loader compatibility verdict, computed against the
         /// cached `MinecraftDetection` when the jar's Modrinth lookup
@@ -51,6 +57,11 @@ final class ScanModsModel: ObservableObject {
         /// Update-to-latest-version toggle. Only meaningful when
         /// `latestVersion != nil`.
         var shouldUpdate: Bool = false
+        /// True when the user marked this SHA-1 as acceptable-on-this-
+        /// server despite the classifier flagging it as client-only.
+        /// Renders the row with a green "Server-safe (override)" badge;
+        /// the user can tap the badge to revert back to "Client-only".
+        var isClientOnlyOverridden: Bool = false
         /// Captured at scan time: was this row auto-checked by default
         /// (flagged client-only with high confidence, OR had an update
         /// available)? Drives the "relevant to the action" sort — these
@@ -121,8 +132,36 @@ final class ScanModsModel: ObservableObject {
     /// handed it, which kicks off `applyChanges()`. When the advisory
     /// is suppressed for the session, the VM calls through immediately.
     private let advisoryRequester: ((RestartAdvisory.Request, @escaping @MainActor () -> Void) -> Void)?
+    /// Called after `applyChanges()` completes with the remote paths
+    /// of jars that were successfully updated. The VM uses this to
+    /// prune those paths from the saved `ModUpdateSnapshot` so the
+    /// detail-view banner + sidebar badge clear without waiting for
+    /// the next daily background check.
+    private let onSuccessfulUpdates: (@MainActor (_ paths: [String]) -> Void)?
+    /// Per-connection classification cache. Shared with the background
+    /// `ModUpdateChecker` so re-scans don't re-stream jars or re-hit
+    /// Modrinth when nothing's changed. `nil` in tests + test-only
+    /// callers.
+    private let scanCache: ScanResultCache?
+    /// Per-connection store of user overrides for the classifier. When
+    /// a row's SHA-1 is in the override set, the UI renders it as
+    /// "server-safe (override)" even if the classifier flagged it.
+    /// Kept here rather than on the view so the override applies to
+    /// sort order + default selection, not just the badge colour.
+    private let overrideStore: ClientOnlyOverrideStore
+    /// When non-nil, scope the scan to just these remote paths instead
+    /// of listing the entire mods/ folder. Drives the "Review updates"
+    /// flow off the detail-view banner — the background checker already
+    /// named which jars need updates, so there's no point re-listing
+    /// 200 mods just to display 1 row.
+    private let targetFiles: [String]?
     private var activeTask: Task<Void, Never>?
     private var tempRootURL: URL?
+
+    /// True when the scan is scoped to `targetFiles` rather than the
+    /// full mods/ folder. Drives sheet-header copy + the "Nothing to
+    /// remove, just updates available" framing.
+    var isUpdatesOnlyFlow: Bool { targetFiles != nil }
 
     init(
         connection: ServerConnection,
@@ -131,7 +170,11 @@ final class ScanModsModel: ObservableObject {
         domains: DomainManager,
         detector: ClientModDetector = ClientModDetector(),
         modBackup: ModBackup = ModBackup(),
-        advisoryRequester: ((RestartAdvisory.Request, @escaping @MainActor () -> Void) -> Void)? = nil
+        scanCache: ScanResultCache? = nil,
+        overrideStore: ClientOnlyOverrideStore = ClientOnlyOverrideStore(),
+        targetFiles: [String]? = nil,
+        advisoryRequester: ((RestartAdvisory.Request, @escaping @MainActor () -> Void) -> Void)? = nil,
+        onSuccessfulUpdates: (@MainActor (_ paths: [String]) -> Void)? = nil
     ) {
         self.connection = connection
         self.vault = vault
@@ -139,7 +182,11 @@ final class ScanModsModel: ObservableObject {
         self.domains = domains
         self.detector = detector
         self.modBackup = modBackup
+        self.scanCache = scanCache
+        self.overrideStore = overrideStore
+        self.targetFiles = targetFiles
         self.advisoryRequester = advisoryRequester
+        self.onSuccessfulUpdates = onSuccessfulUpdates
     }
 
     // MARK: - Lifecycle
@@ -180,6 +227,26 @@ final class ScanModsModel: ObservableObject {
             rows[idx].shouldUpdate = true
             rows[idx].shouldRemove = false
         }
+    }
+
+    /// Flips the client-only override for this row. When toggled on,
+    /// the row renders as server-safe and the default-Remove behavior
+    /// backs off for this SHA-1 on future scans of this connection.
+    /// Toggled off restores the original classification.
+    func toggleClientOnlyOverride(rowID: UUID) {
+        guard let idx = rows.firstIndex(where: { $0.id == rowID }) else { return }
+        guard let sha1 = rows[idx].sha1 else { return }
+        let newValue = !rows[idx].isClientOnlyOverridden
+        overrideStore.setOverridden(
+            newValue,
+            sha1: sha1,
+            connectionID: connection.id
+        )
+        rows[idx].isClientOnlyOverridden = newValue
+        // If the user just accepted the flag, they almost certainly
+        // don't want Remove auto-checked anymore. Uncheck to make the
+        // intent match what the row now shows.
+        if newValue { rows[idx].shouldRemove = false }
     }
 
     func selectAllFlagged() {
@@ -276,21 +343,41 @@ final class ScanModsModel: ObservableObject {
             try await client.connect()
             defer { Task { await client.disconnect() } }
 
-            let entries: [RemoteFile]
-            do {
-                entries = try await client.listDirectory(at: modsPath)
-            } catch {
-                phase = .listFailed(message: "Could not list \(modsPath): \(HumanErrorFormatter.describe(error))")
-                return
-            }
-
-            let jars = entries.filter { !$0.isDirectory && $0.name.lowercased().hasSuffix(".jar") }
-            guard !jars.isEmpty else {
-                phase = .done(summary: SummaryDisplay(
-                    removed: 0, updated: 0, skipped: 0, failures: [],
-                    backupArchiveURL: nil, serverBackupPath: nil
-                ))
-                return
+            // Either scope to just the files the caller named (Review
+            // Updates flow), or list the whole mods/ folder (Scan Mods
+            // flow). The former avoids a pointless listDirectory +
+            // hash of 200 mods when we already know the 1 jar that
+            // needs attention.
+            let jars: [RemoteFile]
+            if let targetFiles, !targetFiles.isEmpty {
+                jars = await Self.resolveTargetFiles(
+                    targetFiles,
+                    modsPath: modsPath,
+                    client: client
+                )
+                guard !jars.isEmpty else {
+                    phase = .done(summary: SummaryDisplay(
+                        removed: 0, updated: 0, skipped: 0, failures: [],
+                        backupArchiveURL: nil, serverBackupPath: nil
+                    ))
+                    return
+                }
+            } else {
+                let entries: [RemoteFile]
+                do {
+                    entries = try await client.listDirectory(at: modsPath)
+                } catch {
+                    phase = .listFailed(message: "Could not list \(modsPath): \(HumanErrorFormatter.describe(error))")
+                    return
+                }
+                jars = entries.filter { !$0.isDirectory && $0.name.lowercased().hasSuffix(".jar") }
+                guard !jars.isEmpty else {
+                    phase = .done(summary: SummaryDisplay(
+                        removed: 0, updated: 0, skipped: 0, failures: [],
+                        backupArchiveURL: nil, serverBackupPath: nil
+                    ))
+                    return
+                }
             }
 
             // Streaming scan: each jar is read in 64 KB chunks over SFTP,
@@ -308,39 +395,33 @@ final class ScanModsModel: ObservableObject {
                 pluginID: MoorMinecraftPlugin.pluginID,
                 connectionID: connection.id
             )
+            // Serial reads: NIOSSH's SSH child-channel state machine
+            // hits a precondition failure when multiple parallel file
+            // opens race on the same SFTP session. Citadel 0.12.1
+            // against macOS 26.3 crashes under concurrency even with
+            // its own actor synchronization. One jar at a time over
+            // SFTP is slower but crash-free — and the Modrinth lookup
+            // dominates latency anyway, so the hit is smaller than it
+            // looks on paper.
             var scannedRows: [Row] = []
             var completed = 0
-            await withTaskGroup(of: Row?.self) { group in
-                let limit = max(1, min(4, jars.count))
-                var iterator = jars.makeIterator()
-                for _ in 0..<limit {
-                    if let next = iterator.next() {
-                        group.addTask { [weak self] in
-                            await self?.scanOne(remote: next, client: client, detection: cachedDetection)
-                        }
-                    }
-                }
-                while let result = await group.next() {
-                    completed += 1
-                    if let row = result {
-                        scannedRows.append(row)
-                        phase = .scanning(
-                            done: completed,
-                            total: jars.count,
-                            currentFile: row.filename
-                        )
-                    } else {
-                        phase = .scanning(
-                            done: completed,
-                            total: jars.count,
-                            currentFile: nil
-                        )
-                    }
-                    if let next = iterator.next() {
-                        group.addTask { [weak self] in
-                            await self?.scanOne(remote: next, client: client, detection: cachedDetection)
-                        }
-                    }
+            for remote in jars {
+                if Task.isCancelled { break }
+                let row = await scanOne(remote: remote, client: client, detection: cachedDetection)
+                completed += 1
+                if let row {
+                    scannedRows.append(row)
+                    phase = .scanning(
+                        done: completed,
+                        total: jars.count,
+                        currentFile: row.filename
+                    )
+                } else {
+                    phase = .scanning(
+                        done: completed,
+                        total: jars.count,
+                        currentFile: nil
+                    )
                 }
             }
             // Auto-checked rows (flagged for removal OR updatable) bubble
@@ -370,6 +451,55 @@ final class ScanModsModel: ObservableObject {
         client: any RemoteFileClient,
         detection: MinecraftDetection?
     ) async -> Row? {
+        // Cache hit on (filename, size) lets us skip the entire SFTP
+        // stream-hash + Modrinth lookup pipeline — the biggest time
+        // cost in a scan. When we hit we still need a fresh version-
+        // conflict computation (cheap, local) since the server's
+        // detection may have updated since the cache entry was written.
+        let cacheKey = ScanResultCache.Key(filename: remote.name, size: remote.size)
+        if let cache = scanCache, let cached = await cache.get(cacheKey) {
+            MoorLog.minecraft.debug(
+                "Scan cache hit for \(remote.name, privacy: .public)"
+            )
+            let conflict = Self.computeVersionConflict(
+                classification: cached.classification,
+                serverDetection: detection
+            )
+            let latestVersion = cached.latestVersion.map(Self.convertLatest)
+            let overridden = overrideStore.isOverridden(
+                sha1: cached.sha1,
+                connectionID: connection.id
+            )
+            // Auto-check rules — mutually exclusive per row:
+            //   * Update wins when there's a newer compatible version;
+            //     the user's primary action should be "keep it fresh",
+            //     not "delete it", even for client-only flagged mods
+            //     (they can still uncheck + check Remove to delete).
+            //   * Otherwise Remove auto-checks for high-confidence
+            //     client-only jars, but ONLY when the user hasn't
+            //     explicitly overridden the client-only flag.
+            let defaultUpdate = latestVersion != nil
+            let defaultRemove = !defaultUpdate
+                && !isUpdatesOnlyFlow
+                && !overridden
+                && cached.classification.side == .clientOnly
+                && cached.classification.isHighConfidence
+            let autoChecked = defaultRemove || defaultUpdate
+            return Row(
+                remotePath: remote.path,
+                filename: remote.name,
+                size: remote.size,
+                sha1: cached.sha1,
+                classification: cached.classification,
+                versionConflict: conflict,
+                latestVersion: latestVersion,
+                shouldRemove: defaultRemove,
+                shouldUpdate: defaultUpdate,
+                isClientOnlyOverridden: overridden,
+                autoCheckedAtScan: autoChecked
+            )
+        }
+
         let sha1: String?
         do {
             let chunks = client.readChunks(at: remote.path, chunkSize: 64 * 1024)
@@ -395,24 +525,88 @@ final class ScanModsModel: ObservableObject {
             serverDetection: detection
         )
         let latest = await Self.checkForUpdate(
+            sha1: sha1,
             classification: classification,
             serverDetection: detection
         )
-        let defaultRemove = classification.side == .clientOnly && classification.isHighConfidence
-        // "Auto-checked" = any signal that makes this row relevant to
-        // the user's action now: either we flagged it for removal, or
-        // there's an update available. These rows stay at the top of
-        // the list so the user's eye lands on them first.
-        let autoChecked = defaultRemove || (latest != nil)
+        // Persist to cache so the next scan of this server (interactive
+        // or background) reuses these results. Classification is stable
+        // across TTL; update info could shift, but TTL bounds staleness.
+        if let cache = scanCache, let sha1 {
+            await cache.set(cacheKey, ScanResultCache.CachedResult(
+                sha1: sha1,
+                classification: classification,
+                latestVersion: latest.map(Self.convertToCache),
+                cachedAt: Date()
+            ))
+        }
+        // Same defaults as the cache-hit branch: Update wins when
+        // available, otherwise Remove auto-checks for high-confidence
+        // client-only jars — unless the user has explicitly overridden
+        // this SHA-1 as acceptable-on-this-server.
+        let overridden = sha1.map {
+            overrideStore.isOverridden(sha1: $0, connectionID: connection.id)
+        } ?? false
+        let defaultUpdate = latest != nil
+        let defaultRemove = !defaultUpdate
+            && !isUpdatesOnlyFlow
+            && !overridden
+            && classification.side == .clientOnly
+            && classification.isHighConfidence
+        let autoChecked = defaultRemove || defaultUpdate
         return Row(
             remotePath: remote.path,
             filename: remote.name,
             size: remote.size,
+            sha1: sha1,
             classification: classification,
             versionConflict: conflict,
             latestVersion: latest,
             shouldRemove: defaultRemove,
+            shouldUpdate: defaultUpdate,
+            isClientOnlyOverridden: overridden,
             autoCheckedAtScan: autoChecked
+        )
+    }
+
+    /// For the "Review Updates" flow: translate the snapshot's remote
+    /// paths into `RemoteFile` stubs the scan pipeline can consume.
+    /// We stat the parent folder once to pick up each file's `size`
+    /// (needed for the cache key + size display). Missing files are
+    /// dropped silently — they probably rotated out between the
+    /// background check and the user clicking Review.
+    private static func resolveTargetFiles(
+        _ paths: [String],
+        modsPath: String,
+        client: any RemoteFileClient
+    ) async -> [RemoteFile] {
+        let entries = (try? await client.listDirectory(at: modsPath)) ?? []
+        let byName = Dictionary(
+            uniqueKeysWithValues: entries.map { ($0.path, $0) }
+        )
+        return paths.compactMap { byName[$0] }
+    }
+
+    /// Bidirectional conversion between the app's `LatestVersionInfo`
+    /// and the cache's denormalized copy. Two separate types because
+    /// the cache lives in MoorMinecraft (can't see the app target's
+    /// nested type) and the app flow already has the expanded struct.
+    private static func convertToCache(_ info: LatestVersionInfo) -> ScanResultCache.LatestVersionInfo {
+        ScanResultCache.LatestVersionInfo(
+            versionName: info.versionName,
+            versionID: info.versionID,
+            filename: info.filename,
+            downloadURL: info.downloadURL,
+            sha512: info.sha512
+        )
+    }
+    private static func convertLatest(_ info: ScanResultCache.LatestVersionInfo) -> LatestVersionInfo {
+        LatestVersionInfo(
+            versionName: info.versionName,
+            versionID: info.versionID,
+            filename: info.filename,
+            downloadURL: info.downloadURL,
+            sha512: info.sha512
         )
     }
 
@@ -423,21 +617,46 @@ final class ScanModsModel: ObservableObject {
     /// Any failure (network, rate limit, empty list) returns nil silently
     /// — update info is a nice-to-have, not load-bearing.
     private static func checkForUpdate(
+        sha1: String?,
         classification: ClientModClassification,
         serverDetection: MinecraftDetection?
     ) async -> LatestVersionInfo? {
         guard let serverDetection else { return nil }
-        guard case .modrinthAPI(let summary) = classification.source else { return nil }
         let client = ModrinthClient()
+
+        // Figure out which Modrinth project + current version ID to
+        // check against. Two sources:
+        //   - Modrinth-sourced classification already carries both.
+        //   - DB-sourced classification (bundled client-only DB) does
+        //     NOT short-circuit update discovery: a client-only mod like
+        //     Sodium or CutThrough can still have a newer version the
+        //     user wants to pick up. So fall through to Modrinth's
+        //     `/version_file/{sha1}` lookup even when the DB already
+        //     classified the mod.
+        let projectID: String
+        let currentVersionID: String
+        if case .modrinthAPI(let summary) = classification.source {
+            projectID = summary.projectID
+            currentVersionID = summary.versionID
+        } else if let sha1 {
+            guard let summary = try? await client.lookupVersionBySHA1(sha1) else {
+                return nil
+            }
+            projectID = summary.projectID
+            currentVersionID = summary.versionID
+        } else {
+            return nil
+        }
+
         do {
-            let versions = try await client.getProjectVersions(projectID: summary.projectID)
+            let versions = try await client.getProjectVersions(projectID: projectID)
             let candidates = versions.filter { isCompatible($0, with: serverDetection) }
             guard !candidates.isEmpty else { return nil }
             let sorted = candidates.sorted { ($0.datePublished ?? "") > ($1.datePublished ?? "") }
             guard let newest = sorted.first else { return nil }
             // No update if the currently-installed version IS the newest
             // compatible one.
-            if newest.id == summary.versionID { return nil }
+            if newest.id == currentVersionID { return nil }
             guard let file = newest.files.first else { return nil }
             guard let downloadURL = URL(string: file.url) else { return nil }
             guard let sha512 = file.hashes.sha512 else { return nil }
@@ -451,29 +670,30 @@ final class ScanModsModel: ObservableObject {
             )
         } catch {
             MoorLog.minecraft.info(
-                "Scan update check failed for project \(summary.projectID, privacy: .public): \(String(describing: error), privacy: .public)"
+                "Scan update check failed for project \(projectID, privacy: .public): \(String(describing: error), privacy: .public)"
             )
             return nil
         }
     }
 
-    /// Checks Modrinth version metadata against the server's detected MC
-    /// major.minor + loader. Matches the same rules `CompatibilityChecker`
-    /// uses so the "latest" update is one that would actually load on
-    /// this server.
+    /// Strict eligibility check for update suggestions: the mod's
+    /// declared `game_versions` must include the server's EXACT MC
+    /// version (not just major.minor) AND the `loaders` list must
+    /// name the server's exact loader. If we're going to replace a
+    /// user's installed jar with a newer one, we need certainty —
+    /// `CompatibilityChecker`'s fuzzy match is the right default for
+    /// warning pills, not the right default for proposing replacements.
+    /// See `UpdateEligibility` for the rule + rationale.
     private static func isCompatible(
         _ version: ModrinthClient.VersionResponse,
         with detection: MinecraftDetection
     ) -> Bool {
-        if case .compatible = CompatibilityChecker.checkMinecraft(
-            serverVersion: detection.minecraftVersion,
-            modVersions: version.gameVersions
-        ) {} else { return false }
-        if case .compatible = CompatibilityChecker.checkLoader(
-            serverLoader: detection.engine,
-            modLoaders: version.loaders
-        ) {} else { return false }
-        return true
+        UpdateEligibility.isEligible(
+            gameVersions: version.gameVersions,
+            loaders: version.loaders,
+            serverMinecraftVersion: detection.minecraftVersion,
+            serverEngine: detection.engine
+        )
     }
 
     /// Reuses the `ProjectSummary` embedded in a Modrinth-sourced
@@ -608,6 +828,7 @@ final class ScanModsModel: ObservableObject {
             // Updates: download the newer Modrinth jar, SHA-512 verify,
             // upload under the new filename at the same directory.
             var updatedCount = 0
+            var successfullyUpdatedPaths: [String] = []
             if !toUpdate.isEmpty {
                 let downloader = URLSessionDownloader()
                 phase = .applying(step: .downloadingUpdates, done: 0, total: toUpdate.count)
@@ -622,7 +843,7 @@ final class ScanModsModel: ObservableObject {
                         if !ok {
                             failures.append(SummaryDisplay.FailureRow(
                                 path: row.remotePath,
-                                reason: "SHA-512 mismatch on downloaded update"
+                                reason: "Download was corrupted. Skipped."
                             ))
                             continue
                         }
@@ -631,6 +852,14 @@ final class ScanModsModel: ObservableObject {
                         let newRemotePath = Self.joining(info.filename, under: parent)
                         try await client.uploadFile(at: localURL, to: newRemotePath)
                         updatedCount += 1
+                        successfullyUpdatedPaths.append(row.remotePath)
+                        // Evict the stale cache entry — next scan sees
+                        // the new file bytes under the new filename and
+                        // freshly classifies.
+                        if let scanCache {
+                            let oldKey = ScanResultCache.Key(filename: row.filename, size: row.size)
+                            await scanCache.remove(oldKey)
+                        }
                     } catch {
                         failures.append(SummaryDisplay.FailureRow(
                             path: row.remotePath,
@@ -661,6 +890,13 @@ final class ScanModsModel: ObservableObject {
                 backupArchiveURL: backupArchiveURL,
                 serverBackupPath: serverBackupPath
             ))
+            // Tell the VM which jars successfully updated so it can
+            // prune them from the background snapshot. The update
+            // banner + sidebar badge will reflect the new (smaller or
+            // empty) count without waiting for the next daily check.
+            if !successfullyUpdatedPaths.isEmpty {
+                onSuccessfulUpdates?(successfullyUpdatedPaths)
+            }
             cleanupTempRoot()
         } catch {
             phase = .failed(message: HumanErrorFormatter.describe(error))

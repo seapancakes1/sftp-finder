@@ -29,10 +29,13 @@ struct ConnectionSidebar: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
                 if list.connections.isEmpty {
-                    SidebarEmptyHints()
-                }
-                SidebarBottomBar {
-                    list.addConnectionRequested = true
+                    SidebarEmptyHints {
+                        list.addConnectionRequested = true
+                    }
+                } else {
+                    SidebarBottomBar {
+                        list.addConnectionRequested = true
+                    }
                 }
             }
         }
@@ -46,14 +49,7 @@ private struct SidebarBottomBar: View {
         VStack(spacing: 0) {
             Divider()
             HStack(spacing: 0) {
-                Button(action: onAdd) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 12, weight: .semibold))
-                        .frame(width: 22, height: 22)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.borderless)
-                .help("Add Connection (⌘N)")
+                SidebarAddButton(action: onAdd)
                 Spacer()
             }
             .padding(.horizontal, 8)
@@ -63,13 +59,17 @@ private struct SidebarBottomBar: View {
 }
 
 private struct SidebarEmptyHints: View {
+    let onAdd: () -> Void
     @State private var showFinderTip = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                KeyCap("⌘")
-                KeyCap("N")
+            HStack(spacing: 8) {
+                SidebarAddButton(action: onAdd)
+                HStack(spacing: 6) {
+                    KeyCap("⌘")
+                    KeyCap("N")
+                }
                 Text("Add a server")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -87,6 +87,48 @@ private struct SidebarEmptyHints: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct SidebarAddButton: View {
+    let action: () -> Void
+    @State private var isHovering = false
+    @State private var isPressed = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "plus")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(isHovering ? Color.primary : Color.secondary)
+                .frame(width: 22, height: 22)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(Color.primary.opacity(isPressed ? 0.18 : (isHovering ? 0.10 : 0)))
+                )
+                .scaleEffect(isPressed ? 0.92 : 1.0)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.12)) {
+                isHovering = hovering
+            }
+        }
+        .pressAction(
+            onPress: { withAnimation(.easeOut(duration: 0.08)) { isPressed = true } },
+            onRelease: { withAnimation(.easeOut(duration: 0.12)) { isPressed = false } }
+        )
+        .help("Add Connection (⌘N)")
+    }
+}
+
+private extension View {
+    func pressAction(onPress: @escaping () -> Void, onRelease: @escaping () -> Void) -> some View {
+        self.simultaneousGesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in onPress() }
+                .onEnded { _ in onRelease() }
+        )
     }
 }
 
@@ -121,7 +163,10 @@ private struct ConnectionRow: View {
     var body: some View {
         // Observing detectionVersion so a newly detected server immediately
         // gets its sidebar badge without needing a navigation round-trip.
+        // Observing updateCheckVersion for the same reason — a just-landed
+        // background update check should surface in the sidebar count.
         let _ = list.detectionVersion
+        let _ = list.updateCheckVersion
         HStack(spacing: 8) {
             ConnectionStatusDot(status: status, isSelected: isSelected)
             Label {
@@ -131,6 +176,9 @@ private struct ConnectionRow: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            if let snapshot = list.modUpdateSnapshot(for: connection.id), snapshot.updateCount > 0 {
+                updateCountBadge(snapshot.updateCount)
+            }
             if let badge = firstBadge {
                 Image(systemName: badge.iconSystemName)
                     .font(.caption)
@@ -139,6 +187,19 @@ private struct ConnectionRow: View {
                     .accessibilityLabel(badge.accessibilityLabel ?? badge.label)
             }
         }
+    }
+
+    /// Small blue pill showing the number of mods with updates
+    /// available. Hover text names them by count so the user knows
+    /// what the dot means the first time they see it.
+    private func updateCountBadge(_ count: Int) -> some View {
+        Text("\(count)")
+            .font(.caption2.weight(.semibold).monospacedDigit())
+            .foregroundStyle(.white)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1)
+            .background(Capsule().fill(Color.blue))
+            .help("\(count) mod update\(count == 1 ? "" : "s") available from Modrinth")
     }
 
     @MainActor

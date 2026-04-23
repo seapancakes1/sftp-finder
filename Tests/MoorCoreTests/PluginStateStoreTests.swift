@@ -27,13 +27,13 @@ final class PluginStateStoreTests: XCTestCase {
         let store = PluginStateStore(defaults: defaults)
         let blob = Blob(kind: "minecraft", count: 4)
         let connection = UUID()
-        try store.write(blob, pluginID: "co.later.test", connectionID: connection)
-        XCTAssertEqual(store.read(Blob.self, pluginID: "co.later.test", connectionID: connection), blob)
+        try store.write(blob, pluginID: "io.moor.test", connectionID: connection)
+        XCTAssertEqual(store.read(Blob.self, pluginID: "io.moor.test", connectionID: connection), blob)
     }
 
     func testReadReturnsNilWhenMissing() {
         let store = PluginStateStore(defaults: defaults)
-        XCTAssertNil(store.read(Blob.self, pluginID: "co.later.test", connectionID: UUID()))
+        XCTAssertNil(store.read(Blob.self, pluginID: "io.moor.test", connectionID: UUID()))
     }
 
     func testReadReturnsNilWhenDecodeFails() throws {
@@ -41,8 +41,8 @@ final class PluginStateStoreTests: XCTestCase {
         // Write a different type that won't decode into Blob.
         struct Other: Codable { let foo: String }
         let connection = UUID()
-        try store.write(Other(foo: "x"), pluginID: "co.later.test", connectionID: connection)
-        XCTAssertNil(store.read(Blob.self, pluginID: "co.later.test", connectionID: connection))
+        try store.write(Other(foo: "x"), pluginID: "io.moor.test", connectionID: connection)
+        XCTAssertNil(store.read(Blob.self, pluginID: "io.moor.test", connectionID: connection))
     }
 
     func testClearRemovesOnlyTheTargetedEntry() throws {

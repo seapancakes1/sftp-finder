@@ -164,7 +164,7 @@ final class DeleteRemoteFolderModel: ObservableObject {
         var fraction: Double? = nil
         switch progress.phase {
         case .scanning:
-            description = "Scanning \(humanName) on server…"
+            description = "Preparing to back up \(humanName)…"
         case .downloading:
             if progress.filesTotal > 0 {
                 description = "Backing up to Downloads (\(progress.filesDone) of \(progress.filesTotal) files)…"
@@ -173,7 +173,7 @@ final class DeleteRemoteFolderModel: ObservableObject {
                 description = "Backing up to Downloads…"
             }
         case .zipping:
-            description = "Zipping backup…"
+            description = "Saving backup…"
             fraction = 0.95
         case .done:
             description = "Backup saved: \(destination.lastPathComponent)"

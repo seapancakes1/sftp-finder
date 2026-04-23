@@ -39,9 +39,9 @@ struct ScanModsSheet: View {
 
     private var titleString: String {
         switch model.phase {
-        case .done: return "Scan Complete"
-        case .failed, .listFailed: return "Scan Failed"
-        default: return "Scan mods folder"
+        case .done: return model.isUpdatesOnlyFlow ? "Updates Complete" : "Scan Complete"
+        case .failed, .listFailed: return model.isUpdatesOnlyFlow ? "Update Failed" : "Scan Failed"
+        default: return model.isUpdatesOnlyFlow ? "Review mod updates" : "Scan mods folder"
         }
     }
 
@@ -51,7 +51,7 @@ struct ScanModsSheet: View {
     private var content: some View {
         switch model.phase {
         case .listing:
-            loading(label: "Listing mods on server…")
+            loading(label: "Looking for mods on the server…")
         case .listFailed(let message):
             errorView(title: "Couldn't list mods", message: message)
         case .scanning(let done, let total, let current):
@@ -104,24 +104,31 @@ struct ScanModsSheet: View {
 
     private var resultsView: some View {
         VStack(alignment: .leading, spacing: 10) {
-            statsRow
+            if !model.isUpdatesOnlyFlow { statsRow }
             controlBar
             rowList
             backupToggle
-            Text("Scan streams each jar's bytes over SFTP and hashes them on the fly — no jars are saved to your machine. Rows show whether each mod is server-safe or client-only, plus any available updates from Modrinth. \"Unknown\" means the jar isn't on Modrinth and didn't match Moor's bundled list; flip to Remove yourself if you know it's client-only.")
+            Text(resultsFooterCopy)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
         .padding(16)
     }
 
+    private var resultsFooterCopy: String {
+        if model.isUpdatesOnlyFlow {
+            return "Showing only mods with newer Modrinth versions compatible with this server's exact MC version + loader. Hit Apply to download, verify, and replace each selected jar."
+        }
+        return "Moor checks each mod without downloading it. Rows show whether each mod is server-safe or client-only, and flags any available updates. \"Unknown\" means Moor couldn't identify it — flip to Remove yourself if you know it's client-only."
+    }
+
     private var backupToggle: some View {
         Toggle(isOn: $model.serverSideBackup) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Back up on server (no download)")
+                Text("Back up on the server")
                 Text(model.serverSideBackup
-                     ? "Moves removed and replaced jars to /backups/moor-scan-<timestamp>/ on the server."
-                     : "Downloads every removed or replaced jar and saves a zip to your Downloads folder.")
+                     ? "Keeps backups on the server. Faster, and no files touch your Mac."
+                     : "Saves a zip of removed jars to your Downloads folder.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -156,12 +163,17 @@ struct ScanModsSheet: View {
         let removeCount = model.rows.filter(\.shouldRemove).count
         let updateCount = model.rows.filter(\.shouldUpdate).count
         return HStack(spacing: 12) {
-            Button("All Flagged") { model.selectAllFlagged() }
-                .buttonStyle(.link)
-                .font(.caption)
-            Button("Confirmed Only") { model.selectConfirmedOnly() }
-                .buttonStyle(.link)
-                .font(.caption)
+            // Remove-oriented shortcuts only make sense in a full scan.
+            // In the Review Updates flow there's nothing to "flag" —
+            // the list is already scoped to updatable jars.
+            if !model.isUpdatesOnlyFlow {
+                Button("All Flagged") { model.selectAllFlagged() }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                Button("Confirmed Only") { model.selectConfirmedOnly() }
+                    .buttonStyle(.link)
+                    .font(.caption)
+            }
             if updatesAvailable {
                 Button("All Updates") { model.selectAllUpdates() }
                     .buttonStyle(.link)
@@ -252,10 +264,10 @@ struct ScanModsSheet: View {
         case .backingUp:
             return model.serverSideBackup
                 ? "Backing up jars on server…"
-                : "Backing up jars to Downloads zip…"
+                : "Backing up to Downloads…"
         case .removing: return "Removing jars from server…"
-        case .downloadingUpdates: return "Downloading updates from Modrinth…"
-        case .uploadingUpdates: return "Uploading updates to server…"
+        case .downloadingUpdates: return "Getting updated versions…"
+        case .uploadingUpdates: return "Uploading updates…"
         case .signalling: return "Refreshing Finder…"
         }
     }

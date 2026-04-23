@@ -8,7 +8,7 @@ import Foundation
 /// Callers pass the plugin's `defaultEnabled` as the fallback so a plugin that
 /// the user has never explicitly toggled still reports its intended default.
 public struct PluginEnabledStore: Sendable {
-    public static let defaultSuiteName = "group.3VB6MP29FK.co.later.Moor"
+    public static let defaultSuiteName = "group.3VB6MP29FK.io.moor.Moor"
 
     private let defaults: UserDefaults
 

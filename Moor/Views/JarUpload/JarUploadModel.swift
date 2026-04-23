@@ -59,6 +59,11 @@ final class JarUploadModel: ObservableObject {
 
     let connection: ServerConnection
     let sourceURLs: [URL]
+    /// Which server folder to upload into. `.mods` runs the full
+    /// client-only classification pipeline from M4; `.plugins` skips it
+    /// (plugins are server-side by definition) and passes each row
+    /// through as `.serverSafe`.
+    let target: JarTarget
 
     // MARK: - Dependencies
 
@@ -77,6 +82,7 @@ final class JarUploadModel: ObservableObject {
     init(
         connection: ServerConnection,
         sourceURLs: [URL],
+        target: JarTarget = .mods,
         vault: CredentialVault,
         knownHosts: KnownHostStore,
         domains: DomainManager,
@@ -86,6 +92,7 @@ final class JarUploadModel: ObservableObject {
     ) {
         self.connection = connection
         self.sourceURLs = sourceURLs
+        self.target = target
         self.vault = vault
         self.knownHosts = knownHosts
         self.domains = domains
@@ -146,12 +153,15 @@ final class JarUploadModel: ObservableObject {
             kickoff()
             return
         }
+        let operation: RestartAdvisory.OperationKind =
+            target == .plugins ? .pluginAddOrRemove : .modAdd
+        let noun = target.nounFor(count: uploadCount)
         let request = RestartAdvisory.Request(
             connectionID: connection.id,
-            operation: .modAdd,
+            operation: operation,
             title: "Stop the server before continuing",
-            changeSummary: ["Add \(uploadCount) jar\(uploadCount == 1 ? "" : "s") to mods/"],
-            bodyText: "Adding jars while the server is running can cause the server to pick them up mid-session in ways the mod author didn't expect. Stop the server in your host panel first, then continue here."
+            changeSummary: ["Add \(uploadCount) \(noun) to \(target.folderName)/"],
+            bodyText: "Adding jars while the server is running can cause the server to pick them up mid-session in ways the author didn't expect. Stop the server in your host panel first, then continue here."
         )
         advisoryRequester(request, kickoff)
     }
@@ -191,18 +201,29 @@ final class JarUploadModel: ObservableObject {
         for (idx, jar) in jarURLs.enumerated() {
             if Task.isCancelled { break }
             phase = .scanning(done: idx, total: jarURLs.count, currentFile: jar.lastPathComponent)
-            let classification = await detector.classify(jar: jar, allowNetwork: true)
-            let size = (try? FileManager.default.attributesOfItem(atPath: jar.path)[.size] as? Int64) ?? 0
+            let classification: ClientModClassification
+            let versionConflict: VersionConflict?
             let defaultUpload: Bool
-            switch classification.side {
-            case .clientOnly: defaultUpload = !classification.isHighConfidence   // default-skip only when confident
-            case .serverSafe: defaultUpload = true
-            case .unknown: defaultUpload = true
+            if target == .plugins {
+                // Plugins are always server-side — skip the classifier +
+                // Modrinth pipeline entirely. All rows default to upload;
+                // no client-only flag, no version pill.
+                classification = ClientModClassification(side: .serverSafe, source: .noSignal)
+                versionConflict = nil
+                defaultUpload = true
+            } else {
+                classification = await detector.classify(jar: jar, allowNetwork: true)
+                switch classification.side {
+                case .clientOnly: defaultUpload = !classification.isHighConfidence   // default-skip only when confident
+                case .serverSafe: defaultUpload = true
+                case .unknown: defaultUpload = true
+                }
+                versionConflict = Self.computeVersionConflict(
+                    classification: classification,
+                    serverDetection: serverDetection
+                )
             }
-            let versionConflict = Self.computeVersionConflict(
-                classification: classification,
-                serverDetection: serverDetection
-            )
+            let size = (try? FileManager.default.attributesOfItem(atPath: jar.path)[.size] as? Int64) ?? 0
             scanned.append(Row(
                 localURL: jar,
                 filename: jar.lastPathComponent,
@@ -266,16 +287,19 @@ final class JarUploadModel: ObservableObject {
             try await client.connect()
 
             let rootPath = resolvedMinecraftRootPath()
-            let modsPath = Self.joining("mods", under: rootPath)
-            // Try to ensure mods/ exists; harmless if it already does.
-            try? await client.createDirectory(at: modsPath)
+            let targetPath = Self.joining(target.folderName, under: rootPath)
+            // Try to ensure the target folder exists; harmless if it
+            // already does. On a pure Paper server uploading mods, this
+            // would materialize a mods/ dir; we rely on the drop router
+            // to pick the right target so this mkdir is usually a no-op.
+            try? await client.createDirectory(at: targetPath)
 
             var failures: [SummaryDisplay.FailureRow] = []
             phase = .uploading(done: 0, total: toUpload.count, currentFile: nil)
             for (idx, row) in toUpload.enumerated() {
                 if Task.isCancelled { break }
                 phase = .uploading(done: idx, total: toUpload.count, currentFile: row.filename)
-                let remotePath = Self.joining(row.filename, under: modsPath)
+                let remotePath = Self.joining(row.filename, under: targetPath)
                 do {
                     try await client.uploadFile(at: row.localURL, to: remotePath)
                 } catch {
@@ -287,8 +311,8 @@ final class JarUploadModel: ObservableObject {
             }
             await client.disconnect()
 
-            // Refresh Finder for the mods folder so uploads appear without a manual reload.
-            await domains.signalPathRefresh(connectionID: connection.id, path: modsPath)
+            // Refresh Finder for the target folder so uploads appear without a manual reload.
+            await domains.signalPathRefresh(connectionID: connection.id, path: targetPath)
 
             phase = .done(summary: SummaryDisplay(
                 uploaded: toUpload.count - failures.count,

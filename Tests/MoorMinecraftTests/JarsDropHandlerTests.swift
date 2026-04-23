@@ -121,4 +121,81 @@ final class JarsDropHandlerTests: XCTestCase {
             XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
         }
     }
+
+    // MARK: - Target inference (M7)
+
+    private func makeJarWithEntries(name: String, entries: [(path: String, body: Data)]) throws -> URL {
+        let url = tempDir.appendingPathComponent(name)
+        let archive = try Archive(url: url, accessMode: .create)
+        for (path, body) in entries {
+            try archive.addEntry(with: path, type: .file, uncompressedSize: Int64(body.count)) { pos, size in
+                let start = Int(pos); let end = min(start + size, body.count)
+                return body.subdata(in: start..<end)
+            }
+        }
+        return url
+    }
+
+    func testInferTarget_allPlugins_routesToPlugins() throws {
+        let a = try makeJarWithEntries(
+            name: "EssentialsX.jar",
+            entries: [("plugin.yml", Data("name: EssentialsX".utf8))]
+        )
+        let b = try makeJarWithEntries(
+            name: "LuckPerms.jar",
+            entries: [("paper-plugin.yml", Data("name: LuckPerms".utf8))]
+        )
+        let target = JarsDropHandler().inferTarget(fileURLs: [a, b], connection: connection())
+        XCTAssertEqual(target, .plugins)
+    }
+
+    func testInferTarget_allMods_routesToMods() throws {
+        let a = try makeJarWithEntries(
+            name: "sodium.jar",
+            entries: [("fabric.mod.json", Data(#"{ "schemaVersion": 1 }"#.utf8))]
+        )
+        let b = try makeJarWithEntries(
+            name: "jei.jar",
+            entries: [("META-INF/mods.toml", Data("[[mods]]\nmodId=\"jei\"".utf8))]
+        )
+        let target = JarsDropHandler().inferTarget(fileURLs: [a, b], connection: connection())
+        XCTAssertEqual(target, .mods)
+    }
+
+    func testInferTarget_mixed_routesByMajority() throws {
+        let plugin = try makeJarWithEntries(
+            name: "plug.jar",
+            entries: [("plugin.yml", Data("name: P".utf8))]
+        )
+        let mod1 = try makeJarWithEntries(
+            name: "mod1.jar",
+            entries: [("fabric.mod.json", Data(#"{ "schemaVersion": 1 }"#.utf8))]
+        )
+        let mod2 = try makeJarWithEntries(
+            name: "mod2.jar",
+            entries: [("fabric.mod.json", Data(#"{ "schemaVersion": 1 }"#.utf8))]
+        )
+        let target = JarsDropHandler().inferTarget(
+            fileURLs: [plugin, mod1, mod2],
+            connection: connection()
+        )
+        // Majority-mod → mods.
+        XCTAssertEqual(target, .mods)
+    }
+
+    func testInferTarget_allUnknown_defaultsToMods() throws {
+        let a = try makeEmptyJar(name: "mystery-a.jar")
+        let b = try makeEmptyJar(name: "mystery-b.jar")
+        let target = JarsDropHandler().inferTarget(fileURLs: [a, b], connection: connection())
+        XCTAssertEqual(target, .mods)
+    }
+
+    func testInferTarget_folderDrop_defaultsToMods() throws {
+        // Folders aren't expanded at drop time, so even if the contained
+        // jars would be plugins, target stays at the server-presence
+        // fallback (mods here since no cached detection).
+        let folder = try makeFolderWithJars(folderName: "drop", jarNames: ["a.jar", "b.jar"])
+        let target = JarsDropHandler().inferTarget(fileURLs: [folder], connection: connection())
+        XCTAssertEqual(target, .mods)
+    }
 }

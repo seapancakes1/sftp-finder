@@ -36,7 +36,7 @@ struct JarUploadSheet: View {
         switch model.phase {
         case .done: return "Upload Complete"
         case .failed, .expandFailed: return "Upload Failed"
-        default: return "Upload jars to mods/"
+        default: return "Upload jars to \(model.target.folderName)/"
         }
     }
 
@@ -70,7 +70,7 @@ struct JarUploadSheet: View {
 
     private func scanningView(done: Int, total: Int, current: String?) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Classifying jars…").font(.subheadline.weight(.medium))
+            Text("Checking jars…").font(.subheadline.weight(.medium))
             if total > 0 {
                 ProgressView(value: Double(done), total: Double(total))
                 Text("\(done) of \(total)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
@@ -92,11 +92,20 @@ struct JarUploadSheet: View {
             statsRow
             controlBar
             rowList
-            Text("Uploads target the server's mods folder. Client-only jars are skipped by default; toggle them on to force-upload.")
+            Text(footerCopy)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
         .padding(16)
+    }
+
+    private var footerCopy: String {
+        switch model.target {
+        case .mods:
+            return "Uploads go to the server's mods folder. Client-only jars are skipped by default — turn them on to upload anyway."
+        case .plugins:
+            return "Uploads go to the server's plugins folder. Plugins always run on the server, so everything is selected by default."
+        }
     }
 
     private var statsRow: some View {
@@ -153,7 +162,7 @@ struct JarUploadSheet: View {
                             get: { model.rows[idx].shouldUpload },
                             set: { model.rows[idx].shouldUpload = $0 }
                         ),
-                        toggleHelp: "Upload to server's mods/ folder"
+                        toggleHelp: "Upload to server's \(model.target.folderName)/ folder"
                     )
                 }
             }

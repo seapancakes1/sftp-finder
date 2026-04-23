@@ -205,10 +205,25 @@ public actor SFTPClientCitadel: RemoteFileClient {
         at path: String,
         chunkSize: Int
     ) -> AsyncThrowingStream<Data, Error> {
+        readChunks(at: path, fromOffset: 0, chunkSize: chunkSize)
+    }
+
+    /// Offset-aware chunked read — starts at `fromOffset` bytes into
+    /// the file. Used by the M9 log viewer to tail the last N bytes of
+    /// a potentially-large `latest.log` without pulling the whole thing.
+    public nonisolated func readChunks(
+        at path: String,
+        fromOffset: UInt64,
+        chunkSize: Int
+    ) -> AsyncThrowingStream<Data, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    try await self.performStreamRead(path: path, chunkSize: chunkSize) { data in
+                    try await self.performStreamRead(
+                        path: path,
+                        startOffset: fromOffset,
+                        chunkSize: chunkSize
+                    ) { data in
                         continuation.yield(data)
                     }
                     continuation.finish()
@@ -222,13 +237,14 @@ public actor SFTPClientCitadel: RemoteFileClient {
 
     private func performStreamRead(
         path: String,
+        startOffset: UInt64 = 0,
         chunkSize: Int,
         yield: @Sendable @escaping (Data) -> Void
     ) async throws {
         guard let sftp = sftpClient else { throw SFTPError.notConnected }
         let length = UInt32(max(1, chunkSize))
         try await sftp.withFile(filePath: path, flags: .read) { file in
-            var offset: UInt64 = 0
+            var offset: UInt64 = startOffset
             while true {
                 try Task.checkCancellation()
                 let buffer = try await file.read(from: offset, length: length)

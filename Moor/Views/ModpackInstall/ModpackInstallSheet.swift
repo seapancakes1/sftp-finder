@@ -57,7 +57,7 @@ struct ModpackInstallSheet: View {
     private var content: some View {
         switch model.phase {
         case .reading:
-            loadingView(label: "Reading modpack manifest…")
+            loadingView(label: "Reading modpack…")
         case .readFailed(let message):
             errorView(title: "Could not read this .mrpack", message: message)
         case .planning:
@@ -77,11 +77,11 @@ struct ModpackInstallSheet: View {
 
     private func checkingVersionsView(done: Int, total: Int) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Checking Minecraft + loader compatibility…")
+            Text("Checking that mods match your server…")
                 .font(.subheadline.weight(.medium))
             if total > 0 {
                 ProgressView(value: Double(done), total: Double(total))
-                Text("\(done) of \(total) looked up on Modrinth")
+                Text("\(done) of \(total) checked")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             } else {
@@ -127,7 +127,7 @@ struct ModpackInstallSheet: View {
         .alert(item: $model.pendingOrphanConfirmation) { confirmation in
             Alert(
                 title: Text("Remove \(confirmation.count) existing jar\(confirmation.count == 1 ? "" : "s")?"),
-                message: Text("These jars aren't in the new modpack. They'll be backed up first (\(model.useServerSideBackup ? "server-side" : "to Downloads zip")) then permanently deleted from the server's mods folder. Continue?"),
+                message: Text("These jars aren't in the new modpack. They'll be backed up first (\(model.useServerSideBackup ? "on the server" : "to your Downloads folder")) then removed. Continue?"),
                 primaryButton: .destructive(Text("Remove + Install"), action: {
                     model.proceedWithInstall()
                 }),
@@ -346,8 +346,8 @@ struct ModpackInstallSheet: View {
     private func overridesToggle(count: Int) -> some View {
         Toggle(isOn: $model.includeOverrides) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Copy \(count) override file\(count == 1 ? "" : "s")")
-                Text("Configs, scripts, and resource packs bundled with the modpack.")
+                Text("Include \(count) extra file\(count == 1 ? "" : "s")")
+                Text("Configs, scripts, and resource packs that ship with this modpack.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -520,9 +520,9 @@ struct ModpackInstallSheet: View {
         switch phase {
         case .preparing: return "Preparing…"
         case .backingUp: return "Backing up jars that will be replaced…"
-        case .removingOldVersions: return "Removing old versions from server…"
-        case .downloading: return "Downloading + uploading mods…"
-        case .applyingOverrides: return "Copying overrides to server…"
+        case .removingOldVersions: return "Removing old versions…"
+        case .downloading: return "Installing mods…"
+        case .applyingOverrides: return "Copying extra files…"
         case .done: return "Finishing up…"
         }
     }

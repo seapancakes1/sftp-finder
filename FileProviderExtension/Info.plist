@@ -42,7 +42,7 @@
 				<key>NSExtensionFileProviderActionActivationRule</key>
 				<string>TRUEPREDICATE</string>
 				<key>NSExtensionFileProviderActionIdentifier</key>
-				<string>co.later.Moor.showInApp</string>
+				<string>io.moor.Moor.showInApp</string>
 				<key>NSExtensionFileProviderActionName</key>
 				<string>Open Moor</string>
 			</dict>
@@ -50,13 +50,13 @@
 				<key>NSExtensionFileProviderActionActivationRule</key>
 				<string>TRUEPREDICATE</string>
 				<key>NSExtensionFileProviderActionIdentifier</key>
-				<string>co.later.Moor.refresh</string>
+				<string>io.moor.Moor.refresh</string>
 				<key>NSExtensionFileProviderActionName</key>
 				<string>↻ Refresh from Server</string>
 			</dict>
 		</array>
 		<key>NSExtensionFileProviderDocumentGroup</key>
-		<string>group.3VB6MP29FK.co.later.Moor</string>
+		<string>group.3VB6MP29FK.io.moor.Moor</string>
 		<key>NSExtensionFileProviderSupportsEnumeration</key>
 		<true/>
 		<key>NSExtensionPointIdentifier</key>
@@ -71,7 +71,7 @@
 				<key>Category</key>
 				<string>Badge</string>
 				<key>Identifier</key>
-				<string>co.later.Moor.decoration.server.connected</string>
+				<string>io.moor.Moor.decoration.server.connected</string>
 				<key>Label</key>
 				<string>Server connected</string>
 			</dict>
@@ -81,7 +81,7 @@
 				<key>Category</key>
 				<string>Badge</string>
 				<key>Identifier</key>
-				<string>co.later.Moor.decoration.server.syncing</string>
+				<string>io.moor.Moor.decoration.server.syncing</string>
 				<key>Label</key>
 				<string>Server connecting</string>
 			</dict>
@@ -91,7 +91,7 @@
 				<key>Category</key>
 				<string>Badge</string>
 				<key>Identifier</key>
-				<string>co.later.Moor.decoration.server.failed</string>
+				<string>io.moor.Moor.decoration.server.failed</string>
 				<key>Label</key>
 				<string>Server unreachable</string>
 			</dict>

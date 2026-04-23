@@ -23,9 +23,14 @@ public struct BackupRotation: Sendable {
 
     /// Preset policy set covering every backup kind Moor writes today.
     /// Callers pass this unless they need different retention.
+    /// `moor-plugin-scan-` and `moor-config-` got added as M7/M8 landed
+    /// their respective flows; retention is tuned independently so a
+    /// heavy config-edit cadence can't evict scan history.
     public static let defaultPolicies: [Policy] = [
         Policy(kindPrefix: "moor-scan-", keepCount: 5),
-        Policy(kindPrefix: "moor-modpack-", keepCount: 3)
+        Policy(kindPrefix: "moor-plugin-scan-", keepCount: 5),
+        Policy(kindPrefix: "moor-modpack-", keepCount: 3),
+        Policy(kindPrefix: "moor-config-", keepCount: 5)
     ]
 
     public init() {}

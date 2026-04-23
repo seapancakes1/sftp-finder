@@ -10,7 +10,7 @@ public struct MinecraftDetection: Codable, Sendable, Hashable {
     /// loader version fields, M6's launcher-script fallback).
     /// `ConnectionListViewModel.refresh()` kicks off a background re-
     /// detection for any cache below this version on app boot.
-    public static let currentSchemaVersion: Int = 2
+    public static let currentSchemaVersion: Int = 3
 
     public let connectionID: UUID
     public let detectedAt: Date

@@ -31,6 +31,18 @@ struct ClientModScanRowView: View {
     /// Whether to render the Update checkbox at all. Decoupled from the
     /// binding so the default binding (`.constant(false)`) works.
     let supportsUpdate: Bool
+    /// True when the user marked this jar as server-safe despite the
+    /// classifier flagging it client-only. Renders the badge green
+    /// with "(override)" suffix; tapping still opens the override
+    /// popover so the user can revert.
+    let isClientOnlyOverridden: Bool
+    /// Called when the user picks "Mark as server-safe" / "Revert to
+    /// client-only" from the badge's popover. `nil` disables the
+    /// tappable-badge behavior for surfaces that don't support
+    /// overrides (JarUpload).
+    let onToggleClientOnlyOverride: (() -> Void)?
+
+    @State private var showOverridePopover: Bool = false
 
     init(
         filename: String,
@@ -41,7 +53,9 @@ struct ClientModScanRowView: View {
         isChecked: Binding<Bool>,
         toggleHelp: String,
         isUpdateChecked: Binding<Bool> = .constant(false),
-        supportsUpdate: Bool = false
+        supportsUpdate: Bool = false,
+        isClientOnlyOverridden: Bool = false,
+        onToggleClientOnlyOverride: (() -> Void)? = nil
     ) {
         self.filename = filename
         self.size = size
@@ -52,6 +66,8 @@ struct ClientModScanRowView: View {
         self.toggleHelp = toggleHelp
         self._isUpdateChecked = isUpdateChecked
         self.supportsUpdate = supportsUpdate
+        self.isClientOnlyOverridden = isClientOnlyOverridden
+        self.onToggleClientOnlyOverride = onToggleClientOnlyOverride
     }
 
     var body: some View {
@@ -82,9 +98,14 @@ struct ClientModScanRowView: View {
                             isChecked = false
                         }
                     }) {
-                        Image(systemName: isUpdateChecked ? "arrow.up.square.fill" : "square")
+                        // Unchecked Update uses an up-arrow outline so
+                        // it's visually distinct from the plain
+                        // `square` used by Remove. When they both sit
+                        // side-by-side on an updatable-and-flagged row,
+                        // the user can tell them apart at a glance.
+                        Image(systemName: isUpdateChecked ? "arrow.up.square.fill" : "arrow.up.square")
                             .font(.body)
-                            .foregroundStyle(isUpdateChecked ? Color.blue : Color.secondary)
+                            .foregroundStyle(isUpdateChecked ? Color.blue : Color.blue.opacity(0.6))
                             .frame(width: 18)
                             .help("Download the newest compatible version from Modrinth and replace this jar")
                             .contentShape(Rectangle())
@@ -144,9 +165,12 @@ struct ClientModScanRowView: View {
         return formatter.string(fromByteCount: size)
     }
 
+    @ViewBuilder
     private var sideBadge: some View {
         let (text, symbol, tint) = badgeDescriptor
-        return HStack(spacing: 3) {
+        let canOverride = onToggleClientOnlyOverride != nil
+            && (classification.side == .clientOnly || isClientOnlyOverridden)
+        let badge = HStack(spacing: 3) {
             Image(systemName: symbol)
             Text(text)
         }
@@ -154,12 +178,64 @@ struct ClientModScanRowView: View {
         .foregroundStyle(tint)
         .padding(.horizontal, 5)
         .padding(.vertical, 1)
-        .background(
-            Capsule().fill(tint.opacity(0.12))
-        )
+        .background(Capsule().fill(tint.opacity(0.12)))
+        if canOverride {
+            Button(action: { showOverridePopover = true }) {
+                badge
+                    .overlay(alignment: .trailing) {
+                        // Small caret hints the badge is tappable.
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 7, weight: .semibold))
+                            .foregroundStyle(tint.opacity(0.7))
+                            .padding(.trailing, -2)
+                    }
+                    .padding(.trailing, 8)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(isClientOnlyOverridden
+                  ? "You marked this jar as server-safe. Click to revert."
+                  : "Click to mark this jar as acceptable on this server.")
+            .popover(isPresented: $showOverridePopover, arrowEdge: .bottom) {
+                overridePopoverContent
+            }
+        } else {
+            badge
+        }
+    }
+
+    private var overridePopoverContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: isClientOnlyOverridden ? "checkmark.shield.fill" : "xmark.shield.fill")
+                    .foregroundStyle(isClientOnlyOverridden ? .green : .red)
+                Text(isClientOnlyOverridden ? "Marked as server-safe" : "Flagged as client-only")
+                    .font(.subheadline.weight(.semibold))
+            }
+            Text(isClientOnlyOverridden
+                 ? "Moor still considers this jar client-only, but you've told it to treat the jar as acceptable on this server. Revert to restore the original flag."
+                 : "Moor's client-only database flagged this jar, based on matching its bytes. If you know this mod works on your specific server, mark it acceptable and Moor will stop flagging it for this connection.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button {
+                onToggleClientOnlyOverride?()
+                showOverridePopover = false
+            } label: {
+                Text(isClientOnlyOverridden ? "Revert to client-only" : "Mark as server-safe")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(12)
+        .frame(width: 280)
     }
 
     private var badgeDescriptor: (String, String, Color) {
+        if isClientOnlyOverridden {
+            return ("Server-safe (override)", "checkmark.shield.fill", .green)
+        }
         switch classification.side {
         case .clientOnly:
             let confidence = classification.isHighConfidence ? "Client-only" : "Likely client-only"

@@ -1,6 +1,6 @@
 name: Moor
 options:
-  bundleIdPrefix: co.later
+  bundleIdPrefix: io.moor
   deploymentTarget:
     macOS: "14.0"
   createIntermediateGroups: true
@@ -53,11 +53,11 @@ targets:
         CFBundleShortVersionString: "0.1.0"
         CFBundleVersion: "1"
         LSMinimumSystemVersion: "14.0"
-        NSHumanReadableCopyright: "© 2026 Later."
+        NSHumanReadableCopyright: "© 2026 Moor."
         NSSupportsAutomaticTermination: YES
         NSSupportsSuddenTermination: YES
         CFBundleURLTypes:
-          - CFBundleURLName: co.later.Moor
+          - CFBundleURLName: io.moor.Moor
             CFBundleURLSchemes:
               - moor
     entitlements:
@@ -71,12 +71,12 @@ targets:
         com.apple.security.files.downloads.read-write: true
         com.apple.security.network.client: true
         com.apple.security.application-groups:
-          - group.3VB6MP29FK.co.later.Moor
+          - group.3VB6MP29FK.io.moor.Moor
         keychain-access-groups:
-          - 3VB6MP29FK.co.later.Moor.shared
+          - 3VB6MP29FK.io.moor.Moor.shared
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: co.later.Moor
+        PRODUCT_BUNDLE_IDENTIFIER: io.moor.Moor
         CODE_SIGN_ENTITLEMENTS: Moor/Moor.entitlements
         INFOPLIST_FILE: Moor/Info.plist
         LD_RUNPATH_SEARCH_PATHS:
@@ -124,12 +124,12 @@ targets:
           NSExtensionPointIdentifier: com.apple.fileprovider-nonui
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).FileProviderExtension
           NSExtensionFileProviderSupportsEnumeration: YES
-          NSExtensionFileProviderDocumentGroup: group.3VB6MP29FK.co.later.Moor
+          NSExtensionFileProviderDocumentGroup: group.3VB6MP29FK.io.moor.Moor
           NSExtensionFileProviderActions:
-            - NSExtensionFileProviderActionIdentifier: co.later.Moor.showInApp
+            - NSExtensionFileProviderActionIdentifier: io.moor.Moor.showInApp
               NSExtensionFileProviderActionName: Open Moor
               NSExtensionFileProviderActionActivationRule: TRUEPREDICATE
-            - NSExtensionFileProviderActionIdentifier: co.later.Moor.refresh
+            - NSExtensionFileProviderActionIdentifier: io.moor.Moor.refresh
               NSExtensionFileProviderActionName: ↻ Refresh from Server
               NSExtensionFileProviderActionActivationRule: TRUEPREDICATE
           # State-driven corner badges on connection-root folders. The FPE
@@ -141,15 +141,15 @@ targets:
           # custom UTTypeGlyphName assets don't resolve reliably on current
           # macOS.
           NSFileProviderDecorations:
-            - Identifier: co.later.Moor.decoration.server.connected
+            - Identifier: io.moor.Moor.decoration.server.connected
               Label: Server connected
               Category: Badge
               BadgeImageType: com.apple.icon-decoration.badge.checkmark
-            - Identifier: co.later.Moor.decoration.server.syncing
+            - Identifier: io.moor.Moor.decoration.server.syncing
               Label: Server connecting
               Category: Badge
               BadgeImageType: com.apple.icon-decoration.badge.syncing
-            - Identifier: co.later.Moor.decoration.server.failed
+            - Identifier: io.moor.Moor.decoration.server.failed
               Label: Server unreachable
               Category: Badge
               BadgeImageType: com.apple.icon-decoration.badge.warning
@@ -159,12 +159,12 @@ targets:
         com.apple.security.app-sandbox: true
         com.apple.security.network.client: true
         com.apple.security.application-groups:
-          - group.3VB6MP29FK.co.later.Moor
+          - group.3VB6MP29FK.io.moor.Moor
         keychain-access-groups:
-          - 3VB6MP29FK.co.later.Moor.shared
+          - 3VB6MP29FK.io.moor.Moor.shared
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: co.later.Moor.FileProvider
+        PRODUCT_BUNDLE_IDENTIFIER: io.moor.Moor.FileProvider
         CODE_SIGN_ENTITLEMENTS: FileProviderExtension/FileProviderExtension.entitlements
         INFOPLIST_FILE: FileProviderExtension/Info.plist
         SKIP_INSTALL: YES
@@ -188,7 +188,7 @@ targets:
         product: CLibcurl
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: co.later.MoorCore
+        PRODUCT_BUNDLE_IDENTIFIER: io.moor.MoorCore
         DEFINES_MODULE: YES
         DYLIB_COMPATIBILITY_VERSION: "1"
         DYLIB_CURRENT_VERSION: "1"
@@ -205,7 +205,7 @@ targets:
       - path: Tests/MoorCoreTests
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: co.later.MoorCoreTests
+        PRODUCT_BUNDLE_IDENTIFIER: io.moor.MoorCoreTests
         GENERATE_INFOPLIST_FILE: YES
     dependencies:
       - target: MoorCore
@@ -225,7 +225,7 @@ targets:
         product: ZIPFoundation
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: co.later.MoorMinecraft
+        PRODUCT_BUNDLE_IDENTIFIER: io.moor.MoorMinecraft
         DEFINES_MODULE: YES
         DYLIB_COMPATIBILITY_VERSION: "1"
         DYLIB_CURRENT_VERSION: "1"
@@ -242,7 +242,7 @@ targets:
       - path: Tests/MoorMinecraftTests
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: co.later.MoorMinecraftTests
+        PRODUCT_BUNDLE_IDENTIFIER: io.moor.MoorMinecraftTests
         GENERATE_INFOPLIST_FILE: YES
     dependencies:
       - target: MoorMinecraft

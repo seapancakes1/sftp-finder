@@ -94,9 +94,9 @@ Current coverage (45 tests in `MoorCoreTests`):
 `project.yml` holds the build surface:
 
 - **Team ID**: `3VB6MP29FK` — set in `DEVELOPMENT_TEAM`. Replace with your own for distribution.
-- **Bundle IDs**: `co.later.Moor` (app), `co.later.Moor.FileProvider` (extension), `co.later.MoorCore` (framework). Rename alongside Team ID.
-- **App Group**: `group.3VB6MP29FK.co.later.Moor`.
-- **Keychain Access Group**: `3VB6MP29FK.co.later.Moor.shared`.
+- **Bundle IDs**: `io.moor.Moor` (app), `io.moor.Moor.FileProvider` (extension), `io.moor.MoorCore` (framework). Rename alongside Team ID.
+- **App Group**: `group.3VB6MP29FK.io.moor.Moor`.
+- **Keychain Access Group**: `3VB6MP29FK.io.moor.Moor.shared`.
 
 ## Distribution / notarization
 

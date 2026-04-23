@@ -32,7 +32,7 @@ struct ConnectionDetailView: View {
                         .controlSize(.small)
                         .help("Copy URL")
                     }
-                    Text(authLabel)
+                    (Text("Authentication: ") + Text(authMethodLabel).italic())
                         .font(.callout.monospaced())
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
@@ -126,7 +126,7 @@ struct ConnectionDetailView: View {
         }
     }
 
-    private var authLabel: String {
+    private var authMethodLabel: String {
         switch connection.authentication {
         case .password: return "Password"
         case .privateKey(let url, let ref):

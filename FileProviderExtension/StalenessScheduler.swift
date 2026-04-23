@@ -10,12 +10,18 @@ import MoorCore
 /// main Moor app is closed. Per-identifier timers are debounced: a new
 /// enumeration of the same container cancels any pending signal and schedules
 /// a fresh one.
+///
+/// TTL is intentionally short so external edits (files added or changed on
+/// the server outside Moor) surface on the next folder-open in Finder. The
+/// cost is one SFTP `listDirectory` per folder view after any idle window —
+/// cheap on a pooled connection, and the debounce above prevents loops while
+/// the user is actively navigating.
 final class StalenessScheduler: @unchecked Sendable {
     private let domain: NSFileProviderDomain
     private let ttl: Duration
     private let pending = OSAllocatedUnfairLock<[NSFileProviderItemIdentifier: Task<Void, Never>]>(initialState: [:])
 
-    init(domain: NSFileProviderDomain, ttl: Duration = .seconds(60)) {
+    init(domain: NSFileProviderDomain, ttl: Duration = .seconds(2)) {
         self.domain = domain
         self.ttl = ttl
     }

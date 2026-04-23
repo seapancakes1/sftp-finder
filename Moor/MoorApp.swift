@@ -70,16 +70,40 @@ struct MoorApp: App {
                                 list.cancelScanMods(for: request.connectionID)
                             }
                         )
+                        .moorAdvisorySheet(list: list)
                     }
                 }
-                .sheet(item: $list.pendingAdvisory) { advisory in
-                    RestartAdvisorySheet(
-                        request: advisory.request,
-                        onContinue: { suppress in
-                            list.acceptAdvisory(advisory, suppressFuture: suppress)
-                        },
-                        onCancel: { list.cancelAdvisory() }
-                    )
+                .sheet(item: $list.pendingScanPlugins) { request in
+                    if let model = list.activePluginScans[request.connectionID] {
+                        ScanPluginsSheet(
+                            model: model,
+                            onDismiss: {
+                                list.cancelScanPlugins(for: request.connectionID)
+                            }
+                        )
+                        .moorAdvisorySheet(list: list)
+                    }
+                }
+                .sheet(item: $list.pendingConfigEditor) { request in
+                    if let model = list.activeConfigEditors[request.connectionID] {
+                        ConfigExplorerSheet(
+                            model: model,
+                            onDismiss: {
+                                list.cancelConfigEditor(for: request.connectionID)
+                            }
+                        )
+                        .moorAdvisorySheet(list: list)
+                    }
+                }
+                .sheet(item: $list.pendingLogs) { request in
+                    if let model = list.activeLogs[request.connectionID] {
+                        LogsViewerSheet(
+                            model: model,
+                            onDismiss: {
+                                list.cancelLogsViewer(for: request.connectionID)
+                            }
+                        )
+                    }
                 }
                 .sheet(item: $list.pendingManualMCFolder) { request in
                     if let connection = list.connections.first(where: { $0.id == request.connectionID }) {
@@ -149,13 +173,15 @@ struct MoorApp: App {
                         ConnectionListViewModel.cleanupSandboxCopies([fileURL])
                     }
                 )
+                .moorAdvisorySheet(list: list)
             }
-        case .uploadJars(let sourceURLs, let connectionID):
+        case .uploadJars(let sourceURLs, let target, let connectionID):
             if let connection = list.connections.first(where: { $0.id == connectionID }) {
                 JarUploadSheet(
                     model: JarUploadModel(
                         connection: connection,
                         sourceURLs: sourceURLs,
+                        target: target,
                         vault: list.vault,
                         knownHosts: list.knownHosts,
                         domains: list.domains,
@@ -168,6 +194,7 @@ struct MoorApp: App {
                         ConnectionListViewModel.cleanupSandboxCopies(sourceURLs)
                     }
                 )
+                .moorAdvisorySheet(list: list)
             }
         }
     }

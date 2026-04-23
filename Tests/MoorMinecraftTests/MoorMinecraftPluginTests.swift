@@ -5,7 +5,7 @@ import XCTest
 final class MoorMinecraftPluginTests: XCTestCase {
     func testPluginIdentity() {
         let plugin = MoorMinecraftPlugin()
-        XCTAssertEqual(plugin.id, "co.later.moor.minecraft")
+        XCTAssertEqual(plugin.id, "io.moor.moor.minecraft")
         XCTAssertEqual(plugin.displayName, "Minecraft")
         XCTAssertEqual(plugin.iconSystemName, "cube.fill")
         XCTAssertTrue(plugin.defaultEnabled)

@@ -105,7 +105,7 @@ final class CurlEasyHandle: @unchecked Sendable {
     }
 
     private static let performQueue = DispatchQueue(
-        label: "co.later.Moor.curl.perform",
+        label: "io.moor.Moor.curl.perform",
         qos: .userInitiated
     )
 

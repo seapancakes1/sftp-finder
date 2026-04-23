@@ -1,6 +1,36 @@
 import SwiftUI
 import MoorCore
 
+extension View {
+    /// Attaches the shared restart-advisory sheet to this view. Apply
+    /// this modifier to every sheet content that might trigger the
+    /// advisory (ScanMods, ScanPlugins, ModpackInstall, JarUpload,
+    /// ConfigExplorer).
+    ///
+    /// Why not bind at the window root: macOS `.sheet(item:)` only
+    /// presents ONE sheet at a time. Binding the advisory at the root
+    /// while another sheet (say, ScanModsSheet) is already open causes
+    /// SwiftUI to queue the advisory until the outer sheet dismisses —
+    /// which makes the advisory appear AFTER the user cancels, at
+    /// which point the caller's model has already been torn down and
+    /// the continuation closure no-ops. Attaching the binding to the
+    /// inner sheet lets it present *on top of* that sheet.
+    func moorAdvisorySheet(list: ConnectionListViewModel) -> some View {
+        self.sheet(item: Binding(
+            get: { list.pendingAdvisory },
+            set: { list.pendingAdvisory = $0 }
+        )) { advisory in
+            RestartAdvisorySheet(
+                request: advisory.request,
+                onContinue: { suppress in
+                    list.acceptAdvisory(advisory, suppressFuture: suppress)
+                },
+                onCancel: { list.cancelAdvisory() }
+            )
+        }
+    }
+}
+
 /// Advisory sheet shown before any server-mutating operation. Lists the
 /// specific changes, explains the restart rationale, and lets the user
 /// continue or cancel. "Don't remind me this session" opts the caller
@@ -79,7 +109,7 @@ struct RestartAdvisorySheet: View {
             Button("Cancel", action: onCancel)
                 .keyboardShortcut(.cancelAction)
             Spacer()
-            Button("Continue anyway") { onContinue(suppressFuture) }
+            Button("Continue") { onContinue(suppressFuture) }
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
         }

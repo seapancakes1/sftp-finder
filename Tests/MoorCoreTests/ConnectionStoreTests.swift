@@ -6,7 +6,7 @@ final class ConnectionStoreTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
-        service = "co.later.Moor.tests.\(UUID().uuidString)"
+        service = "io.moor.Moor.tests.\(UUID().uuidString)"
     }
 
     private func makeStore() -> ConnectionStore {

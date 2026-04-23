@@ -142,6 +142,67 @@ public struct DomainManager: Sendable {
         }
     }
 
+    /// Bundle identifier recorded at the last successful domain registration.
+    /// Used by `migrateIfNeeded()` to detect bundle-id renames (e.g. the
+    /// `co.later.Moor` → `io.moor.Moor` prefix change) and force a fresh
+    /// registration so fileproviderd re-reads the new Info.plist —
+    /// otherwise its cached `NSFileProviderDecorations` array goes stale
+    /// and corner-badge decorations on server items stop appearing.
+    private static let bundleIDKey = "moor.domain.lastBundleID"
+    /// Schema version of the extension's Info.plist contract — bump this
+    /// whenever `NSFileProviderDecorations`, `NSExtensionFileProviderActions`,
+    /// or similar plist-declared capabilities change. `migrateIfNeeded()`
+    /// forces a domain remove+add on mismatch, which invalidates
+    /// fileproviderd's persisted item cache so re-enumeration hits our
+    /// code path (including the decorations property) instead of serving
+    /// pre-decoration cached metadata.
+    private static let schemaVersionKey = "moor.domain.schemaVersion"
+    private static let currentSchemaVersion = 2
+
+    /// Resets the Moor domain when either:
+    ///   (a) the app's bundle id has changed since the last registration, or
+    ///   (b) the declared Info.plist schema version has been bumped.
+    /// Reset = `NSFileProviderManager.remove` + `add`, which discards
+    /// fileproviderd's persisted item cache. Without this, Finder keeps
+    /// showing pre-decoration cached metadata even after the extension
+    /// binary has been updated. No-op when both match. Safe to call on
+    /// every launch.
+    public func migrateIfNeeded() async {
+        let defaults = Self.migrationDefaults()
+        let current = Bundle.main.bundleIdentifier ?? ""
+        let storedBundle = defaults.string(forKey: Self.bundleIDKey)
+        let storedSchema = defaults.object(forKey: Self.schemaVersionKey) as? Int ?? 0
+        let bundleChanged = storedBundle != current
+        let schemaChanged = storedSchema < Self.currentSchemaVersion
+        guard bundleChanged || schemaChanged else {
+            MoorLog.app.info(
+                "migrateIfNeeded: bundle id unchanged (\(current, privacy: .public)), schema v\(storedSchema, privacy: .public) current"
+            )
+            return
+        }
+        MoorLog.app.info(
+            "migrateIfNeeded: reset needed — bundleChanged=\(bundleChanged, privacy: .public) (was: \(storedBundle ?? "<none>", privacy: .public), now: \(current, privacy: .public)) schemaChanged=\(schemaChanged, privacy: .public) (was: v\(storedSchema, privacy: .public), now: v\(Self.currentSchemaVersion, privacy: .public))"
+        )
+        do {
+            try await resetMoorRegistration()
+            defaults.set(current, forKey: Self.bundleIDKey)
+            defaults.set(Self.currentSchemaVersion, forKey: Self.schemaVersionKey)
+            MoorLog.app.info(
+                "migrateIfNeeded: Moor domain reset; recorded bundle=\(current, privacy: .public) schema=v\(Self.currentSchemaVersion, privacy: .public)"
+            )
+        } catch {
+            MoorLog.app.error("migrateIfNeeded: reset failed: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    /// Shared App Group suite used to persist the last-registered bundle
+    /// id. Same suite `ConnectionStatusStore` uses so no extra entitlement
+    /// is needed; falls back to `.standard` if the suite is unavailable
+    /// (e.g. tests).
+    private static func migrationDefaults() -> UserDefaults {
+        UserDefaults(suiteName: "group.3VB6MP29FK.io.moor.Moor") ?? .standard
+    }
+
     /// Fully unregisters the Moor domain and registers it again. Used to wipe
     /// stale File Provider replication state when Finder is showing cached
     /// items that no longer correspond to saved connections, or when the app

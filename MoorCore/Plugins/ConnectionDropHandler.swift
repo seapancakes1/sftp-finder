@@ -26,12 +26,13 @@ public struct ConnectionDropAction: Sendable, Identifiable, Equatable {
 
     public enum Kind: Sendable, Equatable {
         case installModpack(fileURL: URL, connectionID: UUID)
-        /// A raw set of `.jar` files to upload to the server's mods folder.
-        /// Can come from a loose folder of jars, a plain zip containing
-        /// jars, or one or more individual `.jar` files dropped at once.
-        /// The receiving sheet scans each jar for client-only status before
-        /// uploading.
-        case uploadJars(sourceURLs: [URL], connectionID: UUID)
+        /// A raw set of `.jar` files to upload to the server. Can come
+        /// from a loose folder of jars, a plain zip containing jars, or
+        /// one or more individual `.jar` files dropped at once. `target`
+        /// controls which server folder they land in (`mods/` or
+        /// `plugins/`) — decided by the drop handler by sniffing each
+        /// jar's internal manifests in M7.
+        case uploadJars(sourceURLs: [URL], target: JarTarget, connectionID: UUID)
     }
 
     public init(kind: Kind) {

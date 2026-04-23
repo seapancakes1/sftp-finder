@@ -105,13 +105,8 @@ struct DeleteRemoteFolderSheet: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 case .ready(let fileCount, let totalBytes):
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("\(fileCount.formatted()) files · \(formatBytes(totalBytes))")
-                            .font(.caption.monospacedDigit())
-                        Text("Computed by recursive listing.")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                    }
+                    Text("\(fileCount.formatted()) files · \(formatBytes(totalBytes))")
+                        .font(.caption.monospacedDigit())
                 case .scanFailed:
                     Text("Folder size unknown.")
                         .font(.caption)

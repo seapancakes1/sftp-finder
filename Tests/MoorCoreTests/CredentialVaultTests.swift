@@ -3,7 +3,7 @@ import XCTest
 
 final class CredentialVaultTests: XCTestCase {
     private func makeVault() -> (CredentialVault, () -> Void) {
-        let service = "co.later.Moor.tests.\(UUID().uuidString)"
+        let service = "io.moor.Moor.tests.\(UUID().uuidString)"
         let keychain = KeychainStore(service: service, accessGroup: nil)
         let vault = CredentialVault(keychain: keychain)
         let cleanup: () -> Void = { /* tests cleanup per-id below */ }

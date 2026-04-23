@@ -27,6 +27,18 @@ final class ConnectionListViewModel: ObservableObject {
     /// moment the user sees the sheet. Listing/scanning phases run in the
     /// background with only a lightweight inline progress indicator.
     @Published var pendingScanMods: ScanModsRequest?
+    /// Parallel to `pendingScanMods` for the `plugins/` folder. Driven by
+    /// `ScanPluginsModel` the same way.
+    @Published var pendingScanPlugins: ScanPluginsRequest?
+    /// Set when the user opens Server Configs. Driven by
+    /// `ConfigExplorerModel`; sheet dismisses tear down the active model.
+    @Published var pendingConfigEditor: ConfigEditorRequest?
+    /// Set when the user opens Server Logs. Non-intrusive — no
+    /// background polling; user-triggered refresh only.
+    @Published var pendingLogs: LogsRequest?
+    /// Live logs models, keyed by connection. Persist across sheet
+    /// dismissal so re-opening keeps the user's search + filter state.
+    @Published var activeLogs: [UUID: LogsViewerModel] = [:]
     /// Set when any server-mutating flow wants the user to acknowledge a
     /// restart-advisory before proceeding. Drives the single-sheet flow in
     /// `MoorApp`. The request carries a closure captured in the caller's
@@ -62,6 +74,14 @@ final class ConnectionListViewModel: ObservableObject {
     /// Combine subscriptions watching each active scan's `phase`. Keyed by
     /// connection ID so we can tear down cleanly when a scan wraps.
     private var scanPhaseSubscriptions: [UUID: AnyCancellable] = [:]
+    /// Parallel to `activeScans` for the plugins-folder scan. Kept
+    /// separate so a user can run scan-mods and scan-plugins on the
+    /// same connection concurrently (they're reading different folders).
+    @Published var activePluginScans: [UUID: ScanPluginsModel] = [:]
+    private var pluginScanPhaseSubscriptions: [UUID: AnyCancellable] = [:]
+    /// Live Config Explorer models, keyed by connection ID so the sheet
+    /// can be dismissed + reopened without losing unsaved edits.
+    @Published var activeConfigEditors: [UUID: ConfigExplorerModel] = [:]
     /// Set when the user clicks "Set Minecraft folder…". Drives
     /// `ManualMCFolderSheet`.
     @Published var pendingManualMCFolder: ManualMCFolderRequest?
@@ -69,6 +89,21 @@ final class ConnectionListViewModel: ObservableObject {
     /// Identifies a user intent to scan a connection's mods folder. Fresh
     /// ID per request so re-opening the sheet works reliably.
     struct ScanModsRequest: Identifiable, Equatable {
+        let id: UUID = UUID()
+        let connectionID: UUID
+    }
+
+    struct ScanPluginsRequest: Identifiable, Equatable {
+        let id: UUID = UUID()
+        let connectionID: UUID
+    }
+
+    struct ConfigEditorRequest: Identifiable, Equatable {
+        let id: UUID = UUID()
+        let connectionID: UUID
+    }
+
+    struct LogsRequest: Identifiable, Equatable {
         let id: UUID = UUID()
         let connectionID: UUID
     }
@@ -106,6 +141,15 @@ final class ConnectionListViewModel: ObservableObject {
         self.manager = manager
         self.vault = vault
         self.domains = domains
+        // Fire a refresh on construction so the Moor domain gets
+        // migrated (post bundle-id rename) and every saved connection
+        // is probed up front — without this, a menu-bar-only launch
+        // with the main window closed never triggers `refresh()`, and
+        // Finder's Moor folder shows unbadged server icons until the
+        // user opens the window.
+        Task { [weak self] in
+            await self?.refresh()
+        }
     }
 
     convenience init() {
@@ -120,6 +164,212 @@ final class ConnectionListViewModel: ObservableObject {
         await bootstrapDomainsOnce()
         refreshAllStatuses()
         refreshStaleDetectionCaches()
+        scheduleBackgroundUpdateChecks()
+    }
+
+    // MARK: - Background mod update check (M10)
+
+    /// Pseudo-plugin ID used when writing `ModUpdateSnapshot` into
+    /// `PluginStateStore`. Kept alongside the real Minecraft state so
+    /// clearing a connection's detection also wipes its update counts.
+    static let modUpdatePluginID = "\(MoorMinecraftPlugin.pluginID).updateChecker"
+
+    /// Bumped whenever a background update check writes a new snapshot.
+    /// Views observing this get a fresh read of `PluginStateStore`. Same
+    /// pattern as `detectionVersion` — cheap throw-away signal.
+    @Published var updateCheckVersion: Int = 0
+
+    /// Read-accessor — views use this to render or hide the sidebar
+    /// badge + detail banner consistently. SettingsView binds to the
+    /// same UserDefaults key via `@AppStorage` for writes; VM reads
+    /// directly to avoid dragging SwiftUI into this file.
+    var updateCheckerEnabled: Bool {
+        UserDefaults.standard.object(forKey: Self.updateCheckerEnabledKey) as? Bool ?? true
+    }
+    static let updateCheckerEnabledKey = "moor.updateChecker.enabled"
+
+    /// Walks every connection and kicks off a background update check
+    /// when:
+    ///   - the feature is enabled globally, AND
+    ///   - the connection has a cached `MinecraftDetection` (can't
+    ///     check a server whose MC root we don't know), AND
+    ///   - no snapshot exists yet OR the existing snapshot is stale
+    ///     (older than `ModUpdateSnapshot.minRecheckInterval`).
+    /// Fire-and-forget; throttled to 2 concurrent checks.
+    private func scheduleBackgroundUpdateChecks() {
+        guard updateCheckerEnabled else { return }
+        let stateStore = PluginStateStore()
+        let candidates = connections.filter { connection in
+            guard stateStore.read(
+                MinecraftDetection.self,
+                pluginID: MoorMinecraftPlugin.pluginID,
+                connectionID: connection.id
+            ) != nil else { return false }
+            let existing = stateStore.read(
+                ModUpdateSnapshot.self,
+                pluginID: Self.modUpdatePluginID,
+                connectionID: connection.id
+            )
+            guard let existing else { return true }
+            return existing.isStale()
+        }
+        guard !candidates.isEmpty else { return }
+        MoorLog.app.info(
+            "Scheduling update checks for \(candidates.count, privacy: .public) connection(s)"
+        )
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runBackgroundUpdateChecks(targets: candidates, limit: 2)
+        }
+    }
+
+    private func runBackgroundUpdateChecks(
+        targets: [ServerConnection],
+        limit: Int
+    ) async {
+        let checker = ModUpdateChecker()
+        let stateStore = PluginStateStore()
+        await withTaskGroup(of: Void.self) { group in
+            var index = 0
+            let initial = min(limit, targets.count)
+            for _ in 0..<initial {
+                let conn = targets[index]; index += 1
+                group.addTask { @MainActor [weak self] in
+                    await self?.runOneUpdateCheck(
+                        connection: conn,
+                        checker: checker,
+                        stateStore: stateStore
+                    )
+                }
+            }
+            for await _ in group {
+                guard index < targets.count else { continue }
+                let conn = targets[index]; index += 1
+                group.addTask { @MainActor [weak self] in
+                    await self?.runOneUpdateCheck(
+                        connection: conn,
+                        checker: checker,
+                        stateStore: stateStore
+                    )
+                }
+            }
+        }
+    }
+
+    private func runOneUpdateCheck(
+        connection: ServerConnection,
+        checker: ModUpdateChecker,
+        stateStore: PluginStateStore
+    ) async {
+        guard let detection = stateStore.read(
+            MinecraftDetection.self,
+            pluginID: MoorMinecraftPlugin.pluginID,
+            connectionID: connection.id
+        ) else { return }
+        guard let credentials = try? vault.resolve(for: connection) else { return }
+        let snapshot = await checker.check(
+            connection: connection,
+            credentials: credentials,
+            knownHosts: knownHosts,
+            detection: detection,
+            cache: scanCache(for: connection.id)
+        )
+        try? stateStore.write(
+            snapshot,
+            pluginID: Self.modUpdatePluginID,
+            connectionID: connection.id
+        )
+        updateCheckVersion &+= 1
+    }
+
+    // MARK: - Scan cache (shared between Scan Mods + background checker)
+
+    /// Per-connection classification cache. A single instance backs
+    /// both the interactive Scan Mods flow and the background
+    /// `ModUpdateChecker` so re-scanning a jar whose bytes didn't
+    /// change (filename + size match) skips the SFTP stream-hash +
+    /// Modrinth lookup entirely.
+    private var scanCaches: [UUID: ScanResultCache] = [:]
+    func scanCache(for connectionID: UUID) -> ScanResultCache {
+        if let existing = scanCaches[connectionID] { return existing }
+        let cache = ScanResultCache()
+        scanCaches[connectionID] = cache
+        return cache
+    }
+
+    // MARK: - Update banner dismissal
+
+    /// Per-connection timestamp of the most recent update-snapshot the
+    /// user dismissed. The banner + sidebar badge hide themselves when
+    /// `snapshot.checkedAt <= dismissedAt`. A fresher snapshot (with a
+    /// later `checkedAt`) naturally re-surfaces both.
+    ///
+    /// Stored in `UserDefaults` so dismissal survives app relaunch —
+    /// the alternative (session-only) would re-nag users on every
+    /// launch.
+    private static let updateDismissalKey = "moor.updateChecker.dismissed"
+
+    /// Removes the given paths from the saved update snapshot after a
+    /// successful apply. Called from ScanModsModel's success callback
+    /// so the banner + badge clear immediately, rather than waiting
+    /// 22h for the next background check. When all paths get pruned,
+    /// the snapshot effectively has `updateCount == 0` and both
+    /// surfaces hide themselves.
+    func pruneUpdateSnapshot(successfulPaths: [String], connectionID: UUID) {
+        let store = PluginStateStore()
+        guard let snapshot = store.read(
+            ModUpdateSnapshot.self,
+            pluginID: Self.modUpdatePluginID,
+            connectionID: connectionID
+        ) else { return }
+        let applied = Set(successfulPaths)
+        let remaining = snapshot.updatedFiles.filter { !applied.contains($0) }
+        let pruned = ModUpdateSnapshot(
+            connectionID: snapshot.connectionID,
+            checkedAt: snapshot.checkedAt,
+            updatedFiles: remaining,
+            succeeded: snapshot.succeeded,
+            errorMessage: snapshot.errorMessage
+        )
+        try? store.write(
+            pruned,
+            pluginID: Self.modUpdatePluginID,
+            connectionID: connectionID
+        )
+        updateCheckVersion &+= 1
+    }
+
+    func dismissUpdateBanner(for connectionID: UUID, snapshotCheckedAt: Date) {
+        var map = (UserDefaults.standard.dictionary(forKey: Self.updateDismissalKey) as? [String: Double]) ?? [:]
+        map[connectionID.uuidString] = snapshotCheckedAt.timeIntervalSince1970
+        UserDefaults.standard.set(map, forKey: Self.updateDismissalKey)
+        // Bump the version counter so the detail view + sidebar
+        // re-read and hide themselves immediately.
+        updateCheckVersion &+= 1
+    }
+
+    private func dismissedBannerDate(for connectionID: UUID) -> Date? {
+        let map = (UserDefaults.standard.dictionary(forKey: Self.updateDismissalKey) as? [String: Double]) ?? [:]
+        guard let ts = map[connectionID.uuidString] else { return nil }
+        return Date(timeIntervalSince1970: ts)
+    }
+
+    /// Reads the latest snapshot for a connection, if any. Safe to call
+    /// from any view body — just a `UserDefaults` hit. Returns nil when
+    /// the feature is disabled, when no check has run, or when the
+    /// current snapshot was dismissed by the user (survives relaunch).
+    func modUpdateSnapshot(for connectionID: UUID) -> ModUpdateSnapshot? {
+        guard updateCheckerEnabled else { return nil }
+        guard let snapshot = PluginStateStore().read(
+            ModUpdateSnapshot.self,
+            pluginID: Self.modUpdatePluginID,
+            connectionID: connectionID
+        ) else { return nil }
+        if let dismissed = dismissedBannerDate(for: connectionID),
+           snapshot.checkedAt <= dismissed {
+            return nil
+        }
+        return snapshot
     }
 
     /// Walks every connection and re-runs `detectServerTypes(for:)` for
@@ -239,17 +489,22 @@ final class ConnectionListViewModel: ObservableObject {
             try vault.setPassphrase(passphrase, for: connection.id)
         }
         try await manager.add(connection)
-        // Guarantee the umbrella domain exists before signalling — otherwise
-        // signalEnumerator no-ops and the new server won't appear the next
-        // time the user opens Finder. Belt-and-braces against a race with
-        // bootstrapDomainsOnce() on first launch.
+        // First-add bootstraps the umbrella domain; subsequent adds are
+        // no-ops. A single root-signal is enough for Finder to re-enumerate
+        // the server list — no domain tear-down, so Finder doesn't flicker
+        // and any materialized/pinned state on other connections survives.
+        // Settings → Reset Finder Registration remains the escape hatch for
+        // genuine cache corruption.
         try? await domains.ensureMoorDomainRegistered()
-        // A single umbrella domain hosts all servers. signalEnumerator marks
-        // the root as dirty inside fileproviderd, so next time Finder lists
-        // the Moor folder (whether now or hours later) it re-enumerates and
-        // picks up the new server from the shared Keychain.
         await domains.signalMoorRootRefresh()
         await refresh()
+        // First-add auto-test: runs Test Connection in the background so
+        // plugin ServerTypeDetectors (e.g. Minecraft) fire without the user
+        // having to hit the button. Same path as a user-initiated test —
+        // fire-and-forget; failures surface via the status dot.
+        Task { @MainActor [weak self] in
+            await self?.testAndTrackConnection(connection)
+        }
     }
 
     func update(_ connection: ServerConnection, password: String?, passphrase: String?) async throws {
@@ -275,9 +530,11 @@ final class ConnectionListViewModel: ObservableObject {
         PluginStateStore().clearAll(connectionID: id)
         ProtectedPathRegistry().clear(connectionID: id)
         statusStore.clear(connectionID: id)
-        // Evict the server subfolder explicitly, then re-signal the root.
-        // The two together make the removal visible in Finder without the
-        // user having to hit Reset Finder Registration.
+        // Evict the specific server subtree so fileproviderd drops its
+        // cached children, then re-enumerate the root so the deleted server
+        // disappears from Finder. No full domain reset — materialized state
+        // for other connections survives. Settings → Reset Finder
+        // Registration remains available if a ghost item ever slips through.
         await domains.evictRemovedServer(connectionID: id)
         await domains.signalMoorRootRefresh()
         await refresh()
@@ -507,6 +764,30 @@ final class ConnectionListViewModel: ObservableObject {
     /// for this connection, re-uses it: if it's already at `.results` we
     /// open the sheet, otherwise let the in-flight scan finish.
     func startScanMods(for connection: ServerConnection) {
+        startScanMods(for: connection, targetFiles: nil)
+    }
+
+    /// Entry point for the "Review Updates" flow off the detail-view
+    /// banner. Scopes the scan to just the jars the background checker
+    /// flagged, so reviewing 1 outdated mod out of 200 doesn't re-hash
+    /// the 199 that are fine. Reuses the same sheet + apply pipeline.
+    func startReviewUpdates(
+        for connection: ServerConnection,
+        snapshot: ModUpdateSnapshot
+    ) {
+        // If a full Scan Mods is already in flight, leave it alone —
+        // reviewing it gets the user more context than a narrow list.
+        if activeScans[connection.id] != nil {
+            startScanMods(for: connection)
+            return
+        }
+        startScanMods(for: connection, targetFiles: snapshot.updatedFiles)
+    }
+
+    private func startScanMods(
+        for connection: ServerConnection,
+        targetFiles: [String]?
+    ) {
         if let existing = activeScans[connection.id] {
             if case .results = existing.phase {
                 pendingScanMods = ScanModsRequest(connectionID: connection.id)
@@ -518,8 +799,16 @@ final class ConnectionListViewModel: ObservableObject {
             vault: vault,
             knownHosts: knownHosts,
             domains: domains,
+            scanCache: scanCache(for: connection.id),
+            targetFiles: targetFiles,
             advisoryRequester: { [weak self] request, onProceed in
                 self?.requestAdvisory(request, onProceed: onProceed)
+            },
+            onSuccessfulUpdates: { [weak self] paths in
+                self?.pruneUpdateSnapshot(
+                    successfulPaths: paths,
+                    connectionID: connection.id
+                )
             }
         )
         activeScans[connection.id] = model
@@ -568,6 +857,119 @@ final class ConnectionListViewModel: ObservableObject {
             scanPhaseSubscriptions[connectionID] = nil
         default:
             break
+        }
+    }
+
+    // MARK: - Scan plugins (M7)
+
+    /// Mirror of `startScanMods(for:)` for the `plugins/` folder. Kicks
+    /// off a background list + build-rows pass; sheet auto-raises when
+    /// phase reaches `.results`. Users can run scan-mods and scan-plugins
+    /// concurrently on the same connection.
+    func startScanPlugins(for connection: ServerConnection) {
+        if let existing = activePluginScans[connection.id] {
+            if case .results = existing.phase {
+                pendingScanPlugins = ScanPluginsRequest(connectionID: connection.id)
+            }
+            return
+        }
+        let model = ScanPluginsModel(
+            connection: connection,
+            vault: vault,
+            knownHosts: knownHosts,
+            domains: domains,
+            advisoryRequester: { [weak self] request, onProceed in
+                self?.requestAdvisory(request, onProceed: onProceed)
+            }
+        )
+        activePluginScans[connection.id] = model
+        pluginScanPhaseSubscriptions[connection.id] = model.$phase
+            .receive(on: RunLoop.main)
+            .sink { [weak self, weak model] phase in
+                guard let self, let model else { return }
+                self.handlePluginScanPhaseChange(phase, connectionID: connection.id, model: model)
+            }
+        model.start()
+    }
+
+    func cancelScanPlugins(for connectionID: UUID) {
+        activePluginScans[connectionID]?.cancelActive()
+        activePluginScans[connectionID] = nil
+        pluginScanPhaseSubscriptions[connectionID] = nil
+        if pendingScanPlugins?.connectionID == connectionID {
+            pendingScanPlugins = nil
+        }
+    }
+
+    private func handlePluginScanPhaseChange(
+        _ phase: ScanPluginsModel.Phase,
+        connectionID: UUID,
+        model: ScanPluginsModel
+    ) {
+        switch phase {
+        case .results:
+            if pendingScanPlugins?.connectionID != connectionID {
+                pendingScanPlugins = ScanPluginsRequest(connectionID: connectionID)
+            }
+        case .done, .failed, .listFailed:
+            pluginScanPhaseSubscriptions[connectionID] = nil
+        default:
+            break
+        }
+    }
+
+    // MARK: - Config Explorer (M8)
+
+    /// Opens the Server Configs sheet. Model persists across sheet
+    /// dismissal so unsaved edits survive if the user closes + reopens.
+    /// Dropped on the floor only when the user hits Close.
+    func startConfigEditor(for connection: ServerConnection) {
+        if activeConfigEditors[connection.id] == nil {
+            let model = ConfigExplorerModel(
+                connection: connection,
+                vault: vault,
+                knownHosts: knownHosts,
+                domains: domains,
+                advisoryRequester: { [weak self] request, onProceed in
+                    self?.requestAdvisory(request, onProceed: onProceed)
+                }
+            )
+            activeConfigEditors[connection.id] = model
+            model.start()
+        }
+        pendingConfigEditor = ConfigEditorRequest(connectionID: connection.id)
+    }
+
+    // MARK: - Server Logs (M9)
+
+    /// Opens the logs viewer. Model persists across sheet dismissal so
+    /// the user's search text + level filter survive an accidental
+    /// close.
+    func startLogsViewer(for connection: ServerConnection) {
+        if activeLogs[connection.id] == nil {
+            let model = LogsViewerModel(
+                connection: connection,
+                vault: vault,
+                knownHosts: knownHosts
+            )
+            activeLogs[connection.id] = model
+        }
+        pendingLogs = LogsRequest(connectionID: connection.id)
+    }
+
+    func cancelLogsViewer(for connectionID: UUID) {
+        activeLogs[connectionID]?.cancelActive()
+        activeLogs[connectionID] = nil
+        if pendingLogs?.connectionID == connectionID {
+            pendingLogs = nil
+        }
+    }
+
+    func cancelConfigEditor(for connectionID: UUID) {
+        activeConfigEditors[connectionID]?.cancelActive()
+        activeConfigEditors[connectionID] = nil
+        if pendingConfigEditor?.connectionID == connectionID {
+            pendingConfigEditor = nil
         }
     }
 
@@ -644,6 +1046,12 @@ final class ConnectionListViewModel: ObservableObject {
     private func bootstrapDomainsOnce() async {
         guard !didBootstrap else { return }
         didBootstrap = true
+        // Detect bundle-id renames (e.g. `co.later.Moor` → `io.moor.Moor`)
+        // and force fileproviderd to re-read the extension's Info.plist
+        // by removing + re-adding the domain. No-op when the bundle id
+        // hasn't changed. Runs before legacy cleanup so the new
+        // registration is in place when downstream signalling hits.
+        await domains.migrateIfNeeded()
         await domains.removeLegacyDomains()
         do {
             try await domains.ensureMoorDomainRegistered()
