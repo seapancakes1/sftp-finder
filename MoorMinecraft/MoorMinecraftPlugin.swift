@@ -27,6 +27,7 @@ public struct MoorMinecraftPlugin: MoorPlugin,
     private let stateStore: PluginStateStore
     private let protectedRegistry: ProtectedPathRegistry
     private let dropHandler: ModpackDropHandler
+    private let jarsDropHandler: JarsDropHandler
 
     public init(
         presets: [ConnectionPreset]? = nil,
@@ -50,6 +51,7 @@ public struct MoorMinecraftPlugin: MoorPlugin,
         self.stateStore = stateStore
         self.protectedRegistry = protectedRegistry
         self.dropHandler = ModpackDropHandler()
+        self.jarsDropHandler = JarsDropHandler()
     }
 
     // MARK: - ConnectionPresetProvider
@@ -118,11 +120,17 @@ public struct MoorMinecraftPlugin: MoorPlugin,
     // MARK: - ConnectionDropHandler
 
     public func canHandle(fileURLs: [URL]) -> Bool {
+        // Modpack handler has priority; jars handler picks up everything
+        // that's a bare jar / folder-of-jars / zip-of-jars.
         dropHandler.canHandle(fileURLs: fileURLs)
+            || jarsDropHandler.canHandle(fileURLs: fileURLs)
     }
 
     public func resolve(fileURLs: [URL], connection: ServerConnection) -> ConnectionDropAction? {
-        dropHandler.resolve(fileURLs: fileURLs, connection: connection)
+        if let action = dropHandler.resolve(fileURLs: fileURLs, connection: connection) {
+            return action
+        }
+        return jarsDropHandler.resolve(fileURLs: fileURLs, connection: connection)
     }
 
     // MARK: - Internals

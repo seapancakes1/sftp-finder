@@ -40,6 +40,36 @@ public struct DomainManager: Sendable {
         }
     }
 
+    /// Signal re-enumeration of a specific nested directory under a server.
+    /// Needed when the app writes to the server directly (bypassing the File
+    /// Provider extension) — `signalServerRefresh` only refreshes the server's
+    /// root enumerator, so deeply-nested folders the user has open in Finder
+    /// stay stale. Pass the absolute remote path of the changed directory.
+    public func signalPathRefresh(connectionID: UUID, path: String) async {
+        guard let manager = await moorManager() else { return }
+        let container = ItemLocation.file(serverID: connectionID, path: path).identifier
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            manager.signalEnumerator(for: container) { _ in cont.resume() }
+        }
+    }
+
+    /// Batch version of `signalPathRefresh` — signals each directory plus the
+    /// server root (so ancestor folders in Finder also pick up any newly
+    /// created intermediate directories).
+    public func signalPathsRefresh(connectionID: UUID, paths: Set<String>) async {
+        guard let manager = await moorManager() else { return }
+        for path in paths {
+            let container = ItemLocation.file(serverID: connectionID, path: path).identifier
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                manager.signalEnumerator(for: container) { _ in cont.resume() }
+            }
+        }
+        let serverRoot = ItemLocation.serverRoot(serverID: connectionID).identifier
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            manager.signalEnumerator(for: serverRoot) { _ in cont.resume() }
+        }
+    }
+
     /// When a connection is deleted, we want its server folder to disappear
     /// from Finder. The root re-enumeration does most of the work (the deleted
     /// server isn't in the returned list), but macOS's diffing is sometimes

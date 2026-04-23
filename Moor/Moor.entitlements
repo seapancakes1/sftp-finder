@@ -8,6 +8,8 @@
 	<array>
 		<string>group.3VB6MP29FK.co.later.Moor</string>
 	</array>
+	<key>com.apple.security.files.downloads.read-write</key>
+	<true/>
 	<key>com.apple.security.files.user-selected.read-write</key>
 	<true/>
 	<key>com.apple.security.network.client</key>

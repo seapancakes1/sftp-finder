@@ -153,13 +153,20 @@ struct ModpackInstallSheet: View {
     }
 
     private func selectionControlBar(plan: ModUpdatePlan) -> some View {
-        HStack(spacing: 12) {
+        let updateCount = plan.decisions.reduce(into: 0) { count, decision in
+            if case .replacingExistingVersion = decision.classification { count += 1 }
+        }
+        return HStack(spacing: 12) {
             Button("Select All") { model.selectAll(in: plan) }
                 .buttonStyle(.link)
                 .font(.caption)
             Button("Defaults") { model.selectDefaults(in: plan) }
                 .buttonStyle(.link)
                 .font(.caption)
+            Button("Updates Only") { model.selectUpdatesOnly(in: plan) }
+                .buttonStyle(.link)
+                .font(.caption)
+                .disabled(updateCount == 0)
             Button("None") { model.deselectAll() }
                 .buttonStyle(.link)
                 .font(.caption)
@@ -177,6 +184,7 @@ struct ModpackInstallSheet: View {
                     ModRowView(
                         decision: decision,
                         isSelected: model.selectedPaths.contains(decision.incoming.path),
+                        dbConflict: model.dbConflicts[decision.incoming.path],
                         onToggle: { model.toggleSelection(path: decision.incoming.path) }
                     )
                 }
@@ -373,6 +381,9 @@ struct ModpackInstallSheet: View {
 private struct ModRowView: View {
     let decision: ModUpdateDecision
     let isSelected: Bool
+    /// Non-nil when the bundled client-only DB disagrees with the manifest's
+    /// `env.server`. Surfaces as a warning pill so the user can override.
+    let dbConflict: ClientModClassification?
     let onToggle: () -> Void
 
     var body: some View {
@@ -467,6 +478,20 @@ private struct ModRowView: View {
             ))
         default:
             break
+        }
+
+        // Conflict — manifest claims server-safe but we have evidence it's
+        // actually client-only (bundled DB, shaderpacks/ path convention, etc.).
+        // Orange warning styling distinguishes inferred flags from the red
+        // shield the env-based "Client-only" pill uses when the manifest
+        // itself declares unsupported.
+        if dbConflict != nil {
+            tags.append(TagModel(
+                id: "db",
+                text: "Client-only",
+                systemImage: "exclamationmark.triangle.fill",
+                tint: .orange
+            ))
         }
 
         return tags

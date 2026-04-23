@@ -58,6 +58,19 @@ struct MoorApp: App {
                 .sheet(item: $list.pendingDropAction) { action in
                     dropActionSheet(for: action)
                 }
+                .sheet(item: $list.pendingScanMods) { request in
+                    if let connection = list.connections.first(where: { $0.id == request.connectionID }) {
+                        ScanModsSheet(
+                            model: ScanModsModel(
+                                connection: connection,
+                                vault: list.vault,
+                                knownHosts: list.knownHosts,
+                                domains: list.domains
+                            ),
+                            onDismiss: { list.pendingScanMods = nil }
+                        )
+                    }
+                }
                 .onOpenURL { url in
                     handleIncomingURL(url)
                 }
@@ -105,6 +118,22 @@ struct MoorApp: App {
                     onDismiss: {
                         list.pendingDropAction = nil
                         ConnectionListViewModel.cleanupSandboxCopies([fileURL])
+                    }
+                )
+            }
+        case .uploadJars(let sourceURLs, let connectionID):
+            if let connection = list.connections.first(where: { $0.id == connectionID }) {
+                JarUploadSheet(
+                    model: JarUploadModel(
+                        connection: connection,
+                        sourceURLs: sourceURLs,
+                        vault: list.vault,
+                        knownHosts: list.knownHosts,
+                        domains: list.domains
+                    ),
+                    onDismiss: {
+                        list.pendingDropAction = nil
+                        ConnectionListViewModel.cleanupSandboxCopies(sourceURLs)
                     }
                 )
             }

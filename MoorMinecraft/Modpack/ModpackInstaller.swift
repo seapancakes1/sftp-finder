@@ -92,6 +92,12 @@ public actor ModpackInstaller {
         public let outcomes: [Outcome]
         /// Path to the zip of replaced jars, if any were backed up.
         public let backupArchiveURL: URL?
+        /// Absolute remote paths of directories the installer wrote to (either
+        /// by uploading a file into, removing a file from, or creating an
+        /// intermediate directory). Callers that host a File Provider view
+        /// should signal re-enumeration for each of these so Finder sees the
+        /// changes without a manual refresh.
+        public let touchedParentPaths: Set<String>
 
         public var failures: [Outcome] {
             outcomes.filter {
@@ -129,6 +135,7 @@ public actor ModpackInstaller {
 
         var outcomes: [Outcome] = []
         var backupArchiveURL: URL? = nil
+        var touchedParents: Set<String> = []
 
         // 1. Back up any jars that will be replaced. If the user asked for a
         // backup destination and there are targets, we do this first — a
@@ -162,7 +169,12 @@ public actor ModpackInstaller {
                     status: .failed(reason: "Backup failed: \(error). Install aborted.")
                 ))
                 progress(Progress(phase: .done, filesDone: 0, filesTotal: 0, currentFile: nil))
-                return makeSummary(outcomes: outcomes, overridesCopied: 0, backupArchiveURL: nil)
+                return makeSummary(
+                    outcomes: outcomes,
+                    overridesCopied: 0,
+                    backupArchiveURL: nil,
+                    touchedParentPaths: touchedParents
+                )
             }
         }
 
@@ -179,6 +191,10 @@ public actor ModpackInstaller {
                 if Task.isCancelled { break }
                 do {
                     try await client.remove(at: target.remotePath)
+                    let parent = RemotePath.parent(of: target.remotePath)
+                    for ancestor in Self.ancestorsUpTo(rootPath: rootPath, from: parent) {
+                        touchedParents.insert(ancestor)
+                    }
                 } catch {
                     outcomes.append(Outcome(
                         path: target.remotePath,
@@ -212,7 +228,7 @@ public actor ModpackInstaller {
         ))
 
         var done = 0
-        await withTaskGroup(of: Outcome.self) { group in
+        await withTaskGroup(of: InstallFileResult.self) { group in
             let limit = max(1, min(concurrency, toInstall.count))
             var iterator = toInstall.makeIterator()
             for _ in 0..<limit {
@@ -222,14 +238,19 @@ public actor ModpackInstaller {
                     }
                 }
             }
-            while let outcome = await group.next() {
-                outcomes.append(outcome)
+            while let result = await group.next() {
+                outcomes.append(result.outcome)
+                if let parent = result.writtenParent {
+                    for ancestor in Self.ancestorsUpTo(rootPath: rootPath, from: parent) {
+                        touchedParents.insert(ancestor)
+                    }
+                }
                 done += 1
                 progress(Progress(
                     phase: .downloading,
                     filesDone: done,
                     filesTotal: toInstall.count,
-                    currentFile: outcome.path
+                    currentFile: result.outcome.path
                 ))
                 if let next = iterator.next() {
                     group.addTask { [downloader, self] in
@@ -256,7 +277,8 @@ public actor ModpackInstaller {
                 return makeSummary(
                     outcomes: outcomes,
                     overridesCopied: 0,
-                    backupArchiveURL: backupArchiveURL
+                    backupArchiveURL: backupArchiveURL,
+                    touchedParentPaths: touchedParents
                 )
             }
 
@@ -285,6 +307,10 @@ public actor ModpackInstaller {
                     let remotePath = Self.joining(entry.relativePath, under: rootPath)
                     try await Self.ensureParentDirectories(for: remotePath, client: client)
                     try await client.uploadFile(at: temp, to: remotePath)
+                    let parent = RemotePath.parent(of: remotePath)
+                    for ancestor in Self.ancestorsUpTo(rootPath: rootPath, from: parent) {
+                        touchedParents.insert(ancestor)
+                    }
                     overridesCopied += 1
                 } catch {
                     outcomes.append(Outcome(
@@ -305,47 +331,79 @@ public actor ModpackInstaller {
         return makeSummary(
             outcomes: outcomes,
             overridesCopied: overridesCopied,
-            backupArchiveURL: backupArchiveURL
+            backupArchiveURL: backupArchiveURL,
+            touchedParentPaths: touchedParents
         )
     }
 
     // MARK: - Per-file pipeline
+
+    /// Return value for `installFile`. Carries the user-visible outcome plus
+    /// the remote parent directory that was written to (nil when the file
+    /// didn't make it onto the server, so callers don't signal a stale
+    /// refresh for directories we never touched).
+    private struct InstallFileResult: Sendable {
+        let outcome: Outcome
+        let writtenParent: String?
+    }
 
     private func installFile(
         _ decision: ModUpdateDecision,
         client: any RemoteFileClient,
         rootPath: String,
         downloader: any FileDownloading
-    ) async -> Outcome {
+    ) async -> InstallFileResult {
         let file = decision.incoming
         guard let downloadURL = file.downloads.first else {
-            return Outcome(path: file.path, status: .failed(reason: "Empty downloads[] in index"))
+            return InstallFileResult(
+                outcome: Outcome(path: file.path, status: .failed(reason: "Empty downloads[] in index")),
+                writtenParent: nil
+            )
         }
         if Task.isCancelled {
-            return Outcome(path: file.path, status: .failed(reason: "Cancelled"))
+            return InstallFileResult(
+                outcome: Outcome(path: file.path, status: .failed(reason: "Cancelled")),
+                writtenParent: nil
+            )
         }
         do {
             let localURL = try await downloader.download(downloadURL)
             defer { try? FileManager.default.removeItem(at: localURL) }
             if Task.isCancelled {
-                return Outcome(path: file.path, status: .failed(reason: "Cancelled"))
+                return InstallFileResult(
+                    outcome: Outcome(path: file.path, status: .failed(reason: "Cancelled")),
+                    writtenParent: nil
+                )
             }
             let ok = try HashVerifier.verifySHA512(of: localURL, matches: file.hashes.sha512)
             if !ok {
-                return Outcome(path: file.path, status: .failed(reason: "SHA512 mismatch"))
+                return InstallFileResult(
+                    outcome: Outcome(path: file.path, status: .failed(reason: "SHA512 mismatch")),
+                    writtenParent: nil
+                )
             }
             let remotePath = Self.joining(file.path, under: rootPath)
             try await Self.ensureParentDirectories(for: remotePath, client: client)
             try await client.uploadFile(at: localURL, to: remotePath)
+            let parent = RemotePath.parent(of: remotePath)
 
             switch decision.classification {
             case .replacingExistingVersion(_, let oldFilename):
-                return Outcome(path: file.path, status: .updated(oldFilename: oldFilename))
+                return InstallFileResult(
+                    outcome: Outcome(path: file.path, status: .updated(oldFilename: oldFilename)),
+                    writtenParent: parent
+                )
             case .new, .alreadyInstalled:
-                return Outcome(path: file.path, status: .installed)
+                return InstallFileResult(
+                    outcome: Outcome(path: file.path, status: .installed),
+                    writtenParent: parent
+                )
             }
         } catch {
-            return Outcome(path: file.path, status: .failed(reason: String(describing: error)))
+            return InstallFileResult(
+                outcome: Outcome(path: file.path, status: .failed(reason: String(describing: error))),
+                writtenParent: nil
+            )
         }
     }
 
@@ -354,7 +412,8 @@ public actor ModpackInstaller {
     private func makeSummary(
         outcomes: [Outcome],
         overridesCopied: Int,
-        backupArchiveURL: URL?
+        backupArchiveURL: URL?,
+        touchedParentPaths: Set<String>
     ) -> Summary {
         var installed = 0, updated = 0, alreadyInstalled = 0
         for outcome in outcomes {
@@ -371,7 +430,8 @@ public actor ModpackInstaller {
             alreadyInstalled: alreadyInstalled,
             overridesCopied: overridesCopied,
             outcomes: outcomes,
-            backupArchiveURL: backupArchiveURL
+            backupArchiveURL: backupArchiveURL,
+            touchedParentPaths: touchedParentPaths
         )
     }
 
@@ -381,6 +441,24 @@ public actor ModpackInstaller {
         let trimmedRoot = root.hasSuffix("/") ? String(root.dropLast()) : root
         let leading = trimmedRoot.hasPrefix("/") || trimmedRoot.isEmpty ? "" : "/"
         return "\(leading)\(trimmedRoot)/\(relative)"
+    }
+
+    /// Expands a written-to directory into itself plus every ancestor up to
+    /// (but not including) `rootPath`. Callers signal re-enumeration for each
+    /// of these so a Finder view at any intermediate level picks up new
+    /// subfolders created during install. `rootPath` itself is handled
+    /// separately via the server-root signal.
+    static func ancestorsUpTo(rootPath: String, from parent: String) -> [String] {
+        let normalizedRoot = RemotePath.normalize(rootPath)
+        var result: [String] = []
+        var current = RemotePath.normalize(parent)
+        while current != normalizedRoot && current != RemotePath.rootPath {
+            result.append(current)
+            let next = RemotePath.parent(of: current)
+            if next == current { break }
+            current = next
+        }
+        return result
     }
 
     static func ensureParentDirectories(for path: String, client: any RemoteFileClient) async throws {

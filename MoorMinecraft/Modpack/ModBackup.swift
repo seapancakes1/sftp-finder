@@ -49,19 +49,31 @@ public struct ModBackup: Sendable {
     }
 
     /// Default destination for a modpack-update backup: a timestamped zip in
-    /// the user's Downloads folder.
+    /// the user's **real** Downloads folder (not Moor's sandboxed container
+    /// Downloads, which is what `FileManager.default.urls(for: .downloadsDirectory)`
+    /// would hand back and which can't be written to reliably).
     public static func suggestedDestinationURL(
         nickname: String,
         at date: Date = Date()
     ) -> URL {
-        let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
+        let downloads = realDownloadsDirectory()
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withFullDate, .withTime, .withDashSeparatorInDate, .withColonSeparatorInTime]
         let stamp = formatter.string(from: date).replacingOccurrences(of: ":", with: "-")
         let cleaned = "\(nickname)-modpack-replaced-\(stamp)"
             .replacingOccurrences(of: "/", with: "-")
         return downloads.appendingPathComponent("\(cleaned).zip")
+    }
+
+    /// Returns the user's real `~/Downloads` directory, bypassing sandbox
+    /// path rewriting. Requires the `com.apple.security.files.downloads.read-write`
+    /// entitlement to actually write there.
+    public static func realDownloadsDirectory() -> URL {
+        if let home = NSHomeDirectoryForUser(NSUserName()) {
+            return URL(fileURLWithPath: home).appendingPathComponent("Downloads")
+        }
+        // Fallback: sandbox-aware home (same as what FileManager would give).
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
     }
 
     private static func disambiguate(_ name: String, suffix: Int) -> String {

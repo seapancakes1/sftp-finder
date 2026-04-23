@@ -22,6 +22,16 @@ final class ConnectionListViewModel: ObservableObject {
     /// Drives whichever sheet corresponds to the action's `kind` (e.g.
     /// `ModpackInstallSheet` for `.installModpack`).
     @Published var pendingDropAction: ConnectionDropAction?
+    /// Set when the user clicks "Scan for client-only mods" on a Minecraft
+    /// detail view. Drives `ScanModsSheet`.
+    @Published var pendingScanMods: ScanModsRequest?
+
+    /// Identifies a user intent to scan a connection's mods folder. Fresh
+    /// ID per request so re-opening the sheet works reliably.
+    struct ScanModsRequest: Identifiable, Equatable {
+        let id: UUID = UUID()
+        let connectionID: UUID
+    }
 
     /// Identifies a user intent to delete a protected remote folder. Created
     /// from the `moor://delete-request` URL or, in future, from an in-app
@@ -375,6 +385,13 @@ final class ConnectionListViewModel: ObservableObject {
             reason: reason,
             requiresTypedConfirmation: requiresTyped
         )
+    }
+
+    /// Requests the Scan Mods sheet for a given connection. Opens a fresh
+    /// sheet (new `ScanModsRequest.id`) so re-clicking the Scan button after
+    /// dismiss works without racing SwiftUI's binding diffing.
+    func startScanMods(for connection: ServerConnection) {
+        pendingScanMods = ScanModsRequest(connectionID: connection.id)
     }
 
     /// Full-reset Finder state: unregisters and re-registers the Moor domain so

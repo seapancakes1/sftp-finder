@@ -39,6 +39,12 @@ final class ModpackInstallModel: ObservableObject {
     /// populated when entering `.preview` (client-only mods start unchecked).
     @Published var selectedPaths: Set<String> = []
     @Published var includeOverrides: Bool = true
+    /// DB conflicts keyed by `incoming.path`. Populated when the bundled
+    /// client-only database flags a mod the manifest claims is server-safe
+    /// (`env.server == .required | .optional | nil`). Sheet renders a
+    /// warning pill on those rows. Empty when no conflicts or when DB is
+    /// empty.
+    @Published var dbConflicts: [String: ClientModClassification] = [:]
 
     // MARK: Inputs
 
@@ -114,7 +120,20 @@ final class ModpackInstallModel: ObservableObject {
         selectedPaths = Set(plan.decisions.compactMap { decision -> String? in
             guard decision.incoming.shouldInstallOnServer else { return nil }
             if case .alreadyInstalled = decision.classification { return nil }
+            if dbConflicts[decision.incoming.path] != nil { return nil }
             return decision.incoming.path
+        })
+    }
+
+    /// Selects only the incoming mods that are classified as an update of an
+    /// already-installed jar. Useful for "just refresh the versions that
+    /// changed, don't re-touch anything else."
+    func selectUpdatesOnly(in plan: ModUpdatePlan) {
+        selectedPaths = Set(plan.decisions.compactMap { decision -> String? in
+            if case .replacingExistingVersion = decision.classification {
+                return decision.incoming.path
+            }
+            return nil
         })
     }
 
@@ -165,14 +184,54 @@ final class ModpackInstallModel: ObservableObject {
         )
         let overrideCount = (try? reader.listOverrides(from: mrpackURL).count) ?? 0
 
-        // Default selection: every server-safe mod that isn't already installed.
-        // Client-only mods start unchecked; user can force-check to override.
+        // Cross-check each server-bound incoming file against:
+        //   1. `shaderpacks/`, `resourcepacks/`, etc. — client-only by
+        //      Minecraft convention. Strongest signal for zipped shader /
+        //      resource / icon packs which aren't usually in the DB.
+        //   2. The bundled curated client-only DB (SHA-1 + filename-prefix).
+        // Pure dictionary + prefix lookups — no file I/O, no network.
+        // Must run BEFORE the default selection below so flagged rows start
+        // unchecked.
+        let database = ClientOnlyModsDatabase.shared
+        let dbDetector = ClientModDetector(database: database, modrinthClient: nil)
+        var conflicts: [String: ClientModClassification] = [:]
+        for decision in plan.decisions {
+            let file = decision.incoming
+            guard file.shouldInstallOnServer else { continue }
+            if let folder = ClientOnlyFolderConvention.match(path: file.path) {
+                conflicts[file.path] = ClientModClassification(
+                    side: .clientOnly,
+                    source: .pathConvention(folder: folder)
+                )
+                continue
+            }
+            let filename = (file.path as NSString).lastPathComponent
+            let classification = dbDetector.classifyByDatabase(sha1: file.hashes.sha1, filename: filename)
+            if classification.side == .clientOnly {
+                conflicts[file.path] = classification
+            }
+        }
+        dbConflicts = conflicts
+
+        // Default selection: every server-safe mod that isn't already installed
+        // AND isn't flagged as client-only by the bundled DB. Explicitly
+        // excluded:
+        //   - manifest's `env.server == "unsupported"`
+        //   - already-installed (hash match on server side)
+        //   - DB-flagged as client-only (mispackaged modpacks)
+        // User can force-check any row to override.
         selectedPaths = Set(plan.decisions.compactMap { decision -> String? in
             guard decision.incoming.shouldInstallOnServer else { return nil }
             if case .alreadyInstalled = decision.classification { return nil }
+            if conflicts[decision.incoming.path] != nil { return nil }
             return decision.incoming.path
         })
-        includeOverrides = overrideCount > 0
+        // Overrides default: ON for a fresh server (no existing mods), OFF
+        // when the mods folder already has content (update scenario) —
+        // overrides typically include configs the user may have tuned, and
+        // we don't want to clobber them by default on a re-install.
+        let isUpdateScenario = !existing.isEmpty
+        includeOverrides = overrideCount > 0 && !isUpdateScenario
 
         phase = .preview(index: index, plan: plan, overrideCount: overrideCount)
     }
@@ -215,7 +274,16 @@ final class ModpackInstallModel: ObservableObject {
             )
 
             await client.disconnect()
-            await domains.signalServerRefresh(for: connection.id)
+            // Signal re-enumeration for every directory the installer actually
+            // wrote to (mods/, each overrides subpath, etc.) plus the server
+            // root. `signalServerRefresh` alone only refreshes the root
+            // enumerator — nested folders the user has open in Finder would
+            // stay stale because the installer bypasses the File Provider
+            // extension and writes directly over SFTP/FTP.
+            await domains.signalPathsRefresh(
+                connectionID: connection.id,
+                paths: summary.touchedParentPaths
+            )
 
             phase = .done(summary: SummaryDisplay(
                 installed: summary.installed,

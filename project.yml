@@ -65,6 +65,10 @@ targets:
       properties:
         com.apple.security.app-sandbox: true
         com.apple.security.files.user-selected.read-write: true
+        # Needed for RemoteFolderBackup + ModBackup to drop their zips into
+        # the user's real ~/Downloads (where users expect them to appear in
+        # Finder's sidebar) rather than Moor's sandboxed container Downloads.
+        com.apple.security.files.downloads.read-write: true
         com.apple.security.network.client: true
         com.apple.security.application-groups:
           - group.3VB6MP29FK.co.later.Moor

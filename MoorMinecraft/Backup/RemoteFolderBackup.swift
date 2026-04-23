@@ -73,14 +73,14 @@ public actor RemoteFolderBackup {
     }
 
     /// Suggested destination filename for a backup of `folderPath` on the
-    /// given connection. Placed in `~/Downloads/`, ISO8601-stamped.
+    /// given connection. Placed in the user's real `~/Downloads/`
+    /// (bypassing sandbox path rewriting), ISO8601-stamped.
     public static func suggestedDestinationURL(
         nickname: String,
         folderPath: String,
         at date: Date = Date()
     ) -> URL {
-        let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
+        let downloads = ModBackup.realDownloadsDirectory()
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withFullDate, .withTime, .withDashSeparatorInDate, .withColonSeparatorInTime]
         let stamp = formatter.string(from: date).replacingOccurrences(of: ":", with: "-")
