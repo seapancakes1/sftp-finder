@@ -2,6 +2,7 @@ import Foundation
 import Combine
 import AppKit
 import MoorCore
+import MoorMinecraft
 
 @MainActor
 final class ConnectionListViewModel: ObservableObject {
@@ -22,13 +23,57 @@ final class ConnectionListViewModel: ObservableObject {
     /// Drives whichever sheet corresponds to the action's `kind` (e.g.
     /// `ModpackInstallSheet` for `.installModpack`).
     @Published var pendingDropAction: ConnectionDropAction?
-    /// Set when the user clicks "Scan for client-only mods" on a Minecraft
-    /// detail view. Drives `ScanModsSheet`.
+    /// Set when a background scan transitions to `.results` — that's the
+    /// moment the user sees the sheet. Listing/scanning phases run in the
+    /// background with only a lightweight inline progress indicator.
     @Published var pendingScanMods: ScanModsRequest?
+    /// Set when any server-mutating flow wants the user to acknowledge a
+    /// restart-advisory before proceeding. Drives the single-sheet flow in
+    /// `MoorApp`. The request carries a closure captured in the caller's
+    /// scope so the advisory can fire the real work after the user hits
+    /// Continue — keeps the VM out of per-flow branching.
+    @Published var pendingAdvisory: AdvisoryRequest?
+
+    /// Wrapper that pairs a public `RestartAdvisory.Request` with the
+    /// caller's "go ahead" closure. The closure is called on the main
+    /// actor after the user hits Continue (or immediately when the
+    /// advisory is suppressed for the session).
+    struct AdvisoryRequest: Identifiable, Equatable {
+        let request: MoorCore.RestartAdvisory.Request
+        let onProceed: @MainActor () -> Void
+
+        var id: UUID { request.id }
+
+        static func == (lhs: AdvisoryRequest, rhs: AdvisoryRequest) -> Bool {
+            lhs.request == rhs.request
+        }
+    }
+
+    /// Session-scoped suppression set for advisories. Lives on the VM so a
+    /// single instance is shared across every surface that calls
+    /// `requestAdvisory(...)`.
+    let advisoryStore = RestartAdvisoryStore()
+    /// Per-connection scan models that are either currently listing +
+    /// scanning in the background, or sitting at `.results` waiting for
+    /// the user to open the sheet, or mid-apply. Persist across sheet
+    /// dismissal so re-opening the sheet picks up where we left off.
+    /// Removed after `.done` / `.failed` / explicit cancel.
+    @Published var activeScans: [UUID: ScanModsModel] = [:]
+    /// Combine subscriptions watching each active scan's `phase`. Keyed by
+    /// connection ID so we can tear down cleanly when a scan wraps.
+    private var scanPhaseSubscriptions: [UUID: AnyCancellable] = [:]
+    /// Set when the user clicks "Set Minecraft folder…". Drives
+    /// `ManualMCFolderSheet`.
+    @Published var pendingManualMCFolder: ManualMCFolderRequest?
 
     /// Identifies a user intent to scan a connection's mods folder. Fresh
     /// ID per request so re-opening the sheet works reliably.
     struct ScanModsRequest: Identifiable, Equatable {
+        let id: UUID = UUID()
+        let connectionID: UUID
+    }
+
+    struct ManualMCFolderRequest: Identifiable, Equatable {
         let id: UUID = UUID()
         let connectionID: UUID
     }
@@ -51,6 +96,7 @@ final class ConnectionListViewModel: ObservableObject {
     let vault: CredentialVault
     let domains: DomainManager
     let notifications = NotificationService()
+    private let statusStore = ConnectionStatusStore()
 
     init(
         manager: ConnectionManager,
@@ -73,6 +119,60 @@ final class ConnectionListViewModel: ObservableObject {
         connections = await manager.list()
         await bootstrapDomainsOnce()
         refreshAllStatuses()
+        refreshStaleDetectionCaches()
+    }
+
+    /// Walks every connection and re-runs `detectServerTypes(for:)` for
+    /// those whose cached `MinecraftDetection` was written by an older
+    /// classifier (`schemaVersion < currentSchemaVersion`). Fire-and-
+    /// forget; throttled to 2 concurrent re-detections so we don't dog-
+    /// pile the servers on app boot. Noop for connections with no cached
+    /// detection or a cache that's already current.
+    ///
+    /// Bumping `MinecraftDetection.currentSchemaVersion` is the signal
+    /// that a server's old cache is stale — the sweep here is what
+    /// actually refreshes it.
+    private func refreshStaleDetectionCaches() {
+        let stateStore = PluginStateStore()
+        let stale = connections.filter { connection in
+            guard let cached = stateStore.read(
+                MinecraftDetection.self,
+                pluginID: MoorMinecraftPlugin.pluginID,
+                connectionID: connection.id
+            ) else { return false }
+            return cached.schemaVersion < MinecraftDetection.currentSchemaVersion
+        }
+        guard !stale.isEmpty else { return }
+        MoorLog.app.info(
+            "Refreshing \(stale.count, privacy: .public) stale Minecraft detection cache(s)"
+        )
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runStaleDetectionRefresh(targets: stale, limit: 2)
+        }
+    }
+
+    private func runStaleDetectionRefresh(
+        targets: [ServerConnection],
+        limit: Int
+    ) async {
+        await withTaskGroup(of: Void.self) { group in
+            var index = 0
+            let initial = min(limit, targets.count)
+            for _ in 0..<initial {
+                let conn = targets[index]; index += 1
+                group.addTask { @MainActor [weak self] in
+                    await self?.detectServerTypes(for: conn)
+                }
+            }
+            for await _ in group {
+                guard index < targets.count else { continue }
+                let conn = targets[index]; index += 1
+                group.addTask { @MainActor [weak self] in
+                    await self?.detectServerTypes(for: conn)
+                }
+            }
+        }
     }
 
     // MARK: - Background status refresh
@@ -174,6 +274,7 @@ final class ConnectionListViewModel: ObservableObject {
         // so stale detection blobs don't linger after the connection is gone.
         PluginStateStore().clearAll(connectionID: id)
         ProtectedPathRegistry().clear(connectionID: id)
+        statusStore.clear(connectionID: id)
         // Evict the server subfolder explicitly, then re-signal the root.
         // The two together make the removal visible in Finder without the
         // user having to hit Reset Finder Registration.
@@ -206,6 +307,18 @@ final class ConnectionListViewModel: ObservableObject {
         statuses[connection.id] ?? .disconnected
     }
 
+    /// Single mutation point for connection status so the in-memory view-model
+    /// state, the App Group shared `ConnectionStatusStore`, and the File
+    /// Provider enumerator all stay in sync. Writing to the store lets the
+    /// FPE pick the right badge glyph (checkmark / syncing / warning) when
+    /// it builds the server-root item; signaling moor-root re-enumeration
+    /// makes Finder re-read that item immediately.
+    private func setStatus(_ status: ConnectionStatus, for connectionID: UUID) {
+        statuses[connectionID] = status
+        statusStore.write(status.storeSnapshot, connectionID: connectionID)
+        Task { await domains.signalMoorRootRefresh() }
+    }
+
     /// Attempts a test connection and tracks status transitions so the UI can
     /// pulse dots / surface notifications. Returns the fingerprint on success
     /// or a human-readable error message on failure.
@@ -226,7 +339,7 @@ final class ConnectionListViewModel: ObservableObject {
 
     @discardableResult
     func testAndTrackConnection(_ connection: ServerConnection, silent: Bool = false) async -> TestOutcome {
-        statuses[connection.id] = .connecting
+        setStatus(.connecting, for: connection.id)
         do {
             let credentials = try vault.resolve(for: connection)
             let result = try await RemoteFileClientFactory.testConnection(
@@ -234,7 +347,7 @@ final class ConnectionListViewModel: ObservableObject {
                 credentials: credentials,
                 knownHosts: knownHosts
             )
-            statuses[connection.id] = .connected(since: Date())
+            setStatus(.connected(since: Date()), for: connection.id)
             // Background refreshes shouldn't spam the user with OS-level
             // "Connected to X" banners; only user-initiated tests notify.
             if !silent {
@@ -251,11 +364,11 @@ final class ConnectionListViewModel: ObservableObject {
             let fingerprint = result.fingerprint?.display ?? "Connected"
             return .success(fingerprint: fingerprint)
         } catch let mismatch as HostKeyMismatchError {
-            statuses[connection.id] = .failed(message: "Server identity changed")
+            setStatus(.failed(message: "Server identity changed"), for: connection.id)
             return .hostKeyMismatch(expected: mismatch.expected, actual: mismatch.actual.display)
         } catch {
             let message = HumanErrorFormatter.describe(error)
-            statuses[connection.id] = .failed(message: message)
+            setStatus(.failed(message: message), for: connection.id)
             return .failure(message: message)
         }
     }
@@ -387,11 +500,126 @@ final class ConnectionListViewModel: ObservableObject {
         )
     }
 
-    /// Requests the Scan Mods sheet for a given connection. Opens a fresh
-    /// sheet (new `ScanModsRequest.id`) so re-clicking the Scan button after
-    /// dismiss works without racing SwiftUI's binding diffing.
+    /// Kicks off a background scan. Listing + hashing happens without any
+    /// sheet on screen — the user sees a small inline progress indicator
+    /// in the connection detail view. Once the scan reaches `.results`,
+    /// auto-surfaces the full sheet for review. If a scan already exists
+    /// for this connection, re-uses it: if it's already at `.results` we
+    /// open the sheet, otherwise let the in-flight scan finish.
     func startScanMods(for connection: ServerConnection) {
-        pendingScanMods = ScanModsRequest(connectionID: connection.id)
+        if let existing = activeScans[connection.id] {
+            if case .results = existing.phase {
+                pendingScanMods = ScanModsRequest(connectionID: connection.id)
+            }
+            return
+        }
+        let model = ScanModsModel(
+            connection: connection,
+            vault: vault,
+            knownHosts: knownHosts,
+            domains: domains,
+            advisoryRequester: { [weak self] request, onProceed in
+                self?.requestAdvisory(request, onProceed: onProceed)
+            }
+        )
+        activeScans[connection.id] = model
+        // Watch `phase`: when the scan reaches `.results`, surface the
+        // sheet. When it reaches a terminal state (`.done` / `.failed` /
+        // `.listFailed`), tear the subscription down and drop the model.
+        // The `.applying` phase stays in the model — user started it
+        // from an open sheet.
+        scanPhaseSubscriptions[connection.id] = model.$phase
+            .receive(on: RunLoop.main)
+            .sink { [weak self, weak model] phase in
+                guard let self, let model else { return }
+                self.handleScanPhaseChange(phase, connectionID: connection.id, model: model)
+            }
+        model.start()
+    }
+
+    /// Called by the sheet when the user explicitly cancels or closes a
+    /// finished scan. Clears both the model and the sheet binding.
+    func cancelScanMods(for connectionID: UUID) {
+        activeScans[connectionID]?.cancelActive()
+        activeScans[connectionID] = nil
+        scanPhaseSubscriptions[connectionID] = nil
+        if pendingScanMods?.connectionID == connectionID {
+            pendingScanMods = nil
+        }
+    }
+
+    private func handleScanPhaseChange(
+        _ phase: ScanModsModel.Phase,
+        connectionID: UUID,
+        model: ScanModsModel
+    ) {
+        switch phase {
+        case .results:
+            // First transition into `.results` — raise the sheet so the
+            // user can review. Idempotent: setting pendingScanMods to the
+            // same connection ID again is harmless (same Identifiable id).
+            if pendingScanMods?.connectionID != connectionID {
+                pendingScanMods = ScanModsRequest(connectionID: connectionID)
+            }
+        case .done, .failed, .listFailed:
+            // The sheet (if still open) will display the terminal state.
+            // Detach the phase observer; the model stays alive as long
+            // as the sheet is showing so the user can read the summary.
+            scanPhaseSubscriptions[connectionID] = nil
+        default:
+            break
+        }
+    }
+
+    /// Central entry point for any flow that wants to show the
+    /// restart-advisory. If the user has already suppressed this
+    /// `(connection, operation)` pair for the session, `onProceed` is
+    /// invoked immediately without a sheet. Otherwise the sheet is
+    /// presented; on Continue the VM calls `onProceed`, honoring the
+    /// "don't remind me" checkbox by recording the suppression first.
+    func requestAdvisory(
+        _ request: RestartAdvisory.Request,
+        onProceed: @escaping @MainActor () -> Void
+    ) {
+        if advisoryStore.shouldSuppress(
+            connectionID: request.connectionID,
+            operation: request.operation
+        ) {
+            onProceed()
+            return
+        }
+        pendingAdvisory = AdvisoryRequest(request: request, onProceed: onProceed)
+    }
+
+    /// Called by the sheet when the user hits Continue. `suppressFuture`
+    /// is the state of the "don't remind me this session" checkbox.
+    func acceptAdvisory(
+        _ advisory: AdvisoryRequest,
+        suppressFuture: Bool
+    ) {
+        if suppressFuture {
+            advisoryStore.markSuppressed(
+                connectionID: advisory.request.connectionID,
+                operation: advisory.request.operation
+            )
+        }
+        pendingAdvisory = nil
+        advisory.onProceed()
+    }
+
+    /// Cancel path — advisory is dismissed, no work runs.
+    func cancelAdvisory() {
+        pendingAdvisory = nil
+    }
+
+    func startManualMCFolder(for connection: ServerConnection) {
+        pendingManualMCFolder = ManualMCFolderRequest(connectionID: connection.id)
+    }
+
+    /// Called after the manual-folder sheet saves. Bumps detection version
+    /// so every view reading from PluginStateStore re-queries immediately.
+    func didSetManualMCFolder() {
+        detectionVersion &+= 1
     }
 
     /// Full-reset Finder state: unregisters and re-registers the Moor domain so

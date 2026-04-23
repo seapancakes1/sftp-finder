@@ -16,7 +16,6 @@ struct ScanModsSheet: View {
             footer
         }
         .frame(width: 640, height: 600)
-        .onAppear { model.start() }
     }
 
     // MARK: - Header
@@ -42,7 +41,7 @@ struct ScanModsSheet: View {
         switch model.phase {
         case .done: return "Scan Complete"
         case .failed, .listFailed: return "Scan Failed"
-        default: return "Scan mods/ for client-only jars"
+        default: return "Scan mods folder"
         }
     }
 
@@ -80,7 +79,7 @@ struct ScanModsSheet: View {
 
     private func scanningView(done: Int, total: Int, current: String?) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Downloading + classifying jars…")
+            Text("Checking each mod…")
                 .font(.subheadline.weight(.medium))
             if total > 0 {
                 ProgressView(value: Double(done), total: Double(total))
@@ -108,11 +107,25 @@ struct ScanModsSheet: View {
             statsRow
             controlBar
             rowList
-            Text("Removed jars are backed up to a zip in your Downloads folder before deletion.")
+            backupToggle
+            Text("Scan streams each jar's bytes over SFTP and hashes them on the fly — no jars are saved to your machine. Rows show whether each mod is server-safe or client-only, plus any available updates from Modrinth. \"Unknown\" means the jar isn't on Modrinth and didn't match Moor's bundled list; flip to Remove yourself if you know it's client-only.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
         .padding(16)
+    }
+
+    private var backupToggle: some View {
+        Toggle(isOn: $model.serverSideBackup) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Back up on server (no download)")
+                Text(model.serverSideBackup
+                     ? "Moves removed and replaced jars to /backups/moor-scan-<timestamp>/ on the server."
+                     : "Downloads every removed or replaced jar and saves a zip to your Downloads folder.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 
     private var statsRow: some View {
@@ -139,20 +152,37 @@ struct ScanModsSheet: View {
     }
 
     private var controlBar: some View {
-        HStack(spacing: 12) {
+        let updatesAvailable = model.rows.contains(where: { $0.latestVersion != nil })
+        let removeCount = model.rows.filter(\.shouldRemove).count
+        let updateCount = model.rows.filter(\.shouldUpdate).count
+        return HStack(spacing: 12) {
             Button("All Flagged") { model.selectAllFlagged() }
                 .buttonStyle(.link)
                 .font(.caption)
             Button("Confirmed Only") { model.selectConfirmedOnly() }
                 .buttonStyle(.link)
                 .font(.caption)
+            if updatesAvailable {
+                Button("All Updates") { model.selectAllUpdates() }
+                    .buttonStyle(.link)
+                    .font(.caption)
+            }
             Button("None") { model.deselectAll() }
                 .buttonStyle(.link)
                 .font(.caption)
             Spacer()
-            Text("\(model.rows.filter(\.shouldRemove).count) of \(model.rows.count) marked for removal")
+            Text(selectionSummary(removeCount: removeCount, updateCount: updateCount))
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
+        }
+    }
+
+    private func selectionSummary(removeCount: Int, updateCount: Int) -> String {
+        switch (removeCount, updateCount) {
+        case (0, 0): return "Nothing selected"
+        case (_, 0): return "\(removeCount) to remove"
+        case (0, _): return "\(updateCount) to update"
+        default: return "\(removeCount) to remove · \(updateCount) to update"
         }
     }
 
@@ -165,11 +195,24 @@ struct ScanModsSheet: View {
                         filename: row.filename,
                         size: row.size,
                         classification: row.classification,
+                        versionConflict: row.versionConflict,
+                        availableUpdateVersion: row.latestVersion?.versionName,
                         isChecked: Binding(
                             get: { model.rows[idx].shouldRemove },
-                            set: { model.rows[idx].shouldRemove = $0 }
+                            set: { newValue in
+                                model.rows[idx].shouldRemove = newValue
+                                if newValue { model.rows[idx].shouldUpdate = false }
+                            }
                         ),
-                        toggleHelp: "Remove from server (backup first)"
+                        toggleHelp: "Remove from server (backup first)",
+                        isUpdateChecked: Binding(
+                            get: { model.rows[idx].shouldUpdate },
+                            set: { newValue in
+                                model.rows[idx].shouldUpdate = newValue
+                                if newValue { model.rows[idx].shouldRemove = false }
+                            }
+                        ),
+                        supportsUpdate: true
                     )
                 }
             }
@@ -206,8 +249,13 @@ struct ScanModsSheet: View {
 
     private func applyLabel(_ step: ScanModsModel.ApplyStep) -> String {
         switch step {
-        case .backingUp: return "Backing up jars to Downloads zip…"
+        case .backingUp:
+            return model.serverSideBackup
+                ? "Backing up jars on server…"
+                : "Backing up jars to Downloads zip…"
         case .removing: return "Removing jars from server…"
+        case .downloadingUpdates: return "Downloading updates from Modrinth…"
+        case .uploadingUpdates: return "Uploading updates to server…"
         case .signalling: return "Refreshing Finder…"
         }
     }
@@ -220,9 +268,14 @@ struct ScanModsSheet: View {
                 Label("Removed \(summary.removed) jar\(summary.removed == 1 ? "" : "s").",
                       systemImage: "checkmark.circle.fill")
                     .foregroundStyle(.green)
-            } else {
+            } else if summary.updated == 0 {
                 Label("No jars removed.", systemImage: "info.circle")
                     .foregroundStyle(.secondary)
+            }
+            if summary.updated > 0 {
+                Label("Updated \(summary.updated) jar\(summary.updated == 1 ? "" : "s") to the latest Modrinth version.",
+                      systemImage: "arrow.up.circle.fill")
+                    .foregroundStyle(.blue)
             }
             if summary.skipped > 0 {
                 Text("\(summary.skipped) jar\(summary.skipped == 1 ? "" : "s") kept.")
@@ -237,6 +290,15 @@ struct ScanModsSheet: View {
                     }
                     .buttonStyle(.link)
                     .font(.caption)
+                }
+            }
+            if let serverPath = summary.serverBackupPath {
+                HStack(spacing: 6) {
+                    Text("Server backup at:").font(.caption).foregroundStyle(.secondary)
+                    Text(serverPath)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
                 }
             }
             if !summary.failures.isEmpty {
@@ -271,6 +333,21 @@ struct ScanModsSheet: View {
 
     // MARK: - Footer
 
+    private var applyButtonLabel: String {
+        let removeCount = model.rows.filter(\.shouldRemove).count
+        let updateCount = model.rows.filter(\.shouldUpdate).count
+        switch (removeCount, updateCount) {
+        case (0, 0): return "Apply"
+        case (_, 0): return "Remove"
+        case (0, _): return "Update"
+        default: return "Apply"
+        }
+    }
+
+    private var applyButtonDisabled: Bool {
+        !model.rows.contains(where: { $0.shouldRemove || $0.shouldUpdate })
+    }
+
     private var footer: some View {
         HStack {
             switch model.phase {
@@ -281,10 +358,10 @@ struct ScanModsSheet: View {
                 }
                 .keyboardShortcut(.cancelAction)
                 Spacer()
-                Button("Apply") { model.commitRemoval() }
+                Button(applyButtonLabel) { model.commitRemoval() }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
-                    .disabled(model.rows.filter(\.shouldRemove).isEmpty)
+                    .disabled(applyButtonDisabled)
             case .applying:
                 Button("Cancel") { model.cancelActive() }
                     .keyboardShortcut(.cancelAction)

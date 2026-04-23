@@ -148,6 +148,7 @@ struct JarUploadSheet: View {
                         filename: row.filename,
                         size: row.size,
                         classification: row.classification,
+                        versionConflict: row.versionConflict,
                         isChecked: Binding(
                             get: { model.rows[idx].shouldUpload },
                             set: { model.rows[idx].shouldUpload = $0 }

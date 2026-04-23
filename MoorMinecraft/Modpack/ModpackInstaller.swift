@@ -89,9 +89,16 @@ public actor ModpackInstaller {
         public let updated: Int
         public let alreadyInstalled: Int
         public let overridesCopied: Int
+        /// How many orphaned jars (present on server, absent from new
+        /// modpack) the user chose to remove in this install.
+        public let orphansRemoved: Int
         public let outcomes: [Outcome]
-        /// Path to the zip of replaced jars, if any were backed up.
+        /// Path to the local zip of replaced + orphaned jars, if the user
+        /// chose local backup.
         public let backupArchiveURL: URL?
+        /// Remote directory where replaced + orphaned jars were renamed, if
+        /// the user chose server-side backup.
+        public let serverBackupDirectoryPath: String?
         /// Absolute remote paths of directories the installer wrote to (either
         /// by uploading a file into, removing a file from, or creating an
         /// intermediate directory). Callers that host a File Provider view
@@ -124,6 +131,10 @@ public actor ModpackInstaller {
     public func install(
         plan: ModUpdatePlan,
         includeOverrides: Bool,
+        orphansToRemove: [ModUpdatePlan.BackupTarget] = [],
+        useServerSideBackup: Bool = false,
+        serverBackupSubfolder: String? = nil,
+        serverBackupsRootPath: String? = nil,
         mrpackURL: URL,
         client: any RemoteFileClient,
         rootPath: String,
@@ -135,79 +146,138 @@ public actor ModpackInstaller {
 
         var outcomes: [Outcome] = []
         var backupArchiveURL: URL? = nil
+        var serverBackupDir: String? = nil
         var touchedParents: Set<String> = []
+        let orphansRemovedCount = orphansToRemove.count
 
-        // 1. Back up any jars that will be replaced. If the user asked for a
-        // backup destination and there are targets, we do this first — a
-        // failed backup aborts the whole install so the user never loses old
-        // jars to a partial update.
-        if let backupDestination, !plan.backupTargets.isEmpty {
-            progress(Progress(
-                phase: .backingUp,
-                filesDone: 0,
-                filesTotal: plan.backupTargets.count,
-                currentFile: nil
-            ))
-            do {
-                try await modBackup.backup(
-                    targets: plan.backupTargets,
-                    client: client,
-                    destination: backupDestination,
-                    onProgress: { done, total in
-                        progress(Progress(
-                            phase: .backingUp,
-                            filesDone: done,
-                            filesTotal: total,
-                            currentFile: nil
-                        ))
-                    }
-                )
-                backupArchiveURL = backupDestination
-            } catch {
-                outcomes.append(Outcome(
-                    path: "<backup>",
-                    status: .failed(reason: "Backup failed: \(error). Install aborted.")
+        // Combined backup+removal set: everything the install needs to get
+        // off the server (replaced old versions + user-selected orphans).
+        let allRemovalTargets = plan.backupTargets + orphansToRemove
+
+        // 1. Back up + remove in one step.
+        //    - Server-side: rename each target into `<backupsRoot>/<subfolder>/`;
+        //      the rename doubles as the removal, so no separate delete loop.
+        //    - Local: zip them to `backupDestination`, then remove each from
+        //      the server.
+        //    Failed backup aborts the install so the user never loses data
+        //    to a partial operation.
+        if !allRemovalTargets.isEmpty {
+            if useServerSideBackup,
+               let subfolder = serverBackupSubfolder,
+               let backupsRoot = serverBackupsRootPath {
+                progress(Progress(
+                    phase: .backingUp,
+                    filesDone: 0,
+                    filesTotal: allRemovalTargets.count,
+                    currentFile: nil
                 ))
-                progress(Progress(phase: .done, filesDone: 0, filesTotal: 0, currentFile: nil))
-                return makeSummary(
-                    outcomes: outcomes,
-                    overridesCopied: 0,
-                    backupArchiveURL: nil,
-                    touchedParentPaths: touchedParents
-                )
-            }
-        }
-
-        // 2. Remove old-version jars from the server. Only runs after a
-        // successful backup (or if no targets existed).
-        if !plan.backupTargets.isEmpty {
-            progress(Progress(
-                phase: .removingOldVersions,
-                filesDone: 0,
-                filesTotal: plan.backupTargets.count,
-                currentFile: nil
-            ))
-            for (idx, target) in plan.backupTargets.enumerated() {
-                if Task.isCancelled { break }
                 do {
-                    try await client.remove(at: target.remotePath)
-                    let parent = RemotePath.parent(of: target.remotePath)
-                    for ancestor in Self.ancestorsUpTo(rootPath: rootPath, from: parent) {
-                        touchedParents.insert(ancestor)
+                    let result = try await modBackup.moveToServerBackup(
+                        targets: allRemovalTargets,
+                        client: client,
+                        backupsRootPath: backupsRoot,
+                        subfolderName: subfolder,
+                        onProgress: { done, total in
+                            progress(Progress(
+                                phase: .removingOldVersions,
+                                filesDone: done,
+                                filesTotal: total,
+                                currentFile: nil
+                            ))
+                        }
+                    )
+                    serverBackupDir = result.directoryPath
+                    // Every renamed-away path's parent directory is touched.
+                    for target in allRemovalTargets {
+                        let parent = RemotePath.parent(of: target.remotePath)
+                        for ancestor in Self.ancestorsUpTo(rootPath: rootPath, from: parent) {
+                            touchedParents.insert(ancestor)
+                        }
                     }
                 } catch {
                     outcomes.append(Outcome(
-                        path: target.remotePath,
-                        status: .failed(reason: "Couldn't remove old version: \(error)")
+                        path: "<backup>",
+                        status: .failed(reason: "Server-side backup failed: \(error). Install aborted.")
                     ))
+                    progress(Progress(phase: .done, filesDone: 0, filesTotal: 0, currentFile: nil))
+                    return makeSummary(
+                        outcomes: outcomes,
+                        overridesCopied: 0,
+                        orphansRemoved: 0,
+                        backupArchiveURL: nil,
+                        serverBackupDirectoryPath: nil,
+                        touchedParentPaths: touchedParents
+                    )
                 }
+            } else if let backupDestination {
+                progress(Progress(
+                    phase: .backingUp,
+                    filesDone: 0,
+                    filesTotal: allRemovalTargets.count,
+                    currentFile: nil
+                ))
+                do {
+                    try await modBackup.backup(
+                        targets: allRemovalTargets,
+                        client: client,
+                        destination: backupDestination,
+                        onProgress: { done, total in
+                            progress(Progress(
+                                phase: .backingUp,
+                                filesDone: done,
+                                filesTotal: total,
+                                currentFile: nil
+                            ))
+                        }
+                    )
+                    backupArchiveURL = backupDestination
+                } catch {
+                    outcomes.append(Outcome(
+                        path: "<backup>",
+                        status: .failed(reason: "Backup failed: \(error). Install aborted.")
+                    ))
+                    progress(Progress(phase: .done, filesDone: 0, filesTotal: 0, currentFile: nil))
+                    return makeSummary(
+                        outcomes: outcomes,
+                        overridesCopied: 0,
+                        orphansRemoved: 0,
+                        backupArchiveURL: nil,
+                        serverBackupDirectoryPath: nil,
+                        touchedParentPaths: touchedParents
+                    )
+                }
+
+                // Local backup took a copy; now actually remove from server.
                 progress(Progress(
                     phase: .removingOldVersions,
-                    filesDone: idx + 1,
-                    filesTotal: plan.backupTargets.count,
-                    currentFile: target.filename
+                    filesDone: 0,
+                    filesTotal: allRemovalTargets.count,
+                    currentFile: nil
                 ))
+                for (idx, target) in allRemovalTargets.enumerated() {
+                    if Task.isCancelled { break }
+                    do {
+                        try await client.remove(at: target.remotePath)
+                        let parent = RemotePath.parent(of: target.remotePath)
+                        for ancestor in Self.ancestorsUpTo(rootPath: rootPath, from: parent) {
+                            touchedParents.insert(ancestor)
+                        }
+                    } catch {
+                        outcomes.append(Outcome(
+                            path: target.remotePath,
+                            status: .failed(reason: "Couldn't remove: \(error)")
+                        ))
+                    }
+                    progress(Progress(
+                        phase: .removingOldVersions,
+                        filesDone: idx + 1,
+                        filesTotal: allRemovalTargets.count,
+                        currentFile: target.filename
+                    ))
+                }
             }
+            // else: no backup destination at all. We silently skip removal —
+            // caller error. Existing plan.backupTargets stay in place.
         }
 
         // 3. Record skip decisions up front so they show in the summary.
@@ -277,7 +347,9 @@ public actor ModpackInstaller {
                 return makeSummary(
                     outcomes: outcomes,
                     overridesCopied: 0,
+                    orphansRemoved: orphansRemovedCount,
                     backupArchiveURL: backupArchiveURL,
+                    serverBackupDirectoryPath: serverBackupDir,
                     touchedParentPaths: touchedParents
                 )
             }
@@ -331,7 +403,9 @@ public actor ModpackInstaller {
         return makeSummary(
             outcomes: outcomes,
             overridesCopied: overridesCopied,
+            orphansRemoved: orphansRemovedCount,
             backupArchiveURL: backupArchiveURL,
+            serverBackupDirectoryPath: serverBackupDir,
             touchedParentPaths: touchedParents
         )
     }
@@ -412,7 +486,9 @@ public actor ModpackInstaller {
     private func makeSummary(
         outcomes: [Outcome],
         overridesCopied: Int,
+        orphansRemoved: Int,
         backupArchiveURL: URL?,
+        serverBackupDirectoryPath: String?,
         touchedParentPaths: Set<String>
     ) -> Summary {
         var installed = 0, updated = 0, alreadyInstalled = 0
@@ -429,8 +505,10 @@ public actor ModpackInstaller {
             updated: updated,
             alreadyInstalled: alreadyInstalled,
             overridesCopied: overridesCopied,
+            orphansRemoved: orphansRemoved,
             outcomes: outcomes,
             backupArchiveURL: backupArchiveURL,
+            serverBackupDirectoryPath: serverBackupDirectoryPath,
             touchedParentPaths: touchedParentPaths
         )
     }

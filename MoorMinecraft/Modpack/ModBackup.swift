@@ -6,7 +6,19 @@ import MoorCore
 /// installer removes them from the server. The zip lands in `~/Downloads/`
 /// with a timestamped name so a user who regrets the update can just unzip
 /// it and restore the old jars manually.
+///
+/// Also exposes a server-side variant (`moveToServerBackup`) that renames
+/// jars into a `<root>/backups/<subfolder>/` directory without downloading
+/// anything — faster, no local bandwidth, matches M6's spec for server-side
+/// backup folders.
 public struct ModBackup: Sendable {
+    public struct ServerBackupResult: Sendable, Equatable {
+        /// Remote directory where the backed-up jars now live.
+        public let directoryPath: String
+        /// How many targets the operation moved before finishing.
+        public let movedCount: Int
+    }
+
     public init() {}
 
     public func backup(
@@ -63,6 +75,62 @@ public struct ModBackup: Sendable {
         let cleaned = "\(nickname)-modpack-replaced-\(stamp)"
             .replacingOccurrences(of: "/", with: "-")
         return downloads.appendingPathComponent("\(cleaned).zip")
+    }
+
+    /// Suggested subfolder name for a server-side backup:
+    /// `moor-<kind>-<ISO8601>`. `kind` lets callers disambiguate between
+    /// scan-removals, modpack-updates, etc.
+    public static func suggestedServerBackupSubfolder(
+        kind: String = "scan",
+        at date: Date = Date()
+    ) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withFullDate, .withTime, .withDashSeparatorInDate, .withColonSeparatorInTime]
+        let stamp = formatter.string(from: date).replacingOccurrences(of: ":", with: "-")
+        return "moor-\(kind)-\(stamp)"
+    }
+
+    /// Moves each target jar into a timestamped server-side backup folder
+    /// under `backupsRootPath`. Does NO local downloads — each move is a
+    /// single `rename` on the server, which doubles as the removal from
+    /// the source path. Returns the created directory path so the caller
+    /// can surface it in the summary.
+    public func moveToServerBackup(
+        targets: [ModUpdatePlan.BackupTarget],
+        client: any RemoteFileClient,
+        backupsRootPath: String,
+        subfolderName: String,
+        onProgress: @Sendable @escaping (Int, Int) -> Void = { _, _ in }
+    ) async throws -> ServerBackupResult {
+        guard !targets.isEmpty else {
+            return ServerBackupResult(directoryPath: backupsRootPath, movedCount: 0)
+        }
+        let trimmed = backupsRootPath.hasSuffix("/")
+            ? String(backupsRootPath.dropLast())
+            : backupsRootPath
+        let backupDir = "\(trimmed)/\(subfolderName)"
+
+        // Idempotent mkdir — SSH mkdir -p semantics in our impls.
+        try? await client.createDirectory(at: trimmed)
+        try await client.createDirectory(at: backupDir)
+
+        var moved = 0
+        var used: Set<String> = []
+        for (idx, target) in targets.enumerated() {
+            try Task.checkCancellation()
+            var dest = "\(backupDir)/\(target.filename)"
+            var suffix = 1
+            while used.contains(dest) {
+                dest = "\(backupDir)/\(Self.disambiguate(target.filename, suffix: suffix))"
+                suffix += 1
+            }
+            used.insert(dest)
+            try await client.rename(from: target.remotePath, to: dest)
+            moved += 1
+            onProgress(idx + 1, targets.count)
+        }
+
+        return ServerBackupResult(directoryPath: backupDir, movedCount: moved)
     }
 
     /// Returns the user's real `~/Downloads` directory, bypassing sandbox

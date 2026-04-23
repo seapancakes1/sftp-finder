@@ -12,6 +12,42 @@ struct MinecraftDetailSection: View {
     private let domains = DomainManager()
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            serverInfoBox
+            quickAccessBox
+        }
+    }
+
+    private var serverInfoBox: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 6) {
+                serverInfoRow(label: "Minecraft", value: detection.minecraftVersion ?? "Unknown")
+                serverInfoRow(label: "Loader", value: detection.loaderDisplay ?? "Unknown")
+                serverInfoRow(label: "Path", value: detection.rootPath, monospaced: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } label: {
+            Label("Server Info", systemImage: "info.circle.fill")
+                .font(.headline)
+        }
+    }
+
+    private func serverInfoRow(label: String, value: String, monospaced: Bool = false) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(label)
+                .frame(width: 90, alignment: .leading)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(monospaced ? .callout.monospaced() : .callout)
+                .textSelection(.enabled)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer()
+        }
+        .font(.callout)
+    }
+
+    private var quickAccessBox: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Jump to a folder on the server.")

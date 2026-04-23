@@ -33,10 +33,21 @@ public struct ModUpdateDecision: Sendable, Equatable {
 public struct ModUpdatePlan: Sendable, Equatable {
     public let decisions: [ModUpdateDecision]
     public let backupTargets: [BackupTarget]
+    /// Existing jars in the server's mods folder that the incoming modpack
+    /// doesn't reference (neither by exact path nor by filename-prefix
+    /// match). The install sheet surfaces these as "removed in this update"
+    /// so the user can opt to delete them; nothing is removed without
+    /// explicit selection + confirmation.
+    public let orphans: [ExistingRemoteFile]
 
-    public init(decisions: [ModUpdateDecision], backupTargets: [BackupTarget]) {
+    public init(
+        decisions: [ModUpdateDecision],
+        backupTargets: [BackupTarget],
+        orphans: [ExistingRemoteFile] = []
+    ) {
         self.decisions = decisions
         self.backupTargets = backupTargets
+        self.orphans = orphans
     }
 
     public struct BackupTarget: Sendable, Equatable {
@@ -158,7 +169,33 @@ public enum ModUpdatePlanner {
             decisions.append(ModUpdateDecision(incoming: file, classification: .new))
         }
 
-        return ModUpdatePlan(decisions: decisions, backupTargets: backupTargets)
+        // Orphans: existing jars the new modpack doesn't reference at all —
+        // neither by path nor by filename prefix. Filter out the replacement
+        // targets we already accounted for, then anything left is an orphan.
+        let incomingPrefixes: Set<String> = Set(selected.compactMap { file in
+            let filename = (file.path as NSString).lastPathComponent
+            let prefix = ModFilenameMatcher.parse(filename).prefix.lowercased()
+            return prefix.isEmpty ? nil : prefix
+        })
+        let orphans: [ExistingRemoteFile] = existing.compactMap { existingFile in
+            if usedExistingPaths.contains(existingFile.remotePath) { return nil }
+            // If any incoming file shares a prefix with this existing jar at
+            // the same directory, the planner already matched them and we
+            // shouldn't re-flag as orphan. Covered by the usedExistingPaths
+            // set above; left as an extra safety filter for pathological
+            // duplicate-filename cases.
+            guard existingFile.filename.lowercased().hasSuffix(".jar") else { return nil }
+            let prefix = ModFilenameMatcher.parse(existingFile.filename).prefix.lowercased()
+            if !prefix.isEmpty, incomingPrefixes.contains(prefix) {
+                // Same-prefix jar existed but was already claimed. Still
+                // shouldn't reappear here — but in the defensive case
+                // it's not an orphan either.
+                return nil
+            }
+            return existingFile
+        }
+
+        return ModUpdatePlan(decisions: decisions, backupTargets: backupTargets, orphans: orphans)
     }
 
     private static func joining(_ relative: String, under root: String) -> String {

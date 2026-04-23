@@ -6,7 +6,10 @@ typealias ConnectionsLookup = @Sendable () -> [ServerConnection]
 
 /// Enumerates the Moor root (list of servers) or a specific directory on a
 /// specific server. Re-lists on every call — change detection is a no-op;
-/// Finder polls via `NSFileProviderManager.signalEnumerator`.
+/// Finder polls via `NSFileProviderManager.signalEnumerator`. After each
+/// successful remote listing we hand the container to `StalenessScheduler`,
+/// which fires a delayed signal so the cached listing expires without anyone
+/// having to open the main app.
 final class MoorEnumerator: NSObject, NSFileProviderEnumerator {
     private let containerItemIdentifier: NSFileProviderItemIdentifier
     private let container: ItemLocation
@@ -14,6 +17,8 @@ final class MoorEnumerator: NSObject, NSFileProviderEnumerator {
     private let connectionsLookup: ConnectionsLookup
     private let childCountCache: FolderCountCache
     private let errorTracker: EnumerationErrorTracker
+    private let staleness: StalenessScheduler
+    private let statusRefresher: ServerStatusRefresher
 
     init(
         containerItemIdentifier: NSFileProviderItemIdentifier,
@@ -21,7 +26,9 @@ final class MoorEnumerator: NSObject, NSFileProviderEnumerator {
         connect: @escaping ClientFactory,
         connections: @escaping ConnectionsLookup,
         childCountCache: FolderCountCache,
-        errorTracker: EnumerationErrorTracker
+        errorTracker: EnumerationErrorTracker,
+        staleness: StalenessScheduler,
+        statusRefresher: ServerStatusRefresher
     ) {
         self.containerItemIdentifier = containerItemIdentifier
         self.container = container
@@ -29,6 +36,8 @@ final class MoorEnumerator: NSObject, NSFileProviderEnumerator {
         self.connectionsLookup = connections
         self.childCountCache = childCountCache
         self.errorTracker = errorTracker
+        self.staleness = staleness
+        self.statusRefresher = statusRefresher
         super.init()
     }
 
@@ -47,13 +56,20 @@ final class MoorEnumerator: NSObject, NSFileProviderEnumerator {
 
         switch container {
         case .moorRoot:
-            // Top-level: list the saved connections as virtual folders.
+            // Top-level: list the saved connections as virtual folders. The
+            // decoration badge on each folder reflects the last
+            // ConnectionStatusStore snapshot; we kick off a background
+            // refresh for stale connections so the badge stays fresh while a
+            // Moor Finder window is open, even if the main app is closed.
             let servers = connectionsLookup()
             let items = servers.map { MoorFileProviderItem.serverFolder(for: $0) }
             MoorLog.fileProvider.info("enumerateItems: moorRoot returning \(items.count, privacy: .public) server folders")
             observer.didEnumerate(items)
             observer.finishEnumerating(upTo: nil)
             errorTracker.clearIfNeeded(for: containerItemIdentifier)
+            Task { [statusRefresher, servers] in
+                await statusRefresher.refresh(connections: servers)
+            }
 
         case .serverRoot(let serverID):
             enumerateRemote(serverID: serverID, remotePath: nil, observer: observer)
@@ -69,6 +85,7 @@ final class MoorEnumerator: NSObject, NSFileProviderEnumerator {
         let connect = self.connect
         let cache = self.childCountCache
         let errorTracker = self.errorTracker
+        let staleness = self.staleness
         Task {
             do {
                 MoorLog.fileProvider.info("enumerateItems: connecting to \(serverID.uuidString, privacy: .public)")
@@ -92,6 +109,7 @@ final class MoorEnumerator: NSObject, NSFileProviderEnumerator {
                 observer.didEnumerate(items)
                 observer.finishEnumerating(upTo: nil)
                 errorTracker.clearIfNeeded(for: parentIdentifier)
+                staleness.scheduleRefresh(for: parentIdentifier)
             } catch {
                 let mapped = FileProviderErrorMapper.map(error)
                 MoorLog.fileProvider.error("enumerateItems FAILED location=\(String(describing: container), privacy: .public) raw=\(String(reflecting: error), privacy: .public) mapped=\(mapped.domain, privacy: .public)/\(mapped.code, privacy: .public)")

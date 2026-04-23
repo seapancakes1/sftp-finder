@@ -12,6 +12,12 @@ public struct ProjectSummary: Sendable, Hashable {
     public let serverSide: String
     public let clientSide: String
     public let versionID: String
+    /// Minecraft versions this specific Modrinth version declares support
+    /// for, e.g. `["1.20", "1.20.1", "1.20.2"]`. Empty when unknown.
+    public let gameVersions: [String]
+    /// Loaders this specific Modrinth version targets, canonical-cased:
+    /// `["fabric"]`, `["forge", "neoforge"]`, `["quilt", "fabric"]`, etc.
+    public let loaders: [String]
 
     public init(
         projectID: String,
@@ -19,7 +25,9 @@ public struct ProjectSummary: Sendable, Hashable {
         title: String?,
         serverSide: String,
         clientSide: String,
-        versionID: String
+        versionID: String,
+        gameVersions: [String] = [],
+        loaders: [String] = []
     ) {
         self.projectID = projectID
         self.slug = slug
@@ -27,6 +35,8 @@ public struct ProjectSummary: Sendable, Hashable {
         self.serverSide = serverSide
         self.clientSide = clientSide
         self.versionID = versionID
+        self.gameVersions = gameVersions
+        self.loaders = loaders
     }
 }
 
@@ -72,7 +82,9 @@ public actor ModrinthClient {
             title: project?.title,
             serverSide: project?.serverSide ?? "unknown",
             clientSide: project?.clientSide ?? "unknown",
-            versionID: version.id
+            versionID: version.id,
+            gameVersions: version.gameVersions,
+            loaders: version.loaders
         )
     }
 
@@ -196,6 +208,16 @@ public extension ModrinthClient {
         public let gameVersions: [String]
         public let loaders: [String]
         public let files: [VersionFile]
+        /// Human-readable version name, e.g. `"Sodium 0.5.9 for 1.20.4"`.
+        /// Missing on some older projects.
+        public let name: String?
+        /// Short version tag like `"0.5.9"`. What most mod authors set;
+        /// more concise than `name` for UI pills.
+        public let versionNumber: String?
+        /// ISO-8601 timestamp (string; decode lazily since Modrinth's
+        /// format can include fractional seconds). Sort descending for
+        /// "latest version" picks.
+        public let datePublished: String?
 
         enum CodingKeys: String, CodingKey {
             case id
@@ -203,12 +225,19 @@ public extension ModrinthClient {
             case gameVersions = "game_versions"
             case loaders
             case files
+            case name
+            case versionNumber = "version_number"
+            case datePublished = "date_published"
         }
 
         public struct VersionFile: Decodable, Sendable, Hashable {
             public let hashes: Hashes
             public let filename: String
             public let size: Int
+            /// Modrinth CDN URL for downloading this specific version
+            /// file. Present on `/v2/project/{id}/version` responses;
+            /// used by Scan Mods to perform updates in place.
+            public let url: String
             public struct Hashes: Decodable, Sendable, Hashable {
                 public let sha1: String
                 public let sha512: String?

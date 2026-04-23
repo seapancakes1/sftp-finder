@@ -62,42 +62,7 @@ final class MoorPluginRegistryTests: XCTestCase {
         XCTAssertTrue(registry.isEnabled(plugin))
     }
 
-    func testPresetProvidersExcludesDisabledPlugins() {
-        let registry = makeRegistry()
-        let provider = FakePresetProvider(
-            id: "provider",
-            defaultEnabled: true,
-            presets: [samplePreset(providerID: "provider")]
-        )
-        registry.register(provider)
-        XCTAssertEqual(registry.presetProviders().count, 1)
-        registry.setEnabled(false, for: provider)
-        XCTAssertTrue(registry.presetProviders().isEmpty)
-    }
-
-    func testPresetProvidersIgnoresNonProviderPlugins() {
-        let registry = makeRegistry()
-        registry.register(FakePlugin(id: "not-a-provider", defaultEnabled: true))
-        XCTAssertTrue(registry.presetProviders().isEmpty)
-    }
-
     // MARK: - Helpers
-
-    private func samplePreset(providerID: String) -> ConnectionPreset {
-        ConnectionPreset(
-            id: "\(providerID).sample",
-            providerID: providerID,
-            category: "Test",
-            name: "Sample",
-            defaultProtocol: .sftp,
-            defaultPort: 22,
-            defaultRemotePath: nil,
-            credentialHelpText: "test",
-            credentialHelpURL: nil,
-            iconSystemName: "server.rack",
-            verified: true
-        )
-    }
 
     private struct FakePlugin: MoorPlugin {
         let id: String
@@ -105,21 +70,5 @@ final class MoorPluginRegistryTests: XCTestCase {
         let iconSystemName: String = "circle"
         let defaultEnabled: Bool
         var marker: Int = 0
-    }
-
-    private struct FakePresetProvider: ConnectionPresetProvider {
-        let id: String
-        let displayName: String = "Provider"
-        let iconSystemName: String = "circle"
-        let defaultEnabled: Bool
-        let cachedPresets: [ConnectionPreset]
-
-        init(id: String, defaultEnabled: Bool, presets: [ConnectionPreset]) {
-            self.id = id
-            self.defaultEnabled = defaultEnabled
-            self.cachedPresets = presets
-        }
-
-        func presets() -> [ConnectionPreset] { cachedPresets }
     }
 }

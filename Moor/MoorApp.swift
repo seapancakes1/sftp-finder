@@ -59,15 +59,41 @@ struct MoorApp: App {
                     dropActionSheet(for: action)
                 }
                 .sheet(item: $list.pendingScanMods) { request in
-                    if let connection = list.connections.first(where: { $0.id == request.connectionID }) {
+                    if let model = list.activeScans[request.connectionID] {
                         ScanModsSheet(
-                            model: ScanModsModel(
+                            model: model,
+                            onDismiss: {
+                                // `.results` means the user hit Cancel — tear
+                                // the scan down. Terminal states keep the
+                                // summary visible until Done is hit; drop the
+                                // model then so activeScans doesn't leak.
+                                list.cancelScanMods(for: request.connectionID)
+                            }
+                        )
+                    }
+                }
+                .sheet(item: $list.pendingAdvisory) { advisory in
+                    RestartAdvisorySheet(
+                        request: advisory.request,
+                        onContinue: { suppress in
+                            list.acceptAdvisory(advisory, suppressFuture: suppress)
+                        },
+                        onCancel: { list.cancelAdvisory() }
+                    )
+                }
+                .sheet(item: $list.pendingManualMCFolder) { request in
+                    if let connection = list.connections.first(where: { $0.id == request.connectionID }) {
+                        ManualMCFolderSheet(
+                            model: ManualMCFolderModel(
                                 connection: connection,
                                 vault: list.vault,
                                 knownHosts: list.knownHosts,
                                 domains: list.domains
                             ),
-                            onDismiss: { list.pendingScanMods = nil }
+                            onDismiss: {
+                                list.pendingManualMCFolder = nil
+                                list.didSetManualMCFolder()
+                            }
                         )
                     }
                 }
@@ -113,7 +139,10 @@ struct MoorApp: App {
                         mrpackURL: fileURL,
                         vault: list.vault,
                         knownHosts: list.knownHosts,
-                        domains: list.domains
+                        domains: list.domains,
+                        advisoryRequester: { request, onProceed in
+                            list.requestAdvisory(request, onProceed: onProceed)
+                        }
                     ),
                     onDismiss: {
                         list.pendingDropAction = nil
@@ -129,7 +158,10 @@ struct MoorApp: App {
                         sourceURLs: sourceURLs,
                         vault: list.vault,
                         knownHosts: list.knownHosts,
-                        domains: list.domains
+                        domains: list.domains,
+                        advisoryRequester: { request, onProceed in
+                            list.requestAdvisory(request, onProceed: onProceed)
+                        }
                     ),
                     onDismiss: {
                         list.pendingDropAction = nil

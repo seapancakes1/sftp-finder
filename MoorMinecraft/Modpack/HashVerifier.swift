@@ -34,6 +34,20 @@ public enum HashVerifier {
         return actual.lowercased() == expected.lowercased()
     }
 
+    /// Streaming SHA-1 — consumes an `AsyncThrowingStream<Data, Error>`
+    /// (typically from `RemoteFileClient.readChunks(at:chunkSize:)`) and
+    /// returns the lowercase hex digest. No local disk touched.
+    public static func sha1HexStreaming(
+        chunks: AsyncThrowingStream<Data, Error>
+    ) async throws -> String {
+        var hasher = Insecure.SHA1()
+        for try await chunk in chunks {
+            hasher.update(data: chunk)
+        }
+        let digest = hasher.finalize()
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
     // MARK: - Streaming helper
 
     private static func streamHex<H: HashFunction>(of url: URL, using _: H.Type) throws -> String {

@@ -38,15 +38,6 @@ final class ConnectionFormModel: ObservableObject {
     @Published var hostKeyMismatch: HostKeyMismatchError?
     private let knownHosts = KnownHostStore()
 
-    /// Inline credential-help strip shown under the Authentication section when
-    /// a preset contributes guidance (e.g. "your SFTP password is the same as
-    /// your panel password"). `nil` when the user hasn't applied a preset.
-    @Published var credentialHelpText: String?
-    @Published var credentialHelpURL: URL?
-    /// Name of the last applied preset, surfaced in the help strip as
-    /// attribution. Not used to gate any logic.
-    @Published var appliedPresetName: String?
-
     /// Stable across Test Connection and Save so the known-host fingerprint we
     /// trust during test is the same one the saved connection will verify
     /// against. Reuses the existing ID on edit, otherwise preallocates.
@@ -80,17 +71,6 @@ final class ConnectionFormModel: ObservableObject {
         portText = String(parsed.port)
         if let user = parsed.username { username = user }
         if let path = parsed.path { defaultRemotePath = path }
-    }
-
-    /// Applies a preset's non-secret defaults to the form. Leaves nickname,
-    /// host, username, and credentials alone — those are user-specific.
-    func apply(preset: ConnectionPreset) {
-        networkProtocol = preset.defaultProtocol
-        portText = String(preset.defaultPort)
-        if let path = preset.defaultRemotePath { defaultRemotePath = path }
-        credentialHelpText = preset.credentialHelpText
-        credentialHelpURL = preset.credentialHelpURL
-        appliedPresetName = preset.name
     }
 
     /// Called when the protocol picker changes. If the current port matches

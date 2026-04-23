@@ -3,7 +3,7 @@ import os
 
 /// Process-wide registry of installed `MoorPlugin`s. The main app registers
 /// every compiled-in plugin once during `MoorApp.init()`; each feature-facing
-/// lookup (preset providers, future server-type detectors, etc.) calls
+/// lookup (server-type detectors, detail section providers, etc.) calls
 /// through here.
 ///
 /// Thread-safe via `OSAllocatedUnfairLock`; callers can be on any actor.
@@ -16,7 +16,7 @@ public final class MoorPluginRegistry: @unchecked Sendable {
     private struct State {
         var plugins: [String: any MoorPlugin] = [:]
         /// Preserves registration order for stable iteration (Settings list,
-        /// preset picker section order).
+        /// plugin badge ordering on connection rows).
         var order: [String] = []
     }
 
@@ -65,16 +65,6 @@ public final class MoorPluginRegistry: @unchecked Sendable {
     }
 
     // MARK: - Typed extension points
-
-    /// All enabled preset providers. Disabled plugins are filtered out here so
-    /// each call site doesn't have to re-check the toggle.
-    public func presetProviders() -> [any ConnectionPresetProvider] {
-        allPlugins().compactMap { plugin -> (any ConnectionPresetProvider)? in
-            guard let provider = plugin as? any ConnectionPresetProvider else { return nil }
-            guard isEnabled(provider) else { return nil }
-            return provider
-        }
-    }
 
     public func serverTypeDetectors() -> [any ServerTypeDetector] {
         allPlugins().compactMap { plugin -> (any ServerTypeDetector)? in

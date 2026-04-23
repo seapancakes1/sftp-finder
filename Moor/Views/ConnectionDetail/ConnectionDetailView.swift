@@ -14,63 +14,64 @@ struct ConnectionDetailView: View {
     @State private var isDropTargeted = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(connection.nickname).font(.largeTitle)
-                HStack(spacing: 6) {
-                    Text(connectionURLString)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(connection.nickname).font(.largeTitle)
+                    HStack(spacing: 6) {
+                        Text(connectionURLString)
+                            .font(.callout.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        Button {
+                            copyURL()
+                        } label: {
+                            Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
+                        }
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                        .help("Copy URL")
+                    }
+                    Text(authLabel)
                         .font(.callout.monospaced())
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
-                    Button {
-                        copyURL()
-                    } label: {
-                        Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
-                    }
-                    .buttonStyle(.borderless)
-                    .controlSize(.small)
-                    .help("Copy URL")
+                    ConnectionDetailBadgeStrip(connection: connection)
                 }
-                ConnectionDetailBadgeStrip(connection: connection)
-            }
 
-            GroupBox {
-                VStack(alignment: .leading, spacing: 8) {
-                    labelledRow("Authentication", value: authLabel)
-                    if let path = connection.defaultRemotePath {
+                if let path = connection.defaultRemotePath {
+                    GroupBox {
                         labelledRow("Default path", value: path)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
 
-            ConnectionDetailPluginSections(connection: connection)
+                ConnectionDetailPluginSections(connection: connection)
 
-            ConnectionDropZone(connection: connection)
+                ConnectionDropZone(connection: connection)
 
-            testSection
+                testSection
 
-            HStack(spacing: 12) {
-                Button("Edit") { list.editingConnection = connection }
-                    .keyboardShortcut("e", modifiers: .command)
-                Button("Delete", role: .destructive) { showDeleteConfirm = true }
-                    .keyboardShortcut(.delete, modifiers: .command)
-                    .tint(.red)
-                Spacer()
-                Button("Refresh") {
-                    Task { await list.refreshFinder(connection) }
+                HStack(spacing: 12) {
+                    Button("Edit") { list.editingConnection = connection }
+                        .keyboardShortcut("e", modifiers: .command)
+                    Button("Delete", role: .destructive) { showDeleteConfirm = true }
+                        .keyboardShortcut(.delete, modifiers: .command)
+                        .tint(.red)
+                    Spacer()
+                    Button("Refresh") {
+                        Task { await list.refreshFinder(connection) }
+                    }
+                    .help("Reload this folder in Finder")
+                    Button("Show in Finder") {
+                        Task { await list.revealInFinder(connection) }
+                    }
+                    .keyboardShortcut("r", modifiers: .command)
                 }
-                .help("Reload this folder in Finder")
-                Button("Show in Finder") {
-                    Task { await list.revealInFinder(connection) }
-                }
-                .keyboardShortcut("r", modifiers: .command)
             }
-
-            Spacer()
+            .padding(24)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(24)
-        .frame(maxWidth: .infinity, alignment: .leading)
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDrop(providers: providers)
         }

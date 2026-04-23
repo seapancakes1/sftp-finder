@@ -2,15 +2,14 @@ import Foundation
 import SwiftUI
 import MoorCore
 
-/// The Minecraft plugin. Contributes Add-Connection presets (M1), Minecraft-
-/// server detection + Quick Access + protected-path declarations (M2), and in
-/// later phases .mrpack drag-drop handling and client-only mod detection.
+/// The Minecraft plugin. Contributes Minecraft-server detection + Quick
+/// Access + protected-path declarations, .mrpack drag-drop handling, client-
+/// only mod detection, and version/loader matching.
 ///
 /// Boundary of state: the plugin persists its domain-specific state in
 /// `PluginStateStore` at detection time. UI surfaces (`badge`, `detailSection`)
 /// and protected-path queries all read from that cache — no re-detection.
 public struct MoorMinecraftPlugin: MoorPlugin,
-                                   ConnectionPresetProvider,
                                    ServerTypeDetector,
                                    ConnectionDetailSectionProvider,
                                    BulkModifyGuardProvider,
@@ -22,7 +21,6 @@ public struct MoorMinecraftPlugin: MoorPlugin,
     public let iconSystemName: String = "cube.fill"
     public let defaultEnabled: Bool = true
 
-    private let cachedPresets: [ConnectionPreset]
     private let detector: MinecraftServerTypeDetector
     private let stateStore: PluginStateStore
     private let protectedRegistry: ProtectedPathRegistry
@@ -30,34 +28,15 @@ public struct MoorMinecraftPlugin: MoorPlugin,
     private let jarsDropHandler: JarsDropHandler
 
     public init(
-        presets: [ConnectionPreset]? = nil,
         detector: MinecraftServerTypeDetector = MinecraftServerTypeDetector(),
         stateStore: PluginStateStore = PluginStateStore(),
         protectedRegistry: ProtectedPathRegistry = ProtectedPathRegistry()
     ) {
-        if let presets {
-            self.cachedPresets = presets
-        } else {
-            do {
-                self.cachedPresets = try HostPresetLoader.load()
-            } catch {
-                MoorLog.minecraft.error(
-                    "Failed to load bundled Minecraft host presets: \(String(describing: error), privacy: .public)"
-                )
-                self.cachedPresets = []
-            }
-        }
         self.detector = detector
         self.stateStore = stateStore
         self.protectedRegistry = protectedRegistry
         self.dropHandler = ModpackDropHandler()
         self.jarsDropHandler = JarsDropHandler()
-    }
-
-    // MARK: - ConnectionPresetProvider
-
-    public func presets() -> [ConnectionPreset] {
-        cachedPresets
     }
 
     // MARK: - ServerTypeDetector
@@ -67,11 +46,27 @@ public struct MoorMinecraftPlugin: MoorPlugin,
         client: any RemoteFileClient,
         rootPath: String
     ) async throws -> ServerTypeDetection? {
-        guard let detection = try await detector.detect(
-            connection: connection,
-            client: client,
-            rootPath: rootPath
-        ) else {
+        // Manual override: when the user has pinned the Minecraft folder
+        // via the picker, don't walk subfolders — just re-classify the
+        // pinned path. Preserves `manuallySet: true` in the refreshed
+        // detection so future calls keep honoring the pin.
+        let cached = cachedDetection(for: connection)
+        let detection: MinecraftDetection?
+        if let cached, cached.manuallySet {
+            detection = try await detector.classifyPath(
+                connection: connection,
+                client: client,
+                rootPath: cached.rootPath,
+                manuallySet: true
+            )
+        } else {
+            detection = try await detector.detect(
+                connection: connection,
+                client: client,
+                rootPath: rootPath
+            )
+        }
+        guard let detection else {
             // Not a Minecraft server — clear any stale cache so the UI and the
             // extension immediately stop acting on the previous detection.
             stateStore.clear(pluginID: id, connectionID: connection.id)
@@ -131,6 +126,53 @@ public struct MoorMinecraftPlugin: MoorPlugin,
             return action
         }
         return jarsDropHandler.resolve(fileURLs: fileURLs, connection: connection)
+    }
+
+    // MARK: - Manual folder pinning
+
+    /// Verifies a user-entered path by running the classifier exactly at
+    /// `rootPath` (no subfolder walk). Returns the detection if the path
+    /// meets the Minecraft heuristic, nil otherwise.
+    public func verifyManualFolder(
+        connection: ServerConnection,
+        client: any RemoteFileClient,
+        rootPath: String
+    ) async throws -> MinecraftDetection? {
+        try await detector.classifyPath(
+            connection: connection,
+            client: client,
+            rootPath: rootPath,
+            manuallySet: true
+        )
+    }
+
+    /// Persists a manually-pinned detection. Writes to `PluginStateStore`
+    /// and updates `ProtectedPathRegistry` so the delete guard tracks the
+    /// new location.
+    public func saveManualFolder(
+        connection: ServerConnection,
+        detection: MinecraftDetection
+    ) {
+        try? stateStore.write(detection, pluginID: id, connectionID: connection.id)
+        let paths = MinecraftProtectedPaths.paths(for: connection, detection: detection)
+        protectedRegistry.setProtectedPaths(paths, connectionID: connection.id)
+    }
+
+    /// Persists a manually-pinned detection even when the path didn't pass
+    /// the verify heuristic — for users whose server is in an incomplete
+    /// state (no `eula.txt` yet, empty `mods/`). The saved detection has
+    /// an empty folder set + unknown engine; Quick Access buttons won't
+    /// have targets, but the pin still holds.
+    public func forceManualFolder(connection: ServerConnection, rootPath: String) {
+        let detection = MinecraftDetection(
+            connectionID: connection.id,
+            detectedAt: Date(),
+            engine: nil,
+            existingFolders: [],
+            rootPath: rootPath,
+            manuallySet: true
+        )
+        saveManualFolder(connection: connection, detection: detection)
     }
 
     // MARK: - Internals

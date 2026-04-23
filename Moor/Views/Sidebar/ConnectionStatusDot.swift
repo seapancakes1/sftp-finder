@@ -18,7 +18,7 @@ struct ConnectionStatusDot: View {
                 if isSelected {
                     Circle()
                         .fill(Color.white)
-                        .frame(width: 14, height: 14)
+                        .frame(width: 11, height: 11)
                 }
             }
             .overlay(

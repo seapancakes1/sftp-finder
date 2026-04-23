@@ -194,4 +194,50 @@ public actor SFTPClientCitadel: RemoteFileClient {
         guard let sftp = sftpClient else { throw SFTPError.notConnected }
         try await sftp.rename(at: oldPath, to: newPath)
     }
+
+    // MARK: - Streaming reads
+
+    /// Real chunked SFTP reads — yields each `file.read(from:length:)`
+    /// result without writing anything to local disk. Peak memory is one
+    /// chunk. The nonisolated surface spins up a Task that calls the
+    /// actor-isolated `performStreamRead` for the actual I/O.
+    public nonisolated func readChunks(
+        at path: String,
+        chunkSize: Int
+    ) -> AsyncThrowingStream<Data, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    try await self.performStreamRead(path: path, chunkSize: chunkSize) { data in
+                        continuation.yield(data)
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    private func performStreamRead(
+        path: String,
+        chunkSize: Int,
+        yield: @Sendable @escaping (Data) -> Void
+    ) async throws {
+        guard let sftp = sftpClient else { throw SFTPError.notConnected }
+        let length = UInt32(max(1, chunkSize))
+        try await sftp.withFile(filePath: path, flags: .read) { file in
+            var offset: UInt64 = 0
+            while true {
+                try Task.checkCancellation()
+                let buffer = try await file.read(from: offset, length: length)
+                let readBytes = buffer.readableBytes
+                if readBytes == 0 { break }
+                let data = Data(buffer.readableBytesView)
+                yield(data)
+                offset += UInt64(readBytes)
+            }
+        }
+    }
 }

@@ -7,11 +7,24 @@ import MoorCore
 /// `itemVersion` is also required by fileproviderd — missing it force-kills
 /// the extension.
 final class MoorFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderItemDecorating {
-    /// Decoration declared in the FPE Info.plist under
-    /// `NSExtension.NSFileProviderDecorations`. Applied to connection-root
-    /// items so Finder overlays a drive glyph, visually separating servers
-    /// from regular folders nested inside them.
-    static let serverDecoration = NSFileProviderItemDecorationIdentifier("co.later.Moor.decoration.server")
+    /// Decorations declared in the FPE Info.plist under
+    /// `NSExtension.NSFileProviderDecorations`. One per reachable
+    /// `ConnectionStatusStore.Snapshot` state so Finder's corner badge
+    /// reflects the live connection status (green check / spinning /
+    /// warning). `.idle` returns nil — the server folder renders as a
+    /// plain folder until the user runs Test Connection.
+    static let connectedDecoration = NSFileProviderItemDecorationIdentifier("co.later.Moor.decoration.server.connected")
+    static let syncingDecoration = NSFileProviderItemDecorationIdentifier("co.later.Moor.decoration.server.syncing")
+    static let failedDecoration = NSFileProviderItemDecorationIdentifier("co.later.Moor.decoration.server.failed")
+
+    private static func decoration(for snapshot: ConnectionStatusStore.Snapshot) -> NSFileProviderItemDecorationIdentifier? {
+        switch snapshot {
+        case .connected: return connectedDecoration
+        case .syncing:   return syncingDecoration
+        case .failed:    return failedDecoration
+        case .idle:      return nil
+        }
+    }
 
     let itemIdentifier: NSFileProviderItemIdentifier
     let parentItemIdentifier: NSFileProviderItemIdentifier
@@ -128,9 +141,18 @@ final class MoorFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderIt
     }
 
     /// A virtual folder representing a single saved connection. Contents of
-    /// this folder come from SFTP listing the connection's default remote path.
-    static func serverFolder(for connection: ServerConnection) -> MoorFileProviderItem {
-        MoorFileProviderItem(
+    /// this folder come from SFTP listing the connection's default remote
+    /// path. Picks the decoration matching the last status snapshot written
+    /// to the shared `ConnectionStatusStore`, and folds the snapshot into
+    /// `versionSeed` so fileproviderd treats a status change as new
+    /// metadata and pushes the updated badge to Finder.
+    static func serverFolder(
+        for connection: ServerConnection,
+        statusStore: ConnectionStatusStore = ConnectionStatusStore()
+    ) -> MoorFileProviderItem {
+        let snapshot = statusStore.read(connectionID: connection.id)
+        let decoration = Self.decoration(for: snapshot)
+        return MoorFileProviderItem(
             itemIdentifier: ItemLocation.serverRoot(serverID: connection.id).identifier,
             parentItemIdentifier: .rootContainer,
             filename: connection.nickname,
@@ -139,8 +161,8 @@ final class MoorFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderIt
                 .allowsReading, .allowsWriting, .allowsAddingSubItems,
                 .allowsContentEnumerating
             ],
-            decorations: [Self.serverDecoration],
-            versionSeed: "server:v9:\(connection.id.uuidString):\(connection.nickname)"
+            decorations: decoration.map { [$0] },
+            versionSeed: "server:v10:\(snapshot.rawValue):\(connection.id.uuidString):\(connection.nickname)"
         )
     }
 }

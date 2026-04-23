@@ -28,4 +28,49 @@ public protocol RemoteFileClient: Sendable {
     func createDirectory(at path: String) async throws
     func remove(at path: String) async throws
     func rename(from oldPath: String, to newPath: String) async throws
+
+    /// Reads a remote file in chunks without writing anything to the
+    /// caller's local disk. Each `Data` yielded is one chunk (up to
+    /// `chunkSize` bytes); the stream terminates when EOF is reached or
+    /// throws on network / auth failure.
+    ///
+    /// Conformers SHOULD implement real protocol-level chunked reads when
+    /// possible (SFTP reads at increasing offsets). A default
+    /// implementation in the protocol extension falls back to
+    /// `downloadFile` → local temp → read chunks → delete, which
+    /// preserves "no persistent local file" semantics but still uses
+    /// brief temp-disk space.
+    func readChunks(at path: String, chunkSize: Int) -> AsyncThrowingStream<Data, Error>
+}
+
+public extension RemoteFileClient {
+    /// Default chunked-read implementation: downloads to a temp file,
+    /// reads that file in chunks, deletes the temp when done. Used by
+    /// conformers that don't have protocol-level chunk support (the FTP
+    /// client). SFTP overrides this with a real offset-based read loop.
+    func readChunks(at path: String, chunkSize: Int = 64 * 1024) -> AsyncThrowingStream<Data, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                let tempURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("moor-stream-\(UUID().uuidString)")
+                do {
+                    try await self.downloadFile(at: path, to: tempURL)
+                    defer { try? FileManager.default.removeItem(at: tempURL) }
+                    let handle = try FileHandle(forReadingFrom: tempURL)
+                    defer { try? handle.close() }
+                    while true {
+                        try Task.checkCancellation()
+                        let chunk = try handle.read(upToCount: chunkSize) ?? Data()
+                        if chunk.isEmpty { break }
+                        continuation.yield(chunk)
+                    }
+                    continuation.finish()
+                } catch {
+                    try? FileManager.default.removeItem(at: tempURL)
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
 }

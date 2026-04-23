@@ -9,6 +9,7 @@ final class ModpackInstallModel: ObservableObject {
         case reading
         case readFailed(message: String)
         case planning(packName: String)
+        case checkingVersions(packName: String, done: Int, total: Int)
         case preview(index: ModrinthIndex, plan: ModUpdatePlan, overrideCount: Int)
         case installing(progress: ModpackInstaller.Progress)
         case done(summary: SummaryDisplay)
@@ -21,8 +22,10 @@ final class ModpackInstallModel: ObservableObject {
         let updated: Int
         let alreadyInstalled: Int
         let overridesCopied: Int
+        let orphansRemoved: Int
         let failures: [FailureRow]
         let backupArchiveURL: URL?
+        let serverBackupDirectoryPath: String?
 
         struct FailureRow: Equatable, Identifiable {
             let id: UUID = UUID()
@@ -38,6 +41,10 @@ final class ModpackInstallModel: ObservableObject {
     /// bind against this; install-time filters the plan by it. Defaults are
     /// populated when entering `.preview` (client-only mods start unchecked).
     @Published var selectedPaths: Set<String> = []
+    /// Snapshot of which paths were auto-selected the moment the preview
+    /// opened. Immutable for the life of the sheet — drives the "relevant
+    /// rows first" sort so rows don't shuffle as the user toggles.
+    private(set) var initiallyAutoSelectedPaths: Set<String> = []
     @Published var includeOverrides: Bool = true
     /// DB conflicts keyed by `incoming.path`. Populated when the bundled
     /// client-only database flags a mod the manifest claims is server-safe
@@ -45,6 +52,37 @@ final class ModpackInstallModel: ObservableObject {
     /// warning pill on those rows. Empty when no conflicts or when DB is
     /// empty.
     @Published var dbConflicts: [String: ClientModClassification] = [:]
+    /// Version-compatibility conflicts keyed by `incoming.path`. Populated
+    /// when a mod's Modrinth-declared `game_versions` / `loaders` don't
+    /// match the server's detected MC version + engine. Informational —
+    /// doesn't affect default selection.
+    @Published var versionConflicts: [String: VersionConflict] = [:]
+    /// True when the modpack manifest's pack-wide MC version doesn't match
+    /// the server's detected MC version (by major.minor). Sheet renders a
+    /// banner when set.
+    @Published var packWideMCMismatch: PackWideMCMismatch?
+
+    struct PackWideMCMismatch: Sendable, Equatable {
+        let packVersion: String
+        let serverVersion: String
+    }
+    /// Remote paths of server jars the user selected for removal because
+    /// the new modpack doesn't reference them. Default: empty (nothing
+    /// removed unless user explicitly opts in). Pre-install confirmation
+    /// alert fires when this set is non-empty.
+    @Published var selectedOrphanPaths: Set<String> = []
+    /// When true, backup = server-side rename into `<root>/backups/` — no
+    /// local download. Default: on. Matches the ScanModsModel behavior.
+    @Published var useServerSideBackup: Bool = true
+    /// Drives the "Are you sure you want to remove N jars?" alert shown
+    /// right before install kicks off when `selectedOrphanPaths` is
+    /// non-empty. The sheet binds its `.alert` to this.
+    @Published var pendingOrphanConfirmation: OrphanConfirmation?
+
+    struct OrphanConfirmation: Identifiable, Equatable {
+        let id: UUID = UUID()
+        let count: Int
+    }
 
     // MARK: Inputs
 
@@ -56,6 +94,9 @@ final class ModpackInstallModel: ObservableObject {
     private let domains: DomainManager
     private let installer: ModpackInstaller
     private let reader: MRPackReader
+    /// Same pattern as `ScanModsModel` — injected by the VM so the model
+    /// can describe the restart-advisory without knowing about the VM.
+    private let advisoryRequester: ((RestartAdvisory.Request, @escaping @MainActor () -> Void) -> Void)?
     private var activeTask: Task<Void, Never>?
 
     init(
@@ -65,7 +106,8 @@ final class ModpackInstallModel: ObservableObject {
         knownHosts: KnownHostStore,
         domains: DomainManager,
         installer: ModpackInstaller = ModpackInstaller(),
-        reader: MRPackReader = MRPackReader()
+        reader: MRPackReader = MRPackReader(),
+        advisoryRequester: ((RestartAdvisory.Request, @escaping @MainActor () -> Void) -> Void)? = nil
     ) {
         self.connection = connection
         self.mrpackURL = mrpackURL
@@ -74,6 +116,7 @@ final class ModpackInstallModel: ObservableObject {
         self.domains = domains
         self.installer = installer
         self.reader = reader
+        self.advisoryRequester = advisoryRequester
     }
 
     // MARK: - Lifecycle
@@ -86,13 +129,92 @@ final class ModpackInstallModel: ObservableObject {
     }
 
     func confirmInstall() {
-        guard case .preview(let index, let fullPlan, _) = phase else { return }
-        let selection = selectedPaths
-        let filtered = Self.filterPlan(fullPlan, selection: selection)
-        activeTask?.cancel()
-        activeTask = Task { [weak self] in
-            await self?.runInstall(index: index, plan: filtered)
+        guard case .preview = phase else { return }
+        // If the user has selected any orphans for removal, interrupt with
+        // a confirmation alert. Actual install kicks off via
+        // `proceedWithInstall()` after the user OKs.
+        if !selectedOrphanPaths.isEmpty {
+            pendingOrphanConfirmation = OrphanConfirmation(count: selectedOrphanPaths.count)
+            return
         }
+        proceedWithInstall()
+    }
+
+    /// Second stage — skipping or past the orphan confirmation. Kicks off
+    /// the actual install with the filtered plan + orphan removal list,
+    /// after the restart-advisory is acknowledged (or suppressed for the
+    /// session).
+    func proceedWithInstall() {
+        guard case .preview(let index, let fullPlan, _) = phase else { return }
+        pendingOrphanConfirmation = nil
+        let filtered = Self.filterPlan(fullPlan, selection: selectedPaths)
+        let orphanTargets = fullPlan.orphans
+            .filter { selectedOrphanPaths.contains($0.remotePath) }
+            .map { ModUpdatePlan.BackupTarget(remotePath: $0.remotePath, filename: $0.filename) }
+
+        let kickoff: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            self.activeTask?.cancel()
+            self.activeTask = Task { [weak self] in
+                await self?.runInstall(index: index, plan: filtered, orphanTargets: orphanTargets)
+            }
+        }
+        guard let advisoryRequester else {
+            kickoff()
+            return
+        }
+        let request = buildAdvisoryRequest(
+            packName: index.name,
+            installs: filtered.decisions.count,
+            orphans: orphanTargets.count
+        )
+        advisoryRequester(request, kickoff)
+    }
+
+    private func buildAdvisoryRequest(
+        packName: String,
+        installs: Int,
+        orphans: Int
+    ) -> RestartAdvisory.Request {
+        var summary: [String] = []
+        if installs > 0 {
+            summary.append("Install \(installs) file\(installs == 1 ? "" : "s") from \"\(packName)\"")
+        }
+        if orphans > 0 {
+            summary.append("Remove \(orphans) orphan jar\(orphans == 1 ? "" : "s") not in the new pack")
+        }
+        if includeOverrides {
+            summary.append("Copy override files")
+        }
+        return RestartAdvisory.Request(
+            connectionID: connection.id,
+            operation: .modpackInstall,
+            title: "Stop the server before installing",
+            changeSummary: summary,
+            bodyText: "Modpack installs replace jars in mods/ and can overwrite files elsewhere in the server. Stop the server in your host panel first, then continue here."
+        )
+    }
+
+    func cancelOrphanConfirmation() {
+        pendingOrphanConfirmation = nil
+    }
+
+    // MARK: - Orphan selection helpers
+
+    func toggleOrphanRemoval(path: String) {
+        if selectedOrphanPaths.contains(path) {
+            selectedOrphanPaths.remove(path)
+        } else {
+            selectedOrphanPaths.insert(path)
+        }
+    }
+
+    func selectAllOrphans(in plan: ModUpdatePlan) {
+        selectedOrphanPaths = Set(plan.orphans.map(\.remotePath))
+    }
+
+    func deselectAllOrphans() {
+        selectedOrphanPaths.removeAll()
     }
 
     func cancelActive() {
@@ -226,6 +348,14 @@ final class ModpackInstallModel: ObservableObject {
             if conflicts[decision.incoming.path] != nil { return nil }
             return decision.incoming.path
         })
+        // Freeze the initial auto-select set so the sheet can sort
+        // relevant rows to the top and keep them there regardless of
+        // subsequent user toggles.
+        initiallyAutoSelectedPaths = selectedPaths
+        // Orphans: existing server jars the new modpack doesn't include.
+        // Default selection is empty — user must opt in explicitly (safer
+        // default; they also get a confirmation dialog on Install).
+        selectedOrphanPaths = []
         // Overrides default: ON for a fresh server (no existing mods), OFF
         // when the mods folder already has content (update scenario) —
         // overrides typically include configs the user may have tuned, and
@@ -233,10 +363,103 @@ final class ModpackInstallModel: ObservableObject {
         let isUpdateScenario = !existing.isEmpty
         includeOverrides = overrideCount > 0 && !isUpdateScenario
 
+        // Pack-wide MC mismatch banner: compare the pack's declared MC
+        // version (from the manifest) against the server's detected MC
+        // version by major.minor. Only fires when we have both — unknown
+        // server version + unknown pack version both yield no banner.
+        let serverDetection = PluginStateStore().read(
+            MinecraftDetection.self,
+            pluginID: MoorMinecraftPlugin.pluginID,
+            connectionID: connection.id
+        )
+        if let packMC = index.minecraftVersion,
+           let serverMC = serverDetection?.minecraftVersion,
+           CompatibilityChecker.majorMinor(of: packMC) != CompatibilityChecker.majorMinor(of: serverMC) {
+            packWideMCMismatch = PackWideMCMismatch(packVersion: packMC, serverVersion: serverMC)
+        } else {
+            packWideMCMismatch = nil
+        }
+
+        // Version checks: look up each file-with-sha1 in Modrinth to get
+        // authoritative game_versions + loaders, then run CompatibilityChecker
+        // against the server's detected MC + loader. Batched 4-wide; results
+        // dropped into `versionConflicts`. Never blocks the flow — failure
+        // or absence just means no pill on that row.
+        let filesWithHashes = plan.decisions
+            .filter { $0.incoming.shouldInstallOnServer }
+            .map { $0.incoming }
+        phase = .checkingVersions(packName: index.name, done: 0, total: filesWithHashes.count)
+        if let serverDetection, filesWithHashes.count > 0 {
+            await performVersionChecks(
+                files: filesWithHashes,
+                serverDetection: serverDetection
+            )
+        }
+
         phase = .preview(index: index, plan: plan, overrideCount: overrideCount)
     }
 
-    private func runInstall(index: ModrinthIndex, plan: ModUpdatePlan) async {
+    /// Runs Modrinth `/version_file/{sha1}` lookups for each file and
+    /// classifies the result against the server's MC/loader. Writes into
+    /// `versionConflicts`. Failures are silently skipped — offline /
+    /// rate-limited / unknown-to-Modrinth files just don't get a pill.
+    private func performVersionChecks(
+        files: [ModrinthIndex.FileEntry],
+        serverDetection: MinecraftDetection
+    ) async {
+        let client = ModrinthClient()
+        var done = 0
+        let total = files.count
+        let concurrency = 4
+
+        await withTaskGroup(of: (String, VersionConflict?).self) { group in
+            var iterator = files.makeIterator()
+            for _ in 0..<min(concurrency, total) {
+                if let next = iterator.next() {
+                    group.addTask { await Self.checkOne(file: next, client: client, serverDetection: serverDetection) }
+                }
+            }
+            while let result = await group.next() {
+                done += 1
+                phase = .checkingVersions(packName: "", done: done, total: total)
+                if let conflict = result.1, conflict.hasMismatch {
+                    versionConflicts[result.0] = conflict
+                }
+                if let next = iterator.next() {
+                    group.addTask { await Self.checkOne(file: next, client: client, serverDetection: serverDetection) }
+                }
+            }
+        }
+    }
+
+    private static func checkOne(
+        file: ModrinthIndex.FileEntry,
+        client: ModrinthClient,
+        serverDetection: MinecraftDetection
+    ) async -> (String, VersionConflict?) {
+        do {
+            guard let summary = try await client.lookupVersionBySHA1(file.hashes.sha1) else {
+                return (file.path, nil)
+            }
+            let mc = CompatibilityChecker.checkMinecraft(
+                serverVersion: serverDetection.minecraftVersion,
+                modVersions: summary.gameVersions
+            )
+            let loader = CompatibilityChecker.checkLoader(
+                serverLoader: serverDetection.engine,
+                modLoaders: summary.loaders
+            )
+            return (file.path, VersionConflict(mc: mc, loader: loader))
+        } catch {
+            return (file.path, nil)
+        }
+    }
+
+    private func runInstall(
+        index: ModrinthIndex,
+        plan: ModUpdatePlan,
+        orphanTargets: [ModUpdatePlan.BackupTarget]
+    ) async {
         do {
             let credentials = try vault.resolve(for: connection)
             let client = try RemoteFileClientFactory.make(
@@ -250,9 +473,14 @@ final class ModpackInstallModel: ObservableObject {
             // uploads would otherwise land outside the server's real
             // Minecraft install.
             let rootPath = resolvedMinecraftRootPath()
-            let backupDestination: URL? = plan.backupTargets.isEmpty
-                ? nil
-                : ModBackup.suggestedDestinationURL(nickname: connection.nickname)
+            let hasBackupTargets = !plan.backupTargets.isEmpty || !orphanTargets.isEmpty
+            let backupDestination: URL? = (hasBackupTargets && !useServerSideBackup)
+                ? ModBackup.suggestedDestinationURL(nickname: connection.nickname)
+                : nil
+            let serverBackupsRoot = Self.joining("backups", under: rootPath)
+            let serverBackupSubfolder = (hasBackupTargets && useServerSideBackup)
+                ? ModBackup.suggestedServerBackupSubfolder(kind: "modpack")
+                : nil
 
             phase = .installing(progress: ModpackInstaller.Progress(
                 phase: .preparing, filesDone: 0, filesTotal: 0, currentFile: nil
@@ -261,6 +489,10 @@ final class ModpackInstallModel: ObservableObject {
             let summary = await installer.install(
                 plan: plan,
                 includeOverrides: includeOverrides,
+                orphansToRemove: orphanTargets,
+                useServerSideBackup: useServerSideBackup && hasBackupTargets,
+                serverBackupSubfolder: serverBackupSubfolder,
+                serverBackupsRootPath: useServerSideBackup ? serverBackupsRoot : nil,
                 mrpackURL: mrpackURL,
                 client: client,
                 rootPath: rootPath,
@@ -272,6 +504,17 @@ final class ModpackInstallModel: ObservableObject {
                     }
                 }
             )
+
+            // Prune old modpack backups so they don't accumulate. Best-
+            // effort — rotation failures are logged + swallowed. Only
+            // runs on the server-side backup path; local-zip backups
+            // rotate in the user's Downloads folder (out of scope).
+            if useServerSideBackup && hasBackupTargets {
+                _ = await BackupRotation().apply(
+                    rootBackupsPath: serverBackupsRoot,
+                    client: client
+                )
+            }
 
             await client.disconnect()
             // Signal re-enumeration for every directory the installer actually
@@ -290,14 +533,22 @@ final class ModpackInstallModel: ObservableObject {
                 updated: summary.updated,
                 alreadyInstalled: summary.alreadyInstalled,
                 overridesCopied: summary.overridesCopied,
+                orphansRemoved: summary.orphansRemoved,
                 failures: summary.failures.map {
                     SummaryDisplay.FailureRow(path: $0.path, reason: Self.reasonString(for: $0))
                 },
-                backupArchiveURL: summary.backupArchiveURL
+                backupArchiveURL: summary.backupArchiveURL,
+                serverBackupDirectoryPath: summary.serverBackupDirectoryPath
             ))
         } catch {
             phase = .failed(message: HumanErrorFormatter.describe(error))
         }
+    }
+
+    static func joining(_ relative: String, under root: String) -> String {
+        let trimmed = root.hasSuffix("/") ? String(root.dropLast()) : root
+        if trimmed.isEmpty { return "/\(relative)" }
+        return "\(trimmed)/\(relative)"
     }
 
     // MARK: - Root-path resolution

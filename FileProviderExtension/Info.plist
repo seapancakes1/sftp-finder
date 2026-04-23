@@ -67,13 +67,33 @@
 		<array>
 			<dict>
 				<key>BadgeImageType</key>
+				<string>com.apple.icon-decoration.badge.checkmark</string>
+				<key>Category</key>
+				<string>Badge</string>
+				<key>Identifier</key>
+				<string>co.later.Moor.decoration.server.connected</string>
+				<key>Label</key>
+				<string>Server connected</string>
+			</dict>
+			<dict>
+				<key>BadgeImageType</key>
 				<string>com.apple.icon-decoration.badge.syncing</string>
 				<key>Category</key>
 				<string>Badge</string>
 				<key>Identifier</key>
-				<string>co.later.Moor.decoration.server</string>
+				<string>co.later.Moor.decoration.server.syncing</string>
 				<key>Label</key>
-				<string>Server</string>
+				<string>Server connecting</string>
+			</dict>
+			<dict>
+				<key>BadgeImageType</key>
+				<string>com.apple.icon-decoration.badge.warning</string>
+				<key>Category</key>
+				<string>Badge</string>
+				<key>Identifier</key>
+				<string>co.later.Moor.decoration.server.failed</string>
+				<key>Label</key>
+				<string>Server unreachable</string>
 			</dict>
 		</array>
 	</dict>

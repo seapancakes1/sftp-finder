@@ -15,10 +15,14 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     private let clientsByServer = OSAllocatedUnfairLock<[UUID: any RemoteFileClient]>(initialState: [:])
     private let childCountCache = FolderCountCache()
     private let errorTracker: EnumerationErrorTracker
+    private let staleness: StalenessScheduler
+    private let statusRefresher: ServerStatusRefresher
 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
         self.errorTracker = EnumerationErrorTracker(domain: domain)
+        self.staleness = StalenessScheduler(domain: domain)
+        self.statusRefresher = ServerStatusRefresher(domain: domain)
         super.init()
         MoorLog.fileProvider.info("init(domain: \(domain.identifier.rawValue, privacy: .public))")
         reloadConnections()
@@ -26,6 +30,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 
     func invalidate() {
         MoorLog.fileProvider.info("invalidate()")
+        staleness.cancelAll()
         let snapshot = clientsByServer.withLock { map in
             let values = Array(map.values)
             map.removeAll()
@@ -460,7 +465,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             connect: connectFn,
             connections: lookupFn,
             childCountCache: childCountCache,
-            errorTracker: errorTracker
+            errorTracker: errorTracker,
+            staleness: staleness,
+            statusRefresher: statusRefresher
         )
     }
 

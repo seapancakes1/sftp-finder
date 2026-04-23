@@ -120,6 +120,57 @@ public actor ClientModDetector {
         return ClientModClassification(side: .unknown, source: .noSignal)
     }
 
+    /// Hash-only classification: SHA-1 against bundled DB, filename-prefix
+    /// against bundled DB, then Modrinth `/version_file/{sha1}` if
+    /// `allowNetwork` is true. Used by the Scan Mods flow where we
+    /// stream-hash remote jars without ever downloading them — we have no
+    /// jar bytes to run fabric.mod.json / mods.toml inspection against, so
+    /// those strategies are skipped.
+    public func classifyByHash(
+        sha1: String,
+        filename: String,
+        allowNetwork: Bool = true
+    ) async -> ClientModClassification {
+        // 1. SHA-1 in bundled DB.
+        if let entry = database.match(sha1: sha1) {
+            return ClientModClassification(
+                side: .clientOnly,
+                source: .bundledDatabase(entry: entry, matchedBy: .sha1)
+            )
+        }
+        // 2. Filename prefix in bundled DB.
+        if let entry = database.match(filename: filename) {
+            return ClientModClassification(
+                side: .clientOnly,
+                source: .bundledDatabase(entry: entry, matchedBy: .filenamePrefix)
+            )
+        }
+        // 3. Modrinth API. Same side-mapping rules the full detector uses.
+        if allowNetwork, let modrinthClient {
+            do {
+                if let summary = try await modrinthClient.lookupVersionBySHA1(sha1) {
+                    let side: ClientModClassification.Side
+                    switch summary.serverSide.lowercased() {
+                    case "unsupported": side = .clientOnly
+                    case "required", "optional": side = .serverSafe
+                    default: side = .unknown
+                    }
+                    if side != .unknown {
+                        return ClientModClassification(
+                            side: side,
+                            source: .modrinthAPI(summary: summary)
+                        )
+                    }
+                }
+            } catch {
+                MoorLog.minecraft.info(
+                    "ClientModDetector.classifyByHash: Modrinth lookup failed for \(sha1, privacy: .public) — \(String(describing: error), privacy: .public)"
+                )
+            }
+        }
+        return ClientModClassification(side: .unknown, source: .noSignal)
+    }
+
     /// Convenience for callers that already have a SHA-1 in hand (e.g.
     /// from a `.mrpack` manifest) and want the cheap DB-only classification
     /// without file I/O. Returns `.unknown`+`.noSignal` when not in DB.

@@ -25,7 +25,17 @@ final class JarUploadModel: ObservableObject {
         let filename: String
         let size: Int64
         let classification: ClientModClassification
+        /// Populated when a Modrinth lookup during classification produced
+        /// game_versions/loaders we could compare to the server's
+        /// detection. Nil = no version verdict (unknown to Modrinth or
+        /// server version missing).
+        let versionConflict: VersionConflict?
         var shouldUpload: Bool
+        /// Captured at scan time: was this row auto-defaulted to upload?
+        /// Drives the "relevant rows first" sort — auto-upload rows stay
+        /// at the top regardless of later toggle edits, so the list
+        /// doesn't shuffle while the user works.
+        let autoCheckedAtScan: Bool
     }
 
     struct SummaryDisplay: Equatable {
@@ -57,6 +67,10 @@ final class JarUploadModel: ObservableObject {
     private let domains: DomainManager
     private let detector: ClientModDetector
     private let jarsDropHandler: JarsDropHandler
+    /// Same advisory plumbing as the scan/modpack flows: VM injects a
+    /// closure that raises the shared restart-advisory sheet before
+    /// upload bytes actually move.
+    private let advisoryRequester: ((RestartAdvisory.Request, @escaping @MainActor () -> Void) -> Void)?
     private var activeTask: Task<Void, Never>?
     private var tempRoot: URL?
 
@@ -67,7 +81,8 @@ final class JarUploadModel: ObservableObject {
         knownHosts: KnownHostStore,
         domains: DomainManager,
         detector: ClientModDetector = ClientModDetector(),
-        jarsDropHandler: JarsDropHandler = JarsDropHandler()
+        jarsDropHandler: JarsDropHandler = JarsDropHandler(),
+        advisoryRequester: ((RestartAdvisory.Request, @escaping @MainActor () -> Void) -> Void)? = nil
     ) {
         self.connection = connection
         self.sourceURLs = sourceURLs
@@ -76,6 +91,7 @@ final class JarUploadModel: ObservableObject {
         self.domains = domains
         self.detector = detector
         self.jarsDropHandler = jarsDropHandler
+        self.advisoryRequester = advisoryRequester
     }
 
     // MARK: - Lifecycle
@@ -117,10 +133,27 @@ final class JarUploadModel: ObservableObject {
     // MARK: - Commit
 
     func commitUpload() {
-        activeTask?.cancel()
-        activeTask = Task { [weak self] in
-            await self?.upload()
+        let uploadCount = rows.filter(\.shouldUpload).count
+        guard uploadCount > 0 else { return }
+        let kickoff: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            self.activeTask?.cancel()
+            self.activeTask = Task { [weak self] in
+                await self?.upload()
+            }
         }
+        guard let advisoryRequester else {
+            kickoff()
+            return
+        }
+        let request = RestartAdvisory.Request(
+            connectionID: connection.id,
+            operation: .modAdd,
+            title: "Stop the server before continuing",
+            changeSummary: ["Add \(uploadCount) jar\(uploadCount == 1 ? "" : "s") to mods/"],
+            bodyText: "Adding jars while the server is running can cause the server to pick them up mid-session in ways the mod author didn't expect. Stop the server in your host panel first, then continue here."
+        )
+        advisoryRequester(request, kickoff)
     }
 
     // MARK: - Expand + scan
@@ -144,6 +177,15 @@ final class JarUploadModel: ObservableObject {
             return
         }
 
+        // Pull the cached Minecraft detection once so each row can run the
+        // CompatibilityChecker using it. Missing detection → no version
+        // pills fire.
+        let serverDetection = PluginStateStore().read(
+            MinecraftDetection.self,
+            pluginID: MoorMinecraftPlugin.pluginID,
+            connectionID: connection.id
+        )
+
         var scanned: [Row] = []
         phase = .scanning(done: 0, total: jarURLs.count, currentFile: nil)
         for (idx, jar) in jarURLs.enumerated() {
@@ -157,16 +199,53 @@ final class JarUploadModel: ObservableObject {
             case .serverSafe: defaultUpload = true
             case .unknown: defaultUpload = true
             }
+            let versionConflict = Self.computeVersionConflict(
+                classification: classification,
+                serverDetection: serverDetection
+            )
             scanned.append(Row(
                 localURL: jar,
                 filename: jar.lastPathComponent,
                 size: size,
                 classification: classification,
-                shouldUpload: defaultUpload
+                versionConflict: versionConflict,
+                shouldUpload: defaultUpload,
+                autoCheckedAtScan: defaultUpload
             ))
+        }
+        // Auto-upload rows bubble to the top so the user's eye lands on
+        // what's pre-selected; others (client-only jars defaulting to
+        // skip) sit below in alphabetical order. Position is snapshotted
+        // so subsequent toggle edits don't re-shuffle.
+        scanned.sort { lhs, rhs in
+            if lhs.autoCheckedAtScan != rhs.autoCheckedAtScan {
+                return lhs.autoCheckedAtScan
+            }
+            return lhs.filename.localizedStandardCompare(rhs.filename) == .orderedAscending
         }
         rows = scanned
         phase = .results
+    }
+
+    /// Reuses the `ProjectSummary` embedded in `ClientModClassification.Source.modrinthAPI`
+    /// if present. For any other source, returns nil — we have no authoritative
+    /// version info to check against.
+    private static func computeVersionConflict(
+        classification: ClientModClassification,
+        serverDetection: MinecraftDetection?
+    ) -> VersionConflict? {
+        guard let serverDetection else { return nil }
+        guard case .modrinthAPI(let summary) = classification.source else { return nil }
+        let mc = CompatibilityChecker.checkMinecraft(
+            serverVersion: serverDetection.minecraftVersion,
+            modVersions: summary.gameVersions
+        )
+        let loader = CompatibilityChecker.checkLoader(
+            serverLoader: serverDetection.engine,
+            modLoaders: summary.loaders
+        )
+        let conflict = VersionConflict(mc: mc, loader: loader)
+        return conflict.hasMismatch ? conflict : nil
     }
 
     // MARK: - Upload

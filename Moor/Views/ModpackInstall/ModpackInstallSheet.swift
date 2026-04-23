@@ -46,6 +46,7 @@ struct ModpackInstallSheet: View {
         case .failed: return "Install Failed"
         case .readFailed: return "Can't Read Modpack"
         case .planning(let name): return "Install: \(name)"
+        case .checkingVersions(let name, _, _): return "Install: \(name)"
         default: return "Modpack"
         }
     }
@@ -61,6 +62,8 @@ struct ModpackInstallSheet: View {
             errorView(title: "Could not read this .mrpack", message: message)
         case .planning:
             loadingView(label: "Checking server for existing mods…")
+        case .checkingVersions(_, let done, let total):
+            checkingVersionsView(done: done, total: total)
         case .preview(let index, let plan, let overrideCount):
             previewView(index: index, plan: plan, overrideCount: overrideCount)
         case .installing(let progress):
@@ -70,6 +73,23 @@ struct ModpackInstallSheet: View {
         case .failed(let message):
             errorView(title: "Install failed", message: message)
         }
+    }
+
+    private func checkingVersionsView(done: Int, total: Int) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Checking Minecraft + loader compatibility…")
+                .font(.subheadline.weight(.medium))
+            if total > 0 {
+                ProgressView(value: Double(done), total: Double(total))
+                Text("\(done) of \(total) looked up on Modrinth")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            } else {
+                ProgressView().progressViewStyle(.linear)
+            }
+            Spacer()
+        }
+        .padding(16)
     }
 
     private func loadingView(label: String) -> some View {
@@ -86,15 +106,125 @@ struct ModpackInstallSheet: View {
     @ViewBuilder
     private func previewView(index: ModrinthIndex, plan: ModUpdatePlan, overrideCount: Int) -> some View {
         VStack(alignment: .leading, spacing: 12) {
+            if let mismatch = model.packWideMCMismatch {
+                packWideMCBanner(mismatch)
+            }
             packMetadataBox(index: index)
             selectionStatsRow(plan: plan)
             selectionControlBar(plan: plan)
             modList(plan: plan)
+            if !plan.orphans.isEmpty {
+                orphansSection(plan: plan)
+            }
             if overrideCount > 0 {
                 overridesToggle(count: overrideCount)
             }
+            if hasBackupNeeded(plan: plan) {
+                backupToggle
+            }
         }
         .padding(16)
+        .alert(item: $model.pendingOrphanConfirmation) { confirmation in
+            Alert(
+                title: Text("Remove \(confirmation.count) existing jar\(confirmation.count == 1 ? "" : "s")?"),
+                message: Text("These jars aren't in the new modpack. They'll be backed up first (\(model.useServerSideBackup ? "server-side" : "to Downloads zip")) then permanently deleted from the server's mods folder. Continue?"),
+                primaryButton: .destructive(Text("Remove + Install"), action: {
+                    model.proceedWithInstall()
+                }),
+                secondaryButton: .cancel(Text("Cancel"), action: {
+                    model.cancelOrphanConfirmation()
+                })
+            )
+        }
+    }
+
+    private func packWideMCBanner(_ mismatch: ModpackInstallModel.PackWideMCMismatch) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Minecraft version mismatch")
+                    .font(.subheadline.weight(.semibold))
+                Text("This modpack targets Minecraft **\(mismatch.packVersion)**. Your server runs **\(mismatch.serverVersion)**. Mods may fail to load.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.orange.opacity(0.12))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.35), lineWidth: 0.5)
+        )
+    }
+
+    private func hasBackupNeeded(plan: ModUpdatePlan) -> Bool {
+        // Backup destination is relevant whenever either:
+        //   - any replacement will happen (plan.backupTargets non-empty)
+        //   - user has selected any orphans for removal
+        if !plan.backupTargets.isEmpty { return true }
+        return !model.selectedOrphanPaths.isEmpty
+    }
+
+    private var backupToggle: some View {
+        Toggle(isOn: $model.useServerSideBackup) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Back up on server (no download)")
+                Text(model.useServerSideBackup
+                     ? "Renames replaced + removed jars into /backups/moor-modpack-<timestamp>/ on the server."
+                     : "Downloads replaced + removed jars and saves a zip to your Downloads folder.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func orphansSection(plan: ModUpdatePlan) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "minus.circle.fill").foregroundStyle(.red)
+                Text("Not in this modpack (\(plan.orphans.count))")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Button("All") { model.selectAllOrphans(in: plan) }
+                    .buttonStyle(.link).font(.caption)
+                Button("None") { model.deselectAllOrphans() }
+                    .buttonStyle(.link).font(.caption)
+                Text("\(model.selectedOrphanPaths.count) marked")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Text("These jars currently exist on the server but the new modpack doesn't include them. Mark any you want to remove; we'll back them up before deletion.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            let sortedOrphans = plan.orphans.sorted {
+                $0.filename.localizedStandardCompare($1.filename) == .orderedAscending
+            }
+            ScrollView {
+                LazyVStack(spacing: 2) {
+                    ForEach(sortedOrphans, id: \.remotePath) { orphan in
+                        OrphanRowView(
+                            orphan: orphan,
+                            isSelected: model.selectedOrphanPaths.contains(orphan.remotePath),
+                            onToggle: { model.toggleOrphanRemoval(path: orphan.remotePath) }
+                        )
+                    }
+                }
+            }
+            .frame(maxHeight: 160)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color(nsColor: .textBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.5)
+            )
+        }
     }
 
     private func packMetadataBox(index: ModrinthIndex) -> some View {
@@ -178,13 +308,25 @@ struct ModpackInstallSheet: View {
     }
 
     private func modList(plan: ModUpdatePlan) -> some View {
-        ScrollView {
+        // Auto-selected rows bubble to the top so the user's eye lands
+        // on what's going to install by default; rejected rows (client-
+        // only, DB-flagged, already-installed) sit below alphabetically.
+        // Order is derived from the snapshot `initiallyAutoSelectedPaths`
+        // so live toggles don't shuffle the list.
+        let sorted = plan.decisions.sorted { lhs, rhs in
+            let lhsAuto = model.initiallyAutoSelectedPaths.contains(lhs.incoming.path)
+            let rhsAuto = model.initiallyAutoSelectedPaths.contains(rhs.incoming.path)
+            if lhsAuto != rhsAuto { return lhsAuto }
+            return lhs.incoming.path.localizedStandardCompare(rhs.incoming.path) == .orderedAscending
+        }
+        return ScrollView {
             LazyVStack(spacing: 2) {
-                ForEach(plan.decisions, id: \.incoming.path) { decision in
+                ForEach(sorted, id: \.incoming.path) { decision in
                     ModRowView(
                         decision: decision,
                         isSelected: model.selectedPaths.contains(decision.incoming.path),
                         dbConflict: model.dbConflicts[decision.incoming.path],
+                        versionConflict: model.versionConflicts[decision.incoming.path],
                         onToggle: { model.toggleSelection(path: decision.incoming.path) }
                     )
                 }
@@ -256,6 +398,15 @@ struct ModpackInstallSheet: View {
                     .font(.caption)
                 }
             }
+            if let serverPath = summary.serverBackupDirectoryPath {
+                HStack(spacing: 6) {
+                    Text("Server backup at:").font(.caption).foregroundStyle(.secondary)
+                    Text(serverPath)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            }
             if !summary.failures.isEmpty {
                 GroupBox {
                     VStack(alignment: .leading, spacing: 6) {
@@ -292,6 +443,7 @@ struct ModpackInstallSheet: View {
     private func doneDetailLine(summary: ModpackInstallModel.SummaryDisplay) -> String {
         var parts: [String] = []
         if summary.overridesCopied > 0 { parts.append("\(summary.overridesCopied) override file\(summary.overridesCopied == 1 ? "" : "s") copied") }
+        if summary.orphansRemoved > 0 { parts.append("\(summary.orphansRemoved) orphan\(summary.orphansRemoved == 1 ? "" : "s") removed") }
         if summary.alreadyInstalled > 0 { parts.append("\(summary.alreadyInstalled) already installed (skipped)") }
         return parts.isEmpty ? "" : parts.joined(separator: " · ")
     }
@@ -338,7 +490,7 @@ struct ModpackInstallSheet: View {
                 Spacer()
                 Button("Done") { onDismiss() }
                     .keyboardShortcut(.defaultAction)
-            case .reading, .planning:
+            case .reading, .planning, .checkingVersions:
                 Spacer()
                 Button("Cancel") {
                     model.cancelActive()
@@ -378,12 +530,60 @@ struct ModpackInstallSheet: View {
 
 // MARK: - Mod row
 
+private struct OrphanRowView: View {
+    let orphan: ExistingRemoteFile
+    let isSelected: Bool
+    let onToggle: () -> Void
+
+    var body: some View {
+        Button(action: onToggle) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: isSelected ? "checkmark.square.fill" : "square")
+                    .font(.body)
+                    .foregroundStyle(isSelected ? Color.red : Color.secondary)
+                    .frame(width: 18)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 4) {
+                        Text(orphan.filename)
+                            .font(.callout)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        Text(sizeString)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(orphan.remotePath)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var sizeString: String {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        return formatter.string(fromByteCount: orphan.size)
+    }
+}
+
 private struct ModRowView: View {
     let decision: ModUpdateDecision
     let isSelected: Bool
     /// Non-nil when the bundled client-only DB disagrees with the manifest's
     /// `env.server`. Surfaces as a warning pill so the user can override.
     let dbConflict: ClientModClassification?
+    /// Non-nil + `hasMismatch` when Modrinth reports a MC or loader
+    /// mismatch vs the server's detected versions. Informational — doesn't
+    /// change default selection.
+    let versionConflict: VersionConflict?
     let onToggle: () -> Void
 
     var body: some View {
@@ -492,6 +692,29 @@ private struct ModRowView: View {
                 systemImage: "exclamationmark.triangle.fill",
                 tint: .orange
             ))
+        }
+
+        // Version conflicts — from Modrinth /version_file/{sha1} lookup.
+        // Shows MC and/or loader mismatches as informational warning pills.
+        // Rows stay selected (user decides); this is advisory, not blocking.
+        if let versionConflict, versionConflict.hasMismatch {
+            if case .mismatch(let serverVer, _) = versionConflict.mc {
+                tags.append(TagModel(
+                    id: "mc",
+                    text: "MC mismatch (server \(serverVer))",
+                    systemImage: "exclamationmark.triangle.fill",
+                    tint: .orange
+                ))
+            }
+            if case .mismatch(let serverLoader, let modLoaders) = versionConflict.loader {
+                let modLoaderText = modLoaders.first?.capitalized ?? "unknown"
+                tags.append(TagModel(
+                    id: "loader",
+                    text: "Loader: \(modLoaderText) \u{2260} \(serverLoader.capitalized)",
+                    systemImage: "exclamationmark.triangle.fill",
+                    tint: .orange
+                ))
+            }
         }
 
         return tags
