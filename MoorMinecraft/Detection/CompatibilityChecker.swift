@@ -1,4 +1,5 @@
 import Foundation
+import MoorCore
 
 /// Pure-function checker for Minecraft version + loader compatibility
 /// between a detected server and a Modrinth-described mod. Static by
@@ -58,8 +59,8 @@ public struct CompatibilityChecker: Sendable {
         return String(trimmed[range])
     }
 
-    private static let majorMinorPattern = try! NSRegularExpression(
-        pattern: #"^(\d+\.\d+)(?:[.\-].*)?$"#
+    private static let majorMinorPattern = StaticRegex.compile(
+        #"^(\d+\.\d+)(?:[.\-].*)?$"#
     )
 
     // MARK: - Loader

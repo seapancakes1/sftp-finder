@@ -1,4 +1,5 @@
 import Foundation
+import MoorCore
 
 /// Pulls the Minecraft version (and loader version when available) out of the
 /// server jar filenames we see at the detected root. Only runs for engines
@@ -82,22 +83,22 @@ public enum ServerVersionExtractor {
         static let mcVersion = #"(\d+\.\d+(?:\.\d+)?)"#
         static let loaderVersion = #"([\w.-]+)"#
 
-        static let forgePattern = try! NSRegularExpression(
-            pattern: "^forge-\(mcVersion)-\(loaderVersion)\\.jar$"
+        static let forgePattern = StaticRegex.compile(
+            "^forge-\(mcVersion)-\(loaderVersion)\\.jar$"
         )
-        static let neoforgePattern = try! NSRegularExpression(
-            pattern: "^neoforge-\(mcVersion)-\(loaderVersion)\\.jar$"
+        static let neoforgePattern = StaticRegex.compile(
+            "^neoforge-\(mcVersion)-\(loaderVersion)\\.jar$"
         )
-        static let paperPattern = try! NSRegularExpression(
-            // paper-1.20.1-196.jar OR paper-1.20.1.jar
-            pattern: "^paper-\(mcVersion)(?:-[\\w.-]+)?\\.jar$"
+        // paper-1.20.1-196.jar OR paper-1.20.1.jar
+        static let paperPattern = StaticRegex.compile(
+            "^paper-\(mcVersion)(?:-[\\w.-]+)?\\.jar$"
         )
-        static let spigotPattern = try! NSRegularExpression(
-            pattern: "^spigot-?\(mcVersion)\\.jar$"
+        static let spigotPattern = StaticRegex.compile(
+            "^spigot-?\(mcVersion)\\.jar$"
         )
-        static let vanillaPattern = try! NSRegularExpression(
-            // minecraft_server.1.20.1.jar  OR  minecraft_server-1.20.1.jar
-            pattern: "^minecraft_server[.\\-]\(mcVersion)\\.jar$"
+        // minecraft_server.1.20.1.jar  OR  minecraft_server-1.20.1.jar
+        static let vanillaPattern = StaticRegex.compile(
+            "^minecraft_server[.\\-]\(mcVersion)\\.jar$"
         )
     }
 }

@@ -829,16 +829,26 @@ final class ConnectionListViewModel: ObservableObject {
 
     func presentDeleteConfirmation(connectionID: UUID, path: String) {
         let all = ProtectedPathRegistry().protectedPaths(connectionID: connectionID)
-        let match = ProtectedPathMatcher.match(deletePath: path, against: all)
-        let humanName = match?.humanName ?? (path as NSString).lastPathComponent
-        let reason = match?.reason ?? "This folder was marked protected by a plugin."
-        let requiresTyped = match?.requiresTypedConfirmation ?? true
+        guard let match = ProtectedPathMatcher.match(deletePath: path, against: all) else {
+            // Refuse unmatched paths. The legitimate trigger for this URL
+            // scheme is the File Provider extension reporting a rejected
+            // delete on a registered protected path — if the path isn't in
+            // the registry, the request came from somewhere else (a
+            // browser opening a crafted `moor://` URL, a stale deep link,
+            // etc.), and we shouldn't offer to delete on the user's
+            // behalf. The typed-confirmation gate downstream is a
+            // backstop, not the primary check.
+            MoorLog.app.error(
+                "Refusing delete-request for unregistered path \(path, privacy: .public) on connection \(connectionID.uuidString, privacy: .public)"
+            )
+            return
+        }
         pendingDeleteRequest = DeleteRemoteFolderRequest(
             connectionID: connectionID,
             path: path,
-            humanName: humanName,
-            reason: reason,
-            requiresTypedConfirmation: requiresTyped
+            humanName: match.humanName,
+            reason: match.reason,
+            requiresTypedConfirmation: match.requiresTypedConfirmation
         )
     }
 

@@ -21,6 +21,11 @@ public struct KeychainStore: Sendable {
         guard let data = value.data(using: .utf8) else { throw KeychainError.dataEncodingFailed }
         var query = baseQuery(account: account)
         query[kSecValueData as String] = data
+        // Only set on writes. If we included `kSecAttrAccessible` in the
+        // match query too, items written under a prior access class would
+        // stop matching after an upgrade — users would lose their saved
+        // credentials silently.
+        applyAccessibleAttribute(to: &query)
 
         let status = SecItemAdd(query as CFDictionary, nil)
         switch status {
@@ -29,7 +34,11 @@ public struct KeychainStore: Sendable {
         case errSecDuplicateItem:
             var update = baseQuery(account: account)
             update.removeValue(forKey: kSecAttrAccessGroup as String)
-            let attributes: [String: Any] = [kSecValueData as String: data]
+            var attributes: [String: Any] = [kSecValueData as String: data]
+            // Refresh the access class on update so items written before
+            // this change migrate to the hardened class the first time
+            // the user saves a password/passphrase again.
+            applyAccessibleAttribute(to: &attributes)
             let updateStatus = SecItemUpdate(update as CFDictionary, attributes as CFDictionary)
             guard updateStatus == errSecSuccess else { throw KeychainError.unexpectedStatus(updateStatus) }
         default:
@@ -85,5 +94,18 @@ public struct KeychainStore: Sendable {
             query[kSecUseDataProtectionKeychain as String] = true
         }
         return query
+    }
+
+    // Internal for @testable access — callers that write items (add / update)
+    // use this so `baseQuery` can stay access-class-agnostic for read/delete.
+    internal func applyAccessibleAttribute(to dict: inout [String: Any]) {
+        // File Provider extensions wake up in response to Finder I/O even
+        // while the screen is locked (after first unlock). The default
+        // `WhenUnlocked` class would stall those reads; the extension
+        // would surface an opaque "can't reach server" error.
+        // `AfterFirstUnlock` unblocks post-login background work.
+        // `ThisDeviceOnly` keeps the item off iCloud Keychain sync —
+        // matches the existing `kSecAttrSynchronizable=false`.
+        dict[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
     }
 }

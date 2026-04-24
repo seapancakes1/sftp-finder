@@ -52,6 +52,10 @@ public enum ModrinthClientError: Error {
 public actor ModrinthClient {
     public static let baseURL = URL(string: "https://api.modrinth.com/v2/")!
     public static let defaultUserAgent = "Moor/0.1.0 (seapancakes1@gmail.com)"
+    /// Upper bound on how long a 429 response can stall the scan. Modrinth
+    /// in practice returns 1–10s; anything larger suggests a misbehaving
+    /// mirror or a hostile proxy.
+    static let maxRetryAfterSeconds: Double = 60
 
     private let session: URLSession
     private let userAgent: String
@@ -172,7 +176,11 @@ public actor ModrinthClient {
                 throw ModrinthClientError.invalidResponse
             }
             if http.statusCode == 429, attempt == 0 {
-                let retryAfter = (http.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)) ?? 2.0
+                // Cap Retry-After to 60s so a hostile or misconfigured
+                // server can't pin the scan for hours with `Retry-After:
+                // 86400`. A missing/unparseable header falls back to 2s.
+                let parsed = http.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init) ?? 2.0
+                let retryAfter = max(0, min(parsed, Self.maxRetryAfterSeconds))
                 nextAllowedAt = Date().addingTimeInterval(retryAfter)
                 continue
             }

@@ -8,25 +8,101 @@ public protocol FileDownloading: Sendable {
     func download(_ url: URL) async throws -> URL
 }
 
-/// Default `URLSession`-backed implementation. Honors the host's redirects.
-public struct URLSessionDownloader: FileDownloading {
-    private let session: URLSession
+public enum ModpackDownloadError: Error, LocalizedError, Equatable {
+    case fileTooLarge(url: URL, reportedBytes: Int64, limitBytes: Int64)
 
-    public init(session: URLSession = .shared) {
+    public var errorDescription: String? {
+        switch self {
+        case .fileTooLarge(_, let reportedBytes, let limitBytes):
+            let mb = Double(reportedBytes) / 1_048_576
+            let capMB = Double(limitBytes) / 1_048_576
+            return String(
+                format: "File is %.1f MB, which exceeds Moor's %.0f MB single-mod cap. A legitimate modpack won't ship a file this large; refusing to download.",
+                mb, capMB
+            )
+        }
+    }
+}
+
+/// Default `URLSession`-backed implementation. Honors the host's redirects.
+/// Enforces a per-file size cap via HEAD preflight + post-download sanity
+/// check so a malicious `.mrpack` index can't point at an arbitrarily large
+/// URL and exhaust disk.
+public struct URLSessionDownloader: FileDownloading {
+    /// 500 MB. Individual Modrinth mod files top out around 50-100 MB in
+    /// practice; the cap is 5× a realistic ceiling to avoid false rejects
+    /// on extreme but legitimate cases (large resource packs, shader packs).
+    public static let defaultMaxFileSizeBytes: Int64 = 500 * 1_048_576
+
+    private let session: URLSession
+    private let maxFileSizeBytes: Int64
+
+    public init(
+        session: URLSession = .shared,
+        maxFileSizeBytes: Int64 = URLSessionDownloader.defaultMaxFileSizeBytes
+    ) {
         self.session = session
+        self.maxFileSizeBytes = maxFileSizeBytes
     }
 
     public func download(_ url: URL) async throws -> URL {
+        // HEAD preflight: catch "server says big file" before we pull any
+        // body. Most CDNs (including Modrinth's) support HEAD and return
+        // Content-Length. Servers that reject HEAD (405) or don't set
+        // Content-Length fall through to the post-download size check.
+        try await preflightSize(url: url)
+
         let (tempURL, response) = try await session.download(from: url)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             try? FileManager.default.removeItem(at: tempURL)
             throw URLError(URLError.Code(rawValue: http.statusCode))
+        }
+        // Post-hoc disk-size check — catches servers that lie about
+        // Content-Length or don't expose it at all. Still not perfect
+        // against deliberate disk-fill (the bytes hit disk first), but the
+        // caller's SHA-512 verify immediately rejects a truncated install
+        // even if this didn't fire.
+        let attrs = try FileManager.default.attributesOfItem(atPath: tempURL.path)
+        let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        if fileSize > maxFileSizeBytes {
+            try? FileManager.default.removeItem(at: tempURL)
+            throw ModpackDownloadError.fileTooLarge(
+                url: url,
+                reportedBytes: fileSize,
+                limitBytes: maxFileSizeBytes
+            )
         }
         // Move out of URLSession's temp location (which disappears quickly).
         let stable = FileManager.default.temporaryDirectory
             .appendingPathComponent("moor-download-\(UUID().uuidString)")
         try FileManager.default.moveItem(at: tempURL, to: stable)
         return stable
+    }
+
+    private func preflightSize(url: URL) async throws {
+        var req = URLRequest(url: url)
+        req.httpMethod = "HEAD"
+        // Don't let a slow HEAD stall the pipeline; the post-hoc check is
+        // still there as a fallback if we can't preflight in time.
+        req.timeoutInterval = 15
+        do {
+            let (_, response) = try await session.data(for: req)
+            guard let http = response as? HTTPURLResponse else { return }
+            // `expectedContentLength` returns -1 when the header is absent.
+            let reported = http.expectedContentLength
+            if reported > 0, reported > maxFileSizeBytes {
+                throw ModpackDownloadError.fileTooLarge(
+                    url: url,
+                    reportedBytes: reported,
+                    limitBytes: maxFileSizeBytes
+                )
+            }
+        } catch let error as ModpackDownloadError {
+            throw error
+        } catch {
+            // Any other HEAD failure (405, DNS, timeout) is non-fatal —
+            // the GET path + post-hoc size check still gate the install.
+        }
     }
 }
 

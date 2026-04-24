@@ -1,4 +1,5 @@
 import Foundation
+import MoorCore
 
 /// Parses raw log text (lines separated by `\n`) into structured
 /// `LogLine` records. Handles Paper / Spigot / vanilla / Forge / Fabric
@@ -12,11 +13,9 @@ public enum LogParser {
     /// message body (e.g. `[INFO]: Unknown mod [test]`). Only the
     /// leading `[timestamp] [thread/level]: ` prefix counts as a new
     /// entry.
-    private static let prefixRegex: NSRegularExpression = {
-        let pattern = #"^\[(\d{2}:\d{2}:\d{2})\]\s*\[([^\]]+)\]:\s*(.*)$"#
-        // swiftlint:disable:next force_try — static pattern, compile-time valid
-        return try! NSRegularExpression(pattern: pattern)
-    }()
+    private static let prefixRegex = StaticRegex.compile(
+        #"^\[(\d{2}:\d{2}:\d{2})\]\s*\[([^\]]+)\]:\s*(.*)$"#
+    )
 
     public static func parse(_ text: String) -> [LogLine] {
         var results: [LogLine] = []
