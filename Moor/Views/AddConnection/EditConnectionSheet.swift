@@ -24,10 +24,29 @@ struct EditConnectionSheet: View {
             }
             .padding(.horizontal, 16).padding(.vertical, 12)
             Divider()
-            ConnectionFormView(form: form, saveError: $saveError, onSave: save)
-                .padding(20)
+            ConnectionFormView(
+                form: form,
+                saveError: $saveError,
+                onSave: save,
+                onSetMinecraftFolder: openManualMCFolder
+            )
+            .padding(20)
         }
         .frame(minWidth: 480, minHeight: 420)
+    }
+
+    /// Dismiss this sheet, then open the Manual MC Folder picker on the
+    /// underlying connection. We can't stack sheets reliably here —
+    /// `pendingManualMCFolder` presents at the app level, and SwiftUI
+    /// won't layer two `.sheet(item:)` presentations on the same window.
+    private func openManualMCFolder() {
+        let connection = original
+        dismiss()
+        // Defer the trigger so the dismiss animation runs first; otherwise
+        // the picker fires before the edit sheet has released its slot.
+        DispatchQueue.main.async {
+            list.startManualMCFolder(for: connection)
+        }
     }
 
     private func save() {

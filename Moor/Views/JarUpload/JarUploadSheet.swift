@@ -15,7 +15,9 @@ struct JarUploadSheet: View {
             footer
         }
         .frame(width: 640, height: 600)
-        .onAppear { model.start() }
+        // Note: `model.start()` is kicked off by the VM when the model
+        // is created in `prepareModel(for:connection:)`. Starting here
+        // too would re-invoke it on every view re-render.
     }
 
     private var header: some View {

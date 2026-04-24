@@ -73,20 +73,42 @@ struct ConnectionDetailPluginSections: View {
         cachedDetection?.existingFolders.contains(.plugins) ?? false
     }
 
+    /// `true` when at least one world folder exists — drives Export
+    /// World visibility. Bare vanilla saves go to `world/`; Nether /
+    /// End dims only appear once generated, so the explorer adapts.
+    private var hasAnyWorldFolder: Bool {
+        guard let folders = cachedDetection?.existingFolders else { return false }
+        return folders.contains(.world)
+            || folders.contains(.worldNether)
+            || folders.contains(.worldTheEnd)
+    }
+
     private var minecraftActions: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let snapshot = list.modUpdateSnapshot(for: connection.id),
-               snapshot.updateCount > 0 {
-                updateBanner(snapshot: snapshot)
+        GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                if let snapshot = list.modUpdateSnapshot(for: connection.id),
+                   snapshot.updateCount > 0 {
+                    updateBanner(snapshot: snapshot)
+                }
+                HStack(spacing: 8) {
+                    if hasModsFolder {
+                        modScanControl
+                    }
+                    if hasPluginsFolder {
+                        pluginScanControl
+                    }
+                    configsButton
+                    logsButton
+                    if hasAnyWorldFolder {
+                        worldExportButton
+                    }
+                    Spacer(minLength: 0)
+                }
             }
-            if hasModsFolder {
-                modScanRow
-            }
-            if hasPluginsFolder {
-                pluginScanRow
-            }
-            configsRow
-            logsRow
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } label: {
+            Label("Server Tools", systemImage: "wrench.and.screwdriver.fill")
+                .font(.headline)
         }
     }
 
@@ -140,100 +162,75 @@ struct ConnectionDetailPluginSections: View {
     /// M8 entry point. Shown whenever a Minecraft server is detected —
     /// even bare installs have `server.properties` + `eula.txt` to edit,
     /// so no folder-presence gating.
-    private var configsRow: some View {
-        HStack(spacing: 10) {
+    private var configsButton: some View {
+        Button {
+            list.startConfigEditor(for: connection)
+        } label: {
+            Label("Server Configs", systemImage: "slider.horizontal.3")
+        }
+        .help("Browse server.properties, plugin configs, and mod configs. Typed editors for known keys; raw-text fallback for everything else. Backups before every save.")
+    }
+
+    /// Export World — copies the detected world folders either to a
+    /// server-side `backups/moor-world-<ISO>/` directory or to a local
+    /// zip in `~/Downloads/`. Non-destructive; the active world stays
+    /// in place.
+    private var worldExportButton: some View {
+        Button {
+            list.startWorldExport(for: connection)
+        } label: {
+            Label("Export World", systemImage: "globe.americas.fill")
+        }
+        .help("Back up the world folder(s) to the server's /backups/ directory or download them as a .zip. Non-destructive — the live world is untouched.")
+    }
+
+    /// M9 entry point. Logs are diagnostic (reactive) rather than proactive —
+    /// but common enough to warrant primary-tier placement rather than
+    /// hiding in a menu.
+    private var logsButton: some View {
+        Button {
+            list.startLogsViewer(for: connection)
+        } label: {
+            Label("Server Logs", systemImage: "doc.text.magnifyingglass")
+        }
+        .help("Open the server log (tail of logs/latest.log) + any crash reports. One-shot fetch with a Refresh button — no background polling.")
+    }
+
+    @ViewBuilder
+    private var modScanControl: some View {
+        if let activeScan = list.activeScans[connection.id] {
+            ScanProgressIndicator(
+                model: activeScan,
+                onOpen: { list.startScanMods(for: connection) },
+                onCancel: { list.cancelScanMods(for: connection.id) }
+            )
+        } else {
             Button {
-                list.startConfigEditor(for: connection)
+                list.startScanMods(for: connection)
             } label: {
-                Label("Server Configs", systemImage: "slider.horizontal.3")
+                Label("Scan Mods", systemImage: "magnifyingglass.circle")
             }
-            .help("Browse server.properties, plugin configs, and mod configs. Typed editors for known keys; raw-text fallback for everything else. Backups before every save.")
-            Spacer()
+            .buttonStyle(.borderedProminent)
+            .controlSize(.regular)
+            .help("Stream-hash each jar in the mods folder, identify it via Modrinth + Moor's bundled list, and check for available updates. No jars are saved to your machine.")
         }
     }
 
-    /// M9 entry point. Separate row since logs are diagnostic (reactive)
-    /// rather than proactive — but common enough to warrant primary-tier
-    /// placement rather than hiding in a menu.
-    private var logsRow: some View {
-        HStack(spacing: 10) {
+    @ViewBuilder
+    private var pluginScanControl: some View {
+        if let activeScan = list.activePluginScans[connection.id] {
+            PluginScanProgressIndicator(
+                model: activeScan,
+                onOpen: { list.startScanPlugins(for: connection) },
+                onCancel: { list.cancelScanPlugins(for: connection.id) }
+            )
+        } else {
             Button {
-                list.startLogsViewer(for: connection)
+                list.startScanPlugins(for: connection)
             } label: {
-                Label("Server Logs", systemImage: "doc.text.magnifyingglass")
+                Label("Scan Plugins", systemImage: "puzzlepiece.extension")
             }
-            .help("Open the server log (tail of logs/latest.log) + any crash reports. One-shot fetch with a Refresh button — no background polling.")
-            Spacer()
-        }
-    }
-
-    private var modScanRow: some View {
-        HStack(spacing: 10) {
-            if let activeScan = list.activeScans[connection.id] {
-                ScanProgressIndicator(
-                    model: activeScan,
-                    onOpen: { list.startScanMods(for: connection) },
-                    onCancel: { list.cancelScanMods(for: connection.id) }
-                )
-            } else {
-                Button {
-                    list.startScanMods(for: connection)
-                } label: {
-                    Label("Scan Mods", systemImage: "magnifyingglass.circle")
-                }
-                .help("Stream-hash each jar in the mods folder, identify it via Modrinth + Moor's bundled list, and check for available updates. No jars are saved to your machine.")
-            }
-            Menu {
-                Button {
-                    list.startManualMCFolder(for: connection)
-                } label: {
-                    Label("Set Minecraft folder…", systemImage: "folder.badge.gearshape")
-                }
-            } label: {
-                Image(systemName: "ellipsis.circle")
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help("More Minecraft options")
-            Spacer()
-        }
-    }
-
-    private var pluginScanRow: some View {
-        HStack(spacing: 10) {
-            if let activeScan = list.activePluginScans[connection.id] {
-                PluginScanProgressIndicator(
-                    model: activeScan,
-                    onOpen: { list.startScanPlugins(for: connection) },
-                    onCancel: { list.cancelScanPlugins(for: connection.id) }
-                )
-            } else {
-                Button {
-                    list.startScanPlugins(for: connection)
-                } label: {
-                    Label("Scan Plugins", systemImage: "puzzlepiece.extension")
-                }
-                .help("List the plugins/ folder and let you remove jars. No Modrinth lookup — plugin data there is sparse.")
-            }
-            if !hasModsFolder {
-                // Only show the ellipsis menu on the plugin row when
-                // there's no mods row to carry it.
-                Menu {
-                    Button {
-                        list.startManualMCFolder(for: connection)
-                    } label: {
-                        Label("Set Minecraft folder…", systemImage: "folder.badge.gearshape")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("More Minecraft options")
-            }
-            Spacer()
+            .help("List the plugins/ folder and let you remove jars. No Modrinth lookup — plugin data there is sparse.")
         }
     }
 }

@@ -16,7 +16,9 @@ struct ModpackInstallSheet: View {
             footer
         }
         .frame(width: 640, height: 600)
-        .onAppear { model.start() }
+        // `model.start()` fires from the VM when the model is created
+        // in `prepareModel(for:connection:)`. Re-starting from onAppear
+        // would cancel + restart the plan/install task on re-renders.
     }
 
     // MARK: - Header

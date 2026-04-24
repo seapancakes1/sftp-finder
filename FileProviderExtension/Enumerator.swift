@@ -109,6 +109,7 @@ final class MoorEnumerator: NSObject, NSFileProviderEnumerator {
                 observer.didEnumerate(items)
                 observer.finishEnumerating(upTo: nil)
                 errorTracker.clearIfNeeded(for: parentIdentifier)
+                EnumerationTimestampStore().record(connectionID: serverID)
                 staleness.scheduleRefresh(for: parentIdentifier)
             } catch {
                 let mapped = FileProviderErrorMapper.map(error)

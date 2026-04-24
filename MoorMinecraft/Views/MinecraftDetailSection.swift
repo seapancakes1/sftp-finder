@@ -79,7 +79,13 @@ struct MinecraftDetailSection: View {
 
     private var orderedFolders: [MinecraftDetection.MinecraftFolder] {
         // Render in a stable, user-expected order rather than set iteration order.
-        MinecraftDetection.MinecraftFolder.allCases.filter { detection.existingFolders.contains($0) }
+        // `.config` is intentionally hidden here — the Server Configs editor
+        // (and its in-sheet "Reveal Folder in Finder" affordance) is the single
+        // entry point for anything config-related. `.config` still lives in the
+        // enum because ProtectedPathRegistry + the detector depend on it.
+        MinecraftDetection.MinecraftFolder.allCases
+            .filter { $0 != .config }
+            .filter { detection.existingFolders.contains($0) }
     }
 
     private func reveal(folder: MinecraftDetection.MinecraftFolder) async {

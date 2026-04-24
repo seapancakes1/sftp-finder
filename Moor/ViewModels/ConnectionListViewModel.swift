@@ -39,6 +39,13 @@ final class ConnectionListViewModel: ObservableObject {
     /// Live logs models, keyed by connection. Persist across sheet
     /// dismissal so re-opening keeps the user's search + filter state.
     @Published var activeLogs: [UUID: LogsViewerModel] = [:]
+    /// Set when the user opens Export World. Drives a sheet keyed on
+    /// connectionID; the model is looked up from `activeWorldExports`.
+    @Published var pendingWorldExport: WorldExportRequest?
+    /// Live world-export models, keyed by connection. Persist across
+    /// sheet dismissal so a long-running export survives an accidental
+    /// close.
+    @Published var activeWorldExports: [UUID: WorldExportModel] = [:]
     /// Set when any server-mutating flow wants the user to acknowledge a
     /// restart-advisory before proceeding. Drives the single-sheet flow in
     /// `MoorApp`. The request carries a closure captured in the caller's
@@ -82,6 +89,15 @@ final class ConnectionListViewModel: ObservableObject {
     /// Live Config Explorer models, keyed by connection ID so the sheet
     /// can be dismissed + reopened without losing unsaved edits.
     @Published var activeConfigEditors: [UUID: ConfigExplorerModel] = [:]
+    /// Live Jar Upload models, keyed by connection ID. Must live here
+    /// rather than inline in the sheet closure — SwiftUI re-evaluates
+    /// `.sheet(item:)` closures on ANY parent re-render, so inline
+    /// construction would silently swap in a fresh model mid-flight
+    /// and the upload pipeline would appear to hang forever.
+    @Published var activeJarUploads: [UUID: JarUploadModel] = [:]
+    /// Same story for Modpack installs — inline construction in the
+    /// sheet closure would defeat the in-flight download/install task.
+    @Published var activeModpackInstalls: [UUID: ModpackInstallModel] = [:]
     /// Set when the user clicks "Set Minecraft folder…". Drives
     /// `ManualMCFolderSheet`.
     @Published var pendingManualMCFolder: ManualMCFolderRequest?
@@ -104,6 +120,11 @@ final class ConnectionListViewModel: ObservableObject {
     }
 
     struct LogsRequest: Identifiable, Equatable {
+        let id: UUID = UUID()
+        let connectionID: UUID
+    }
+
+    struct WorldExportRequest: Identifiable, Equatable {
         let id: UUID = UUID()
         let connectionID: UUID
     }
@@ -675,6 +696,64 @@ final class ConnectionListViewModel: ObservableObject {
     /// another app's container (e.g. a launcher's Containers directory)
     /// triggers macOS's "access data from other apps" consent prompt on
     /// every read.
+    /// Constructs the right sheet-facing model for a resolved drop
+    /// action and stores it on the VM keyed by connection ID. The
+    /// `.sheet(item: $list.pendingDropAction)` closure in MoorApp
+    /// looks up the model from this dict rather than building it
+    /// inline — critical for preventing SwiftUI re-renders from
+    /// silently discarding an in-flight upload/install task.
+    private func prepareModel(for action: ConnectionDropAction, connection: ServerConnection) {
+        switch action.kind {
+        case .installModpack(let fileURL, let connectionID):
+            // Cancel any pre-existing install for this connection — two rapid
+            // drops can otherwise orphan the first model's task (still running,
+            // no VM reference, eventually writes to a server the user already
+            // walked away from).
+            activeModpackInstalls[connectionID]?.cancelActive()
+            let model = ModpackInstallModel(
+                connection: connection,
+                mrpackURL: fileURL,
+                vault: vault,
+                knownHosts: knownHosts,
+                domains: domains,
+                advisoryRequester: { [weak self] request, onProceed in
+                    self?.requestAdvisory(request, onProceed: onProceed)
+                }
+            )
+            activeModpackInstalls[connectionID] = model
+            model.start()
+        case .uploadJars(let sourceURLs, let target, let connectionID):
+            activeJarUploads[connectionID]?.cancelActive()
+            let model = JarUploadModel(
+                connection: connection,
+                sourceURLs: sourceURLs,
+                target: target,
+                vault: vault,
+                knownHosts: knownHosts,
+                domains: domains,
+                advisoryRequester: { [weak self] request, onProceed in
+                    self?.requestAdvisory(request, onProceed: onProceed)
+                }
+            )
+            activeJarUploads[connectionID] = model
+            model.start()
+        }
+    }
+
+    /// Tears down the sheet-facing model when the drop sheet dismisses.
+    /// Cancels any in-flight task + drops the reference so the model
+    /// deallocates cleanly.
+    func clearDropModel(for action: ConnectionDropAction) {
+        switch action.kind {
+        case .installModpack(_, let connectionID):
+            activeModpackInstalls[connectionID]?.cancelActive()
+            activeModpackInstalls[connectionID] = nil
+        case .uploadJars(_, _, let connectionID):
+            activeJarUploads[connectionID]?.cancelActive()
+            activeJarUploads[connectionID] = nil
+        }
+    }
+
     func handleDrop(_ fileURLs: [URL], onto connection: ServerConnection) {
         guard !fileURLs.isEmpty else { return }
         Task.detached { [weak self] in
@@ -688,6 +767,12 @@ final class ConnectionListViewModel: ObservableObject {
                 for handler in MoorPluginRegistry.shared.connectionDropHandlers() {
                     guard handler.canHandle(fileURLs: sandboxed) else { continue }
                     if let action = handler.resolve(fileURLs: sandboxed, connection: connection) {
+                        // Pre-build the sheet's model + store it on the VM
+                        // so the `.sheet(item:)` closure in MoorApp can
+                        // look it up by connectionID. Inline construction
+                        // would let SwiftUI re-render the closure and
+                        // silently swap in a blank model mid-upload.
+                        self.prepareModel(for: action, connection: connection)
                         self.pendingDropAction = action
                         return
                     }
@@ -962,6 +1047,38 @@ final class ConnectionListViewModel: ObservableObject {
         activeLogs[connectionID] = nil
         if pendingLogs?.connectionID == connectionID {
             pendingLogs = nil
+        }
+    }
+
+    // MARK: - World Export
+
+    /// Opens the Export World sheet. Model persists across sheet
+    /// dismissal so a long-running download/upload survives an
+    /// accidental close — the user can re-open via the same button and
+    /// see progress still ticking.
+    func startWorldExport(for connection: ServerConnection) {
+        guard let detection = PluginStateStore().read(
+            MinecraftDetection.self,
+            pluginID: MoorMinecraftPlugin.pluginID,
+            connectionID: connection.id
+        ) else { return }
+        if activeWorldExports[connection.id] == nil {
+            let model = WorldExportModel(
+                connection: connection,
+                detection: detection,
+                vault: vault,
+                knownHosts: knownHosts
+            )
+            activeWorldExports[connection.id] = model
+        }
+        pendingWorldExport = WorldExportRequest(connectionID: connection.id)
+    }
+
+    func cancelWorldExport(for connectionID: UUID) {
+        activeWorldExports[connectionID]?.cancelActive()
+        activeWorldExports[connectionID] = nil
+        if pendingWorldExport?.connectionID == connectionID {
+            pendingWorldExport = nil
         }
     }
 

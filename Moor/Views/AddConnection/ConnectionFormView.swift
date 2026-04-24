@@ -6,6 +6,10 @@ struct ConnectionFormView: View {
     @ObservedObject var form: ConnectionFormModel
     @Binding var saveError: String?
     let onSave: () -> Void
+    /// Only populated in the Edit flow — there's no `ServerConnection` yet
+    /// in the Add flow, so the "Set Minecraft folder…" section hides
+    /// itself when this is `nil`.
+    var onSetMinecraftFolder: (() -> Void)? = nil
 
     @State private var keyImporter = false
     @FocusState private var focusedField: Field?
@@ -115,6 +119,25 @@ struct ConnectionFormView: View {
                     Text(msg).font(.caption).foregroundStyle(.red)
                 } else {
                     EmptyView()
+                }
+            }
+
+            if let onSetMinecraftFolder {
+                Section("Minecraft") {
+                    Button {
+                        onSetMinecraftFolder()
+                    } label: {
+                        HStack {
+                            Label("Set Minecraft folder…", systemImage: "folder.badge.gearshape")
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Override the auto-detected Minecraft server path. Use this when auto-detection can't find your server — e.g. it sits several folders deep or in a non-standard location.")
                 }
             }
 

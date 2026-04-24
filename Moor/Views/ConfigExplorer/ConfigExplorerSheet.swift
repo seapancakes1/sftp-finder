@@ -39,8 +39,46 @@ struct ConfigExplorerSheet: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
+            Button {
+                Task { await revealConfigFolder() }
+            } label: {
+                Label("Reveal Folder in Finder", systemImage: "folder")
+            }
+            .controlSize(.small)
+            .help("Open the server's config/ folder in Finder.")
         }
         .padding(16)
+    }
+
+    /// Highlights the server's `config/` folder in Finder. Mirrors the
+    /// pattern used by `MinecraftDetailSection.reveal(folder:)` — App
+    /// Sandbox forces `activateFileViewerSelecting` (select in parent)
+    /// rather than actually opening the folder.
+    @MainActor
+    private func revealConfigFolder() async {
+        let detection = PluginStateStore().read(
+            MinecraftDetection.self,
+            pluginID: MoorMinecraftPlugin.pluginID,
+            connectionID: model.connection.id
+        )
+        guard let detection else { return }
+        let configPath = joinPath("config", under: detection.rootPath)
+        do {
+            guard let url = try await DomainManager().userVisibleURL(
+                connectionID: model.connection.id,
+                path: configPath
+            ) else { return }
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } catch {
+            // Best-effort — if the file provider can't resolve a URL,
+            // swallow silently (user can still fall back to the editor).
+        }
+    }
+
+    private func joinPath(_ name: String, under root: String) -> String {
+        let trimmed = root.hasSuffix("/") ? String(root.dropLast()) : root
+        if trimmed.isEmpty { return "/\(name)" }
+        return "\(trimmed)/\(name)"
     }
 
     private var titleString: String {

@@ -224,7 +224,11 @@ struct ScanModsSheet: View {
                                 if newValue { model.rows[idx].shouldRemove = false }
                             }
                         ),
-                        supportsUpdate: true
+                        supportsUpdate: true,
+                        isClientOnlyOverridden: row.isClientOnlyOverridden,
+                        onToggleClientOnlyOverride: {
+                            model.toggleClientOnlyOverride(rowID: row.id)
+                        }
                     )
                 }
             }

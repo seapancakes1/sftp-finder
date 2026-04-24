@@ -105,6 +105,16 @@ struct MoorApp: App {
                         )
                     }
                 }
+                .sheet(item: $list.pendingWorldExport) { request in
+                    if let model = list.activeWorldExports[request.connectionID] {
+                        WorldExportSheet(
+                            model: model,
+                            onDismiss: {
+                                list.cancelWorldExport(for: request.connectionID)
+                            }
+                        )
+                    }
+                }
                 .sheet(item: $list.pendingManualMCFolder) { request in
                     if let connection = list.connections.first(where: { $0.id == request.connectionID }) {
                         ManualMCFolderSheet(
@@ -152,44 +162,31 @@ struct MoorApp: App {
 
     /// Closed-universe switch on every `ConnectionDropAction.Kind` — maps each
     /// plugin-returned drop action to the specific sheet that handles it.
+    /// Models are looked up from the VM's active-drop dicts (prepared in
+    /// `handleDrop` / `prepareModel`) rather than constructed inline —
+    /// SwiftUI re-evaluates this closure on parent re-renders and a fresh
+    /// model each time would discard the in-flight task silently.
     @ViewBuilder
     private func dropActionSheet(for action: ConnectionDropAction) -> some View {
         switch action.kind {
         case .installModpack(let fileURL, let connectionID):
-            if let connection = list.connections.first(where: { $0.id == connectionID }) {
+            if let model = list.activeModpackInstalls[connectionID] {
                 ModpackInstallSheet(
-                    model: ModpackInstallModel(
-                        connection: connection,
-                        mrpackURL: fileURL,
-                        vault: list.vault,
-                        knownHosts: list.knownHosts,
-                        domains: list.domains,
-                        advisoryRequester: { request, onProceed in
-                            list.requestAdvisory(request, onProceed: onProceed)
-                        }
-                    ),
+                    model: model,
                     onDismiss: {
+                        list.clearDropModel(for: action)
                         list.pendingDropAction = nil
                         ConnectionListViewModel.cleanupSandboxCopies([fileURL])
                     }
                 )
                 .moorAdvisorySheet(list: list)
             }
-        case .uploadJars(let sourceURLs, let target, let connectionID):
-            if let connection = list.connections.first(where: { $0.id == connectionID }) {
+        case .uploadJars(let sourceURLs, _, let connectionID):
+            if let model = list.activeJarUploads[connectionID] {
                 JarUploadSheet(
-                    model: JarUploadModel(
-                        connection: connection,
-                        sourceURLs: sourceURLs,
-                        target: target,
-                        vault: list.vault,
-                        knownHosts: list.knownHosts,
-                        domains: list.domains,
-                        advisoryRequester: { request, onProceed in
-                            list.requestAdvisory(request, onProceed: onProceed)
-                        }
-                    ),
+                    model: model,
                     onDismiss: {
+                        list.clearDropModel(for: action)
                         list.pendingDropAction = nil
                         ConnectionListViewModel.cleanupSandboxCopies(sourceURLs)
                     }
@@ -244,9 +241,40 @@ struct MoorApp: App {
                 list.presentDeleteConfirmation(connectionID: serverID, path: path)
             }
 
+        case "last-refresh":
+            let idValue = components.queryItems?.first(where: { $0.name == "id" })?.value
+            let serverID = idValue.flatMap(UUID.init(uuidString:))
+            Task { @MainActor in
+                if let serverID { list.pendingSelection = serverID }
+                Self.presentLastRefreshAlert(connectionID: serverID, list: list)
+            }
+
         default:
             break
         }
+    }
+
+    @MainActor
+    private static func presentLastRefreshAlert(connectionID: UUID?, list: ConnectionListViewModel) {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        let nickname = connectionID.flatMap { id in
+            list.connections.first(where: { $0.id == id })?.nickname
+        }
+        alert.messageText = nickname.map { "Last refresh — \($0)" } ?? "Last refresh"
+        alert.addButton(withTitle: "OK")
+
+        guard let serverID = connectionID,
+              let lastAt = EnumerationTimestampStore().lastEnumerated(connectionID: serverID) else {
+            alert.informativeText = "This connection has not been browsed in Finder yet."
+            alert.runModal()
+            return
+        }
+
+        let absolute = lastAt.formatted(date: .abbreviated, time: .standard)
+        let relative = RelativeDateTimeFormatter().localizedString(for: lastAt, relativeTo: Date())
+        alert.informativeText = "Refreshed \(absolute)\n(\(relative))"
+        alert.runModal()
     }
 }
 
