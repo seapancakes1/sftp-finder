@@ -2,7 +2,15 @@
 
 Moor is a native macOS app that makes SFTP and FTP servers appear as folders in Finder — the way iCloud Drive does. Add a server once and drag files to it from anywhere on your Mac.
 
-**Status:** v1.0.0 — release candidate. Feature-complete through M6 (Polish + RestartAdvisory) with M7 plugin-parity work in progress on `master`. Ready for signed + notarized Developer ID distribution via `scripts/release.sh`.
+**Status:** v1.0.0 — released. Feature-complete through M6 (Polish + RestartAdvisory) with M7 plugin-parity work in progress on `master`. Developer ID–signed, notarized, and distributed via a [Homebrew tap](https://github.com/seapancakes1/homebrew-moor) plus direct DMG download on [GitHub Releases](https://github.com/seapancakes1/sftp-finder/releases).
+
+## Install
+
+```sh
+brew install --cask seapancakes1/moor/moor
+```
+
+Or download [Moor-1.0.0.dmg](https://github.com/seapancakes1/sftp-finder/releases/latest) directly, drag `Moor.app` into `/Applications`, and launch. macOS 14.0 Sonoma or newer. Updates land automatically via [Sparkle](https://sparkle-project.org) after the first launch.
 
 ## What it does
 
