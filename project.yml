@@ -71,7 +71,7 @@ targets:
         # automatically). SUFeedURL points at the GitHub-hosted appcast in
         # the repo root; the release.sh script appends a signed entry each
         # time you cut a new version.
-        SUFeedURL: https://raw.githubusercontent.com/michaelboyd0407-hash/sftp-finder/master/appcast.xml
+        SUFeedURL: https://raw.githubusercontent.com/seapancakes1/sftp-finder/master/appcast.xml
         SUPublicEDKey: cvB+gSPJvtit2PVHEAK2Svv+IqQWuH/8TX72Zf4+qRw=
         # Sparkle 2 sandbox requirement: hands off installation to a short-
         # lived XPC service. Required for any sandboxed app; Sparkle refuses

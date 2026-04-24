@@ -175,10 +175,9 @@ cat <<APPCAST
                 <!-- TODO: release notes for $VERSION -->
             ]]></description>
             <enclosure
-                url="https://github.com/michaelboyd0407-hash/sftp-finder/releases/download/v$VERSION/Moor-$VERSION.dmg"
+                url="https://github.com/seapancakes1/sftp-finder/releases/download/v$VERSION/Moor-$VERSION.dmg"
                 sparkle:version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Moor/Info.plist)"
                 sparkle:shortVersionString="$VERSION"
-                length="$DMG_LENGTH"
                 type="application/octet-stream"
                 $SIGNATURE_LINE />
         </item>

@@ -2,7 +2,7 @@
 <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
     <channel>
         <title>Moor Updates</title>
-        <link>https://raw.githubusercontent.com/michaelboyd0407-hash/sftp-finder/master/appcast.xml</link>
+        <link>https://raw.githubusercontent.com/seapancakes1/sftp-finder/master/appcast.xml</link>
         <description>Most recent Moor releases.</description>
         <language>en</language>
         <!--
@@ -29,7 +29,7 @@
                     <ul><li>SFTP + FTP in Finder via File Provider.</li></ul>
                 ]]></description>
                 <enclosure
-                    url="https://github.com/michaelboyd0407-hash/sftp-finder/releases/download/v1.0.0/Moor-1.0.0.dmg"
+                    url="https://github.com/seapancakes1/sftp-finder/releases/download/v1.0.0/Moor-1.0.0.dmg"
                     sparkle:version="1"
                     sparkle:shortVersionString="1.0.0"
                     length="XXXXXXX"
@@ -37,5 +37,26 @@
                     sparkle:edSignature="PASTE_SIGNATURE_FROM_sign_update_HERE" />
             </item>
         -->
+        <item>
+            <title>Version 1.0.0</title>
+            <pubDate>Fri, 24 Apr 2026 16:18:30 +0000</pubDate>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description><![CDATA[
+                <h2>Initial public release.</h2>
+                <ul>
+                  <li>SFTP and FTP/FTPS servers appear as folders in Finder via the File Provider framework.</li>
+                  <li>Trust-on-first-use host-key verification; credentials live in Keychain only.</li>
+                  <li>Optional Minecraft plugin: auto-detect server folders, scan mods for client-only conflicts, install Modrinth modpacks with backup rotation.</li>
+                  <li>Menu-bar extra, onboarding, and standard macOS notifications.</li>
+                  <li>Sparkle auto-update for every release after this one.</li>
+                </ul>
+            ]]></description>
+            <enclosure
+                url="https://github.com/seapancakes1/sftp-finder/releases/download/v1.0.0/Moor-1.0.0.dmg"
+                sparkle:version="1"
+                sparkle:shortVersionString="1.0.0"
+                type="application/octet-stream"
+                sparkle:edSignature="xX5NZoEgHGvNdjjtgG4DiOjU8cUz74DtpMzAiQ9pwQ0YGOQzBTlyLTOheyrH1qk8SkKnFZcJzKUSGUdRGoHuAg==" length="11711588" />
+        </item>
     </channel>
 </rss>
