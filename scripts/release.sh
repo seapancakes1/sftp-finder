@@ -86,13 +86,15 @@ xcodebuild \
     -configuration Release \
     -archivePath "$ARCHIVE_PATH" \
     -destination 'generic/platform=macOS' \
+    -allowProvisioningUpdates \
     archive
 
 echo "→ Exporting Developer ID–signed .app"
 xcodebuild -exportArchive \
     -archivePath "$ARCHIVE_PATH" \
     -exportPath "$EXPORT_PATH" \
-    -exportOptionsPlist ExportOptions.plist
+    -exportOptionsPlist ExportOptions.plist \
+    -allowProvisioningUpdates
 
 echo "→ Submitting to Apple notary service (this takes 1–5 minutes)"
 xcrun notarytool submit "$APP_PATH" \
