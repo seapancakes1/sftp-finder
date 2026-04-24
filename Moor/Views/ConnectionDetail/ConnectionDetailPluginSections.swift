@@ -147,6 +147,7 @@ struct ConnectionDetailPluginSections: View {
             }
             .buttonStyle(.plain)
             .help("Dismiss until the next daily update check")
+            .accessibilityLabel("Dismiss update notice")
         }
         .padding(10)
         .background(

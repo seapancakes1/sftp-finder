@@ -8,6 +8,7 @@ struct MoorApp: App {
     @StateObject private var list = ConnectionListViewModel()
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @AppStorage("moor.hasSeenOnboarding") private var hasSeenOnboarding: Bool = false
+    @Environment(\.openWindow) private var openWindow
 
     init() {
         // Activation policy is applied in AppDelegate.applicationDidFinishLaunching
@@ -143,6 +144,9 @@ struct MoorApp: App {
         }
         .windowResizability(.contentMinSize)
         .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("About Moor") { openWindow(id: "about") }
+            }
             CommandGroup(replacing: .newItem) {
                 Button("New Connection") { list.addConnectionRequested = true }
                     .keyboardShortcut("n", modifiers: .command)
@@ -151,6 +155,12 @@ struct MoorApp: App {
                 Button("Show Welcome Guide") { list.showOnboarding = true }
             }
         }
+
+        Window("About Moor", id: "about") {
+            AboutView()
+        }
+        .windowResizability(.contentSize)
+        .windowStyle(.hiddenTitleBar)
 
         Settings {
             SettingsView()

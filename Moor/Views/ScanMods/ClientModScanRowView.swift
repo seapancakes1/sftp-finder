@@ -88,6 +88,7 @@ struct ClientModScanRowView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(isChecked ? "Uncheck \(filename)" : "Remove \(filename)")
             if supportsUpdate {
                 if availableUpdateVersion != nil {
                     Button(action: {
@@ -111,6 +112,7 @@ struct ClientModScanRowView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(isUpdateChecked ? "Cancel update for \(filename)" : "Update \(filename)")
                 } else {
                     Color.clear.frame(width: 18, height: 18)
                 }
@@ -196,6 +198,9 @@ struct ClientModScanRowView: View {
             .help(isClientOnlyOverridden
                   ? "You marked this jar as server-safe. Click to revert."
                   : "Click to mark this jar as acceptable on this server.")
+            .accessibilityLabel(isClientOnlyOverridden
+                                ? "Revert server-safe override for \(filename)"
+                                : "Override client-only flag for \(filename)")
             .popover(isPresented: $showOverridePopover, arrowEdge: .bottom) {
                 overridePopoverContent
             }

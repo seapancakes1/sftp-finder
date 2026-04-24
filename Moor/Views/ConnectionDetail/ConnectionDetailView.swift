@@ -31,6 +31,7 @@ struct ConnectionDetailView: View {
                         .buttonStyle(.borderless)
                         .controlSize(.small)
                         .help("Copy URL")
+                        .accessibilityLabel(didCopy ? "Copied" : "Copy URL")
                     }
                     (Text("Authentication: ") + Text(authMethodLabel).italic())
                         .font(.callout.monospaced())

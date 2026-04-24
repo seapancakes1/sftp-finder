@@ -2,7 +2,7 @@
 
 Moor is a native macOS app that makes SFTP and FTP servers appear as folders in Finder — the way iCloud Drive does. Add a server once and drag files to it from anywhere on your Mac.
 
-**Status:** Phase 5 (Hardening) — end of the implementation plan in `PROJECT_PROMPT.md`. All five phases complete; the app is feature-complete for v1 and ready for distribution work (notarization, code signing certificate, App Store / direct distribution decisions).
+**Status:** v1.0.0 — release candidate. Feature-complete through M6 (Polish + RestartAdvisory) with M7 plugin-parity work in progress on `master`. Ready for signed + notarized Developer ID distribution via `scripts/release.sh`.
 
 ## What it does
 
@@ -74,20 +74,7 @@ xcodebuild -project Moor.xcodeproj -scheme Moor \
   -destination 'platform=macOS,arch=arm64' test
 ```
 
-Current coverage (45 tests in `MoorCoreTests`):
-
-| Suite | Tests | What it exercises |
-|---|---|---|
-| `ConnectionStoreTests` | 4 | Keychain-backed connection persistence, cross-instance reads |
-| `CredentialVaultTests` | 4 | Password + passphrase round-trips per connection UUID |
-| `ItemLocationTests` | 8 | File Provider identifier scheme (moorRoot / serverRoot / file) |
-| `KeychainStoreTests` | 4 | Security-framework wrapper |
-| `KnownHostStoreTests` | 5 | Host-key trust persistence + forget |
-| `NotificationPreferencesTests` | 2 | Per-event toggle persistence |
-| `PersistentConnectionManagerTests` | 2 | Actor-based add/update/remove + persistence |
-| `RemotePathTests` | 5 | Path ↔ identifier helpers |
-| `RetryTests` | 5 | Exponential backoff, permanent vs transient error classification |
-| `URLParserTests` | 6 | `sftp://user@host:port/path` + defaults |
+Current coverage: **108 tests in `MoorCoreTests` + 334 tests in `MoorMinecraftTests`** covering Keychain-backed persistence, File Provider identifier scheme, host-key trust, exponential-backoff retry, URL parsing, path sanitization, Minecraft detection/classification, Modrinth client, modpack install, restart advisory, backup rotation, and more. Run with `xcodebuild … test` (see below).
 
 ## Configuration
 
@@ -100,38 +87,34 @@ Current coverage (45 tests in `MoorCoreTests`):
 
 ## Distribution / notarization
 
-Not automated yet. Manual steps for a signed, notarized DMG:
+Automated via `scripts/release.sh` — one command takes the repo from source to a stapled, notarized DMG.
 
-1. In Apple Developer → Certificates, create a **Developer ID Application** certificate (not App Store; not Development).
-2. Download + install it into your login Keychain.
-3. In `project.yml`, under `settings.base`, change `CODE_SIGN_STYLE` to `Manual` and add:
-   ```yaml
-   CODE_SIGN_IDENTITY: Developer ID Application: Your Name (3VB6MP29FK)
-   PROVISIONING_PROFILE_SPECIFIER: <name of your Developer ID profile>
-   ```
-4. Build an archive:
+**One-time setup per machine:**
+
+1. From Apple Developer → Certificates, create a **Developer ID Application** certificate for team `3VB6MP29FK` and install it into your login Keychain.
+2. Generate an app-specific password at <https://appleid.apple.com> and store it in Keychain:
    ```sh
-   xcodegen generate
-   xcodebuild -project Moor.xcodeproj -scheme Moor -configuration Release \
-     -archivePath build/Moor.xcarchive archive
-   ```
-5. Export the app from the archive:
-   ```sh
-   xcodebuild -exportArchive -archivePath build/Moor.xcarchive \
-     -exportPath build/export -exportOptionsPlist ExportOptions.plist
-   ```
-   where `ExportOptions.plist` sets `method = developer-id`.
-6. Notarize:
-   ```sh
-   xcrun notarytool submit build/export/Moor.app \
+   xcrun notarytool store-credentials moor-notary \
      --apple-id you@example.com --team-id 3VB6MP29FK \
-     --password "<app-specific password>" --wait
-   xcrun stapler staple build/export/Moor.app
+     --password <app-specific-password>
    ```
-7. Package the stapled `.app` into a DMG (`hdiutil create`) and distribute.
+3. Export the env vars the script expects:
+   ```sh
+   export MOOR_APPLE_ID=you@example.com
+   export MOOR_NOTARY_KEYCHAIN_PROFILE=moor-notary
+   ```
 
-**Before shipping**, also obtain from Apple:
-- File Provider production entitlement (`com.apple.developer.file-provider-testing-mode = NO` is already our default; the production capability is enabled per-team by Apple on request).
+**Release cut:**
+
+```sh
+./scripts/release.sh 1.0.0
+# → build/Moor-1.0.0.dmg (notarized, stapled, Gatekeeper-green)
+```
+
+The script runs `xcodegen generate` → `xcodebuild archive` → `xcodebuild -exportArchive` (with [`ExportOptions.plist`](ExportOptions.plist), `method=developer-id`, `signingStyle=automatic`) → `notarytool submit --wait` → `stapler staple` → `hdiutil create`. Signing uses `CODE_SIGN_STYLE: Automatic` from [`project.yml`](project.yml); flip it to `Manual` and add `CODE_SIGN_IDENTITY` + `PROVISIONING_PROFILE_SPECIFIER` if auto-signing can't pick the right cert.
+
+**Before shipping to real users**, also obtain from Apple:
+- File Provider production entitlement (`com.apple.developer.file-provider-testing-mode = NO` is already the default; the production capability is enabled per-team by Apple on request).
 - Automatic or manual provisioning profiles for the app + extension targets.
 
 ## Known limitations
@@ -144,4 +127,4 @@ Not automated yet. Manual steps for a signed, notarized DMG:
 
 ## License
 
-TBD.
+MIT — see [`LICENSE`](LICENSE).

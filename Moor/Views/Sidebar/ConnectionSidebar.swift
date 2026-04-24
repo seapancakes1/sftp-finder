@@ -119,6 +119,7 @@ private struct SidebarAddButton: View {
             onRelease: { withAnimation(.easeOut(duration: 0.12)) { isPressed = false } }
         )
         .help("Add Connection (⌘N)")
+        .accessibilityLabel("Add Connection")
     }
 }
 
@@ -200,6 +201,7 @@ private struct ConnectionRow: View {
             .padding(.vertical, 1)
             .background(Capsule().fill(Color.blue))
             .help("\(count) mod update\(count == 1 ? "" : "s") available from Modrinth")
+            .accessibilityLabel("\(count) mod update\(count == 1 ? "" : "s") available")
     }
 
     @MainActor
