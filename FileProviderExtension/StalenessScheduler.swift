@@ -11,51 +11,83 @@ import MoorCore
 /// enumeration of the same container cancels any pending signal and schedules
 /// a fresh one.
 ///
-/// TTL is intentionally short so external edits (files added or changed on
-/// the server outside Moor) surface on the next folder-open in Finder. The
-/// cost is one SFTP `listDirectory` per folder view after any idle window —
-/// cheap on a pooled connection, and the debounce above prevents loops while
-/// the user is actively navigating.
+/// The TTL adapts per-container based on whether anything changed between
+/// consecutive listings. Callers pass a `fingerprint` (a hash of the listing
+/// contents). When the next listing's fingerprint matches the prior one, the
+/// TTL doubles (up to `maxTTL`); when it differs, the TTL resets to `baseTTL`.
+/// The effect: folders with churn re-check at ~2s; idle folders back off to
+/// ~15s so an open-but-untouched window doesn't pound the server.
 final class StalenessScheduler: @unchecked Sendable {
-    private let domain: NSFileProviderDomain
-    private let ttl: Duration
-    private let pending = OSAllocatedUnfairLock<[NSFileProviderItemIdentifier: Task<Void, Never>]>(initialState: [:])
-
-    init(domain: NSFileProviderDomain, ttl: Duration = .seconds(2)) {
-        self.domain = domain
-        self.ttl = ttl
+    private struct Entry {
+        let task: Task<Void, Never>
+        let fingerprint: Int?
+        let ttl: Duration
     }
 
-    func scheduleRefresh(for identifier: NSFileProviderItemIdentifier) {
-        let ttl = self.ttl
-        let domain = self.domain
-        let newTask = Task {
-            do {
-                try await Task.sleep(for: ttl)
-            } catch {
-                return
-            }
-            guard let manager = NSFileProviderManager(for: domain) else { return }
-            MoorLog.fileProvider.info("stale-signal: fire signalEnumerator(\(identifier.rawValue, privacy: .public))")
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                manager.signalEnumerator(for: identifier) { _ in cont.resume() }
-            }
-        }
+    private let domain: NSFileProviderDomain
+    private let baseTTL: Duration
+    private let maxTTL: Duration
+    private let pending = OSAllocatedUnfairLock<[NSFileProviderItemIdentifier: Entry]>(initialState: [:])
 
-        let previous = pending.withLock { map -> Task<Void, Never>? in
-            let prev = map[identifier]
-            map[identifier] = newTask
-            return prev
+    init(
+        domain: NSFileProviderDomain,
+        baseTTL: Duration = .seconds(2),
+        maxTTL: Duration = .seconds(15)
+    ) {
+        self.domain = domain
+        self.baseTTL = baseTTL
+        self.maxTTL = maxTTL
+    }
+
+    func scheduleRefresh(for identifier: NSFileProviderItemIdentifier, fingerprint: Int? = nil) {
+        let domain = self.domain
+        let baseTTL = self.baseTTL
+        let maxTTL = self.maxTTL
+
+        let previousTask = pending.withLock { map -> Task<Void, Never>? in
+            let prior = map[identifier]
+            let nextTTL: Duration = {
+                if let prior, let fp = fingerprint, prior.fingerprint == fp {
+                    return Self.doubled(prior.ttl, cap: maxTTL)
+                }
+                return baseTTL
+            }()
+
+            let newTask = Task {
+                do {
+                    try await Task.sleep(for: nextTTL)
+                } catch {
+                    return
+                }
+                guard let manager = NSFileProviderManager(for: domain) else { return }
+                MoorLog.fileProvider.info("stale-signal: fire signalEnumerator(\(identifier.rawValue, privacy: .public)) ttl=\(Self.describe(nextTTL), privacy: .public)")
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    manager.signalEnumerator(for: identifier) { _ in cont.resume() }
+                }
+            }
+
+            map[identifier] = Entry(task: newTask, fingerprint: fingerprint, ttl: nextTTL)
+            return prior?.task
         }
-        previous?.cancel()
+        previousTask?.cancel()
     }
 
     func cancelAll() {
         let tasks = pending.withLock { map -> [Task<Void, Never>] in
-            let values = Array(map.values)
+            let values = map.values.map(\.task)
             map.removeAll()
             return values
         }
         for task in tasks { task.cancel() }
+    }
+
+    private static func doubled(_ current: Duration, cap: Duration) -> Duration {
+        let next = current * 2
+        return next > cap ? cap : next
+    }
+
+    private static func describe(_ duration: Duration) -> String {
+        let seconds = Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
+        return String(format: "%.1fs", seconds)
     }
 }

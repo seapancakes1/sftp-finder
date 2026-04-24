@@ -110,7 +110,7 @@ final class MoorEnumerator: NSObject, NSFileProviderEnumerator {
                 observer.finishEnumerating(upTo: nil)
                 errorTracker.clearIfNeeded(for: parentIdentifier)
                 EnumerationTimestampStore().record(connectionID: serverID)
-                staleness.scheduleRefresh(for: parentIdentifier)
+                staleness.scheduleRefresh(for: parentIdentifier, fingerprint: Self.fingerprint(of: entries))
             } catch {
                 let mapped = FileProviderErrorMapper.map(error)
                 MoorLog.fileProvider.error("enumerateItems FAILED location=\(String(describing: container), privacy: .public) raw=\(String(reflecting: error), privacy: .public) mapped=\(mapped.domain, privacy: .public)/\(mapped.code, privacy: .public)")
@@ -136,5 +136,21 @@ final class MoorEnumerator: NSObject, NSFileProviderEnumerator {
         // refresh still works via NSFileProviderManager.signalEnumerator,
         // which triggers a fresh enumerateItems regardless of anchor state.
         completionHandler(nil)
+    }
+
+    /// Order-independent hash of a listing used by `StalenessScheduler` to
+    /// decide whether to back off. Two listings hash equal iff every entry
+    /// has the same name, size, mtime, and directory bit — the fields Finder
+    /// surfaces and that users would consider "unchanged".
+    private static func fingerprint(of entries: [RemoteFile]) -> Int {
+        var hasher = Hasher()
+        let sorted = entries.sorted { $0.name < $1.name }
+        for entry in sorted {
+            hasher.combine(entry.name)
+            hasher.combine(entry.size)
+            hasher.combine(entry.modifiedAt)
+            hasher.combine(entry.isDirectory)
+        }
+        return hasher.finalize()
     }
 }
