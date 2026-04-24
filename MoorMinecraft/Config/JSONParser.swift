@@ -37,7 +37,7 @@ public enum JSONParser {
                 format: .unknown,
                 entries: [],
                 rawText: text,
-                parseWarnings: ["JSON parse failed — rendering as raw text"]
+                parseWarnings: ["Moor couldn't parse this JSON file. Showing it as raw text."]
             )
         }
         let entries = flatten(value: root, keyPath: [])

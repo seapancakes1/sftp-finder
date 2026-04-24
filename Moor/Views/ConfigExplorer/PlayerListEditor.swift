@@ -129,7 +129,7 @@ struct PlayerListEditor: View {
                     .font(.caption)
                     .foregroundStyle(.red)
             } else {
-                Text("Moor looks up the UUID via Mojang — you don't need to remember it.")
+                Text("Moor looks up the UUID from Mojang, so you don't need to remember it.")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }

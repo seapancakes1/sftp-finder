@@ -104,7 +104,7 @@ struct JarUploadSheet: View {
     private var footerCopy: String {
         switch model.target {
         case .mods:
-            return "Uploads go to the server's mods folder. Client-only jars are skipped by default — turn them on to upload anyway."
+            return "Uploads go to the server's mods folder. Client-only jars are skipped by default. Switch one on if you want to upload it anyway."
         case .plugins:
             return "Uploads go to the server's plugins folder. Plugins always run on the server, so everything is selected by default."
         }

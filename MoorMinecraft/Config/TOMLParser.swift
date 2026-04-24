@@ -42,7 +42,7 @@ public enum TOMLParser {
                     format: .unknown,
                     entries: [],
                     rawText: text,
-                    parseWarnings: ["TOML contains unsupported syntax (multi-line strings, arrays of tables, datetimes) — rendering as raw text"]
+                    parseWarnings: ["This TOML file uses features Moor can't edit safely (multi-line strings, arrays of tables, or datetimes). Showing it as raw text."]
                 )
             }
             if trimmed.hasPrefix("["), trimmed.hasSuffix("]"), !trimmed.hasPrefix("[[") {

@@ -137,7 +137,7 @@ struct ConnectionFormView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("Override the auto-detected Minecraft server path. Use this when auto-detection can't find your server — e.g. it sits several folders deep or in a non-standard location.")
+                    .help("Point Moor at your Minecraft server folder yourself. Handy when your server sits several folders deep or lives in an unusual spot.")
                 }
             }
 

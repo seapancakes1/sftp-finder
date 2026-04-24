@@ -84,7 +84,7 @@ struct ScanPluginsSheet: View {
             controlBar
             rowList
             backupToggle
-            Text("Plugins are server-side by design — no client-only detection applies. Select the ones you want to remove; Moor will back them up first.")
+            Text("Plugins always run on the server, so there's no client-only check here. Select the ones you want to remove and Moor will back them up first.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

@@ -170,7 +170,7 @@ final class ConfigExplorerModel: ObservableObject {
             for try await chunk in stream {
                 accumulated.append(chunk)
                 if accumulated.count > 1_048_576 {
-                    phase = .loadFailed(message: "File larger than 1 MB — open in Finder to edit.")
+                    phase = .loadFailed(message: "This file is larger than 1 MB. Open it in Finder to edit.")
                     return
                 }
             }
@@ -292,7 +292,7 @@ final class ConfigExplorerModel: ObservableObject {
             connectionID: connection.id
         )
         guard let detection else {
-            phase = .saveFailed(message: "Lost Minecraft detection — can't locate backup folder.")
+            phase = .saveFailed(message: "Moor can't find your Minecraft server right now, so it can't save a backup. Try reconnecting and saving again.")
             return
         }
         do {

@@ -119,7 +119,7 @@ struct ScanModsSheet: View {
         if model.isUpdatesOnlyFlow {
             return "Showing only mods with newer Modrinth versions compatible with this server's exact MC version + loader. Hit Apply to download, verify, and replace each selected jar."
         }
-        return "Moor checks each mod without downloading it. Rows show whether each mod is server-safe or client-only, and flags any available updates. \"Unknown\" means Moor couldn't identify it — flip to Remove yourself if you know it's client-only."
+        return "Moor checks each mod without downloading it. Every row shows whether the mod is server-safe or client-only, and flags any updates. If you see \"Unknown\", Moor couldn't identify it; switch it to Remove yourself if you know it's client-only."
     }
 
     private var backupToggle: some View {

@@ -28,7 +28,7 @@ public enum YAMLParser {
                 format: .unknown,
                 entries: [],
                 rawText: text,
-                parseWarnings: ["YAML contains unsupported features (anchors, multi-line strings, sequences of maps, etc.) — rendering as raw text"]
+                parseWarnings: ["This YAML file uses features Moor can't edit safely (anchors, multi-line strings, or sequences of maps). Showing it as raw text."]
             )
         }
         var entries: [ConfigEntry] = []

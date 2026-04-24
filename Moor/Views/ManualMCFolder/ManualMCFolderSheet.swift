@@ -34,7 +34,7 @@ struct ManualMCFolderSheet: View {
     @ViewBuilder
     private var body_: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Enter the absolute path to your Minecraft server root on this connection. Useful when auto-detection can't find it — e.g. the server is three-or-more folders deep, or in a non-standard location.")
+            Text("Enter the full path to your Minecraft server folder on this connection. Handy when your server sits three or more folders deep, or lives in an unusual spot where Moor can't find it automatically.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -78,7 +78,7 @@ struct ManualMCFolderSheet: View {
                 Label("No Minecraft signals at this path.", systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
                     .font(.callout)
-                Text("\(target) exists but has none of the usual Minecraft folders (mods/, plugins/, world/, config/) or files (server.properties, eula.txt). You can still save — Moor will pin the path and Quick Access will fill in as folders appear.")
+                Text("\(target) exists, but none of the usual Minecraft folders (mods, plugins, world, config) or files (server.properties, eula.txt) are here yet. You can still save. Moor will remember the path and Quick Access will fill in as folders appear.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -87,7 +87,7 @@ struct ManualMCFolderSheet: View {
                 .foregroundStyle(.red)
                 .font(.caption)
         case .saved:
-            Label("Saved — Moor will use this path going forward.", systemImage: "checkmark.circle.fill")
+            Label("Saved. Moor will use this path from now on.", systemImage: "checkmark.circle.fill")
                 .foregroundStyle(.green)
                 .font(.callout)
         }

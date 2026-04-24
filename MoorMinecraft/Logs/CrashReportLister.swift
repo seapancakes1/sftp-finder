@@ -65,7 +65,7 @@ public struct CrashReportLister: Sendable {
             // safety; anything larger is probably a corrupted file.
             if accumulated.count > 1_048_576 { break }
         }
-        return String(data: accumulated, encoding: .utf8) ?? "(binary content — unable to render)"
+        return String(data: accumulated, encoding: .utf8) ?? "(This file looks like binary data and can't be shown as text.)"
     }
 
     // MARK: - Helpers

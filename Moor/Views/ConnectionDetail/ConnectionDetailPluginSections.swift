@@ -168,7 +168,7 @@ struct ConnectionDetailPluginSections: View {
         } label: {
             Label("Server Configs", systemImage: "slider.horizontal.3")
         }
-        .help("Browse server.properties, plugin configs, and mod configs. Typed editors for known keys; raw-text fallback for everything else. Backups before every save.")
+        .help("Edit your server settings, plugin configs, and mod configs. Known settings get friendly editors, and every change is backed up before it saves.")
     }
 
     /// Export World — copies the detected world folders either to a
@@ -181,7 +181,7 @@ struct ConnectionDetailPluginSections: View {
         } label: {
             Label("Export World", systemImage: "globe.americas.fill")
         }
-        .help("Back up the world folder(s) to the server's /backups/ directory or download them as a .zip. Non-destructive — the live world is untouched.")
+        .help("Save a copy of your world to the server's backups folder or download it as a .zip to your Mac. Your live world stays exactly where it is.")
     }
 
     /// M9 entry point. Logs are diagnostic (reactive) rather than proactive —
@@ -193,7 +193,7 @@ struct ConnectionDetailPluginSections: View {
         } label: {
             Label("Server Logs", systemImage: "doc.text.magnifyingglass")
         }
-        .help("Open the server log (tail of logs/latest.log) + any crash reports. One-shot fetch with a Refresh button — no background polling.")
+        .help("View your server's latest log and any crash reports. Click Refresh to pull the newest entries whenever you need them.")
     }
 
     @ViewBuilder
@@ -212,7 +212,7 @@ struct ConnectionDetailPluginSections: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.regular)
-            .help("Stream-hash each jar in the mods folder, identify it via Modrinth + Moor's bundled list, and check for available updates. No jars are saved to your machine.")
+            .help("Check every mod on your server to see which ones are safe to keep, which are client-only, and which have updates available. Nothing is downloaded to your Mac.")
         }
     }
 
@@ -230,7 +230,7 @@ struct ConnectionDetailPluginSections: View {
             } label: {
                 Label("Scan Plugins", systemImage: "puzzlepiece.extension")
             }
-            .help("List the plugins/ folder and let you remove jars. No Modrinth lookup — plugin data there is sparse.")
+            .help("Review the plugins installed on your server and remove any you no longer need. Removed plugins are backed up first.")
         }
     }
 }
@@ -280,7 +280,7 @@ private struct ScanProgressIndicator: View {
             Text("Listing mods…").foregroundStyle(.secondary)
         case .listFailed:
             Image(systemName: "exclamationmark.octagon.fill").foregroundStyle(.red)
-            Text("Scan failed — couldn't list mods").foregroundStyle(.secondary)
+            Text("Scan failed. Couldn't list mods.").foregroundStyle(.secondary)
         case .scanning(let done, let total, _):
             ProgressView().controlSize(.small)
             if total > 0 {
@@ -290,7 +290,7 @@ private struct ScanProgressIndicator: View {
             }
         case .results:
             Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-            Text("Scan complete — \(model.rows.count) mod\(model.rows.count == 1 ? "" : "s")")
+            Text("Scan complete. \(model.rows.count) mod\(model.rows.count == 1 ? "" : "s").")
                 .foregroundStyle(.secondary)
         case .applying(let step, let done, let total):
             ProgressView().controlSize(.small)
@@ -338,7 +338,7 @@ private struct ScanProgressIndicator: View {
         var parts: [String] = []
         if summary.removed > 0 { parts.append("\(summary.removed) removed") }
         if summary.updated > 0 { parts.append("\(summary.updated) updated") }
-        if parts.isEmpty { return "Scan finished — no changes" }
+        if parts.isEmpty { return "Scan finished. No changes." }
         return parts.joined(separator: ", ")
     }
 }
@@ -383,10 +383,10 @@ private struct PluginScanProgressIndicator: View {
             Text("Listing plugins…").foregroundStyle(.secondary)
         case .listFailed:
             Image(systemName: "exclamationmark.octagon.fill").foregroundStyle(.red)
-            Text("Scan failed — couldn't list plugins").foregroundStyle(.secondary)
+            Text("Scan failed. Couldn't list plugins.").foregroundStyle(.secondary)
         case .results:
             Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-            Text("Scan complete — \(model.rows.count) plugin\(model.rows.count == 1 ? "" : "s")")
+            Text("Scan complete. \(model.rows.count) plugin\(model.rows.count == 1 ? "" : "s").")
                 .foregroundStyle(.secondary)
         case .applying(let step, let done, let total):
             ProgressView().controlSize(.small)
@@ -397,7 +397,7 @@ private struct PluginScanProgressIndicator: View {
             if summary.removed > 0 {
                 Text("\(summary.removed) removed").foregroundStyle(.secondary)
             } else {
-                Text("Scan finished — no changes").foregroundStyle(.secondary)
+                Text("Scan finished. No changes.").foregroundStyle(.secondary)
             }
         case .failed(let message):
             Image(systemName: "exclamationmark.octagon.fill").foregroundStyle(.red)

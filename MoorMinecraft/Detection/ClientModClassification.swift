@@ -65,11 +65,11 @@ public struct ClientModClassification: Sendable, Hashable {
         case .forgeMetadata(let side):
             return "Source: mods.toml (side: \(side))"
         case .modrinthAPI(let summary):
-            return "Source: Modrinth API (\(summary.title ?? summary.slug ?? summary.projectID) — server_side: \(summary.serverSide))"
+            return "Matched on Modrinth as \(summary.title ?? summary.slug ?? summary.projectID). Server side: \(summary.serverSide)."
         case .pathConvention(let folder):
-            return "Source: path — \(folder)/ is client-only by Minecraft convention"
+            return "The \(folder) folder is client-only by Minecraft convention."
         case .noSignal:
-            return "No signal — no classification available."
+            return "No signal found. Moor can't classify this one."
         }
     }
 

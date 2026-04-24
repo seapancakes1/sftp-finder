@@ -260,7 +260,7 @@ struct LogsViewerSheet: View {
             Image(systemName: "checkmark.shield.fill")
                 .font(.largeTitle)
                 .foregroundStyle(.green)
-            Text("No crash reports — nice.")
+            Text("No crash reports. Nice.")
                 .font(.headline)
             Text("Minecraft writes a file under `crash-reports/` when the server falls over.\nThere aren't any on this server.")
                 .font(.caption)

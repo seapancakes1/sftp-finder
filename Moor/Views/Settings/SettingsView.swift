@@ -31,7 +31,7 @@ private struct PluginsSettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Plugins add optional feature layers to Moor. Turn one off to hide its contributions everywhere — its code stays compiled in but inactive.")
+            Text("Plugins add optional feature layers to Moor. Turn one off to hide its features everywhere. You can turn it back on any time.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 

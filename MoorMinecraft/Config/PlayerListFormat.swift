@@ -75,7 +75,7 @@ public enum PlayerListFormat: String, Sendable, Hashable, CaseIterable {
         case .bannedIPs:
             return "Banned IP addresses. Useful for blocking repeat offenders when usernames rotate."
         case .userCache:
-            return "Minecraft's internal name↔UUID cache. Read-only — the server rewrites it on join."
+            return "Minecraft's internal name and UUID cache. Read-only. The server rewrites it whenever players join."
         }
     }
 }

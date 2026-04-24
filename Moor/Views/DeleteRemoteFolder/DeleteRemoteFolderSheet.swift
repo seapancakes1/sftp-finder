@@ -112,7 +112,7 @@ struct DeleteRemoteFolderSheet: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 case .working, .finished, .failed:
-                    Text("—")
+                    Text("…")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 }
