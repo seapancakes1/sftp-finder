@@ -39,13 +39,6 @@ final class MoorFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderIt
     // decoration array via KVC on the host side.
     @objc let decorations: [NSFileProviderItemDecorationIdentifier]?
     let childItemCount: NSNumber?
-    // Surfaced to Finder's right-click activation predicates. We populate
-    // `moorFreshness` (EnumerationTimestampStore.Freshness raw value) and
-    // `moorConnectionID` on items that belong to a connection so bucketed
-    // "last refreshed" labels and the "Last refresh info…" action can be
-    // gated per-item. Explicitly @objc because NSPredicate evaluates via KVC
-    // on the item object across the XPC boundary.
-    @objc let userInfo: [AnyHashable: Any]?
     private let versionSeed: Data
 
     var itemVersion: NSFileProviderItemVersion {
@@ -68,8 +61,7 @@ final class MoorFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderIt
         isDirectory: Bool,
         size: Int64?,
         modificationDate: Date?,
-        childItemCount: Int? = nil,
-        userInfo: [AnyHashable: Any]? = nil
+        childItemCount: Int? = nil
     ) {
         self.itemIdentifier = itemIdentifier
         self.parentItemIdentifier = parentItemIdentifier
@@ -93,7 +85,6 @@ final class MoorFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderIt
         self.contentModificationDate = modificationDate
         self.decorations = nil
         self.childItemCount = isDirectory ? childItemCount.map { NSNumber(value: $0) } : nil
-        self.userInfo = userInfo
         self.versionSeed = Data([0])
         super.init()
     }
@@ -105,7 +96,6 @@ final class MoorFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderIt
         contentType: UTType,
         capabilities: NSFileProviderItemCapabilities,
         decorations: [NSFileProviderItemDecorationIdentifier]? = nil,
-        userInfo: [AnyHashable: Any]? = nil,
         versionSeed: String
     ) {
         self.itemIdentifier = itemIdentifier
@@ -117,7 +107,6 @@ final class MoorFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderIt
         self.contentModificationDate = nil
         self.decorations = decorations
         self.childItemCount = nil
-        self.userInfo = userInfo
         self.versionSeed = Data(versionSeed.utf8)
         super.init()
     }
@@ -130,36 +119,17 @@ final class MoorFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderIt
         _ remote: RemoteFile,
         serverID: UUID,
         parent: NSFileProviderItemIdentifier,
-        childItemCount: Int? = nil,
-        timestampStore: EnumerationTimestampStore = EnumerationTimestampStore()
+        childItemCount: Int? = nil
     ) -> MoorFileProviderItem {
-        return MoorFileProviderItem(
+        MoorFileProviderItem(
             itemIdentifier: ItemLocation.file(serverID: serverID, path: remote.path).identifier,
             parentItemIdentifier: parent,
             filename: remote.name,
             isDirectory: remote.isDirectory,
             size: remote.size,
             modificationDate: remote.modifiedAt,
-            childItemCount: childItemCount,
-            userInfo: Self.userInfo(forConnection: serverID, timestampStore: timestampStore)
+            childItemCount: childItemCount
         )
-    }
-
-    /// Builds the `userInfo` dict consumed by right-click activation
-    /// predicates. `moorConnectionID` is always set so the "Last refresh
-    /// info…" action can scope to the item's connection; `moorFreshness` is
-    /// set only when we have a recorded timestamp, so cold connections
-    /// naturally hide every bucketed label.
-    private static func userInfo(
-        forConnection serverID: UUID,
-        timestampStore: EnumerationTimestampStore
-    ) -> [AnyHashable: Any] {
-        var info: [AnyHashable: Any] = ["moorConnectionID": serverID.uuidString]
-        let last = timestampStore.lastEnumerated(connectionID: serverID)
-        if let bucket = EnumerationTimestampStore.bucket(for: last) {
-            info["moorFreshness"] = bucket.rawValue
-        }
-        return info
     }
 
     /// The Moor domain root. Not user-renamable / non-deletable.
@@ -189,25 +159,37 @@ final class MoorFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderIt
         let decoration = Self.decoration(for: snapshot)
         let lastEnumerated = timestampStore.lastEnumerated(connectionID: connection.id)
         let bucket = EnumerationTimestampStore.bucket(for: lastEnumerated)
+        let suffix = Self.filenameSuffix(for: bucket)
         MoorLog.fileProvider.info(
             "serverFolder nickname=\(connection.nickname, privacy: .public) snapshot=\(snapshot.rawValue, privacy: .public) decoration=\(decoration?.rawValue ?? "nil", privacy: .public) freshness=\(bucket?.rawValue ?? "none", privacy: .public)"
         )
-        // Fold the bucket into the version seed so fileproviderd re-pushes the
-        // item to Finder when the bucket flips (e.g. fresh → underFive), which
-        // is what makes the right-click label shift categories without a
-        // user-initiated re-enumeration.
+        // Fold bucket into versionSeed so fileproviderd re-pushes the item
+        // when the freshness label drifts (e.g. fresh → underFive) without a
+        // user-initiated rename.
         return MoorFileProviderItem(
             itemIdentifier: ItemLocation.serverRoot(serverID: connection.id).identifier,
             parentItemIdentifier: .rootContainer,
-            filename: connection.nickname,
+            filename: connection.nickname + suffix,
             contentType: .folder,
             capabilities: [
                 .allowsReading, .allowsWriting, .allowsAddingSubItems,
                 .allowsContentEnumerating
             ],
             decorations: decoration.map { [$0] },
-            userInfo: Self.userInfo(forConnection: connection.id, timestampStore: timestampStore),
-            versionSeed: "server:v11:\(snapshot.rawValue):\(bucket?.rawValue ?? "none"):\(connection.id.uuidString):\(connection.nickname)"
+            versionSeed: "server:v12:\(snapshot.rawValue):\(bucket?.rawValue ?? "none"):\(connection.id.uuidString):\(connection.nickname)"
         )
+    }
+
+    /// Human-readable " (…)" suffix appended to a connection folder's
+    /// display name to surface its last-refresh bucket directly in Finder.
+    /// Cold connections (nil bucket) get no suffix.
+    private static func filenameSuffix(for bucket: EnumerationTimestampStore.Freshness?) -> String {
+        guard let bucket else { return "" }
+        switch bucket {
+        case .fresh:       return " (just refreshed)"
+        case .underFive:   return " (<5m ago)"
+        case .underThirty: return " (<30m ago)"
+        case .overThirty:  return " (>30m ago)"
+        }
     }
 }

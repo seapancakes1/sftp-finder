@@ -46,12 +46,16 @@ final class ModpackInstallModel: ObservableObject {
     /// rows first" sort so rows don't shuffle as the user toggles.
     private(set) var initiallyAutoSelectedPaths: Set<String> = []
     @Published var includeOverrides: Bool = true
-    /// DB conflicts keyed by `incoming.path`. Populated when the bundled
-    /// client-only database flags a mod the manifest claims is server-safe
-    /// (`env.server == .required | .optional | nil`). Sheet renders a
-    /// warning pill on those rows. Empty when no conflicts or when DB is
-    /// empty.
-    @Published var dbConflicts: [String: ClientModClassification] = [:]
+    /// Client-only conflicts keyed by `incoming.path`. A mod lands here if
+    /// any of these catch it:
+    ///   1. folder convention (shaderpacks/, resourcepacks/, …)
+    ///   2. bundled curated client-only DB (SHA-1 or filename-prefix)
+    ///   3. Modrinth `/version_file/{sha1}` lookup returning
+    ///      `server_side == "unsupported"`
+    /// Sheet renders a "Client-only" pill on flagged rows and they start
+    /// unchecked in the default selection. User can force-check to upload
+    /// anyway.
+    @Published var clientOnlyConflicts: [String: ClientModClassification] = [:]
     /// Version-compatibility conflicts keyed by `incoming.path`. Populated
     /// when a mod's Modrinth-declared `game_versions` / `loaders` don't
     /// match the server's detected MC version + engine. Informational —
@@ -242,7 +246,7 @@ final class ModpackInstallModel: ObservableObject {
         selectedPaths = Set(plan.decisions.compactMap { decision -> String? in
             guard decision.incoming.shouldInstallOnServer else { return nil }
             if case .alreadyInstalled = decision.classification { return nil }
-            if dbConflicts[decision.incoming.path] != nil { return nil }
+            if clientOnlyConflicts[decision.incoming.path] != nil { return nil }
             return decision.incoming.path
         })
     }
@@ -306,22 +310,28 @@ final class ModpackInstallModel: ObservableObject {
         )
         let overrideCount = (try? reader.listOverrides(from: mrpackURL).count) ?? 0
 
-        // Cross-check each server-bound incoming file against:
-        //   1. `shaderpacks/`, `resourcepacks/`, etc. — client-only by
-        //      Minecraft convention. Strongest signal for zipped shader /
-        //      resource / icon packs which aren't usually in the DB.
-        //   2. The bundled curated client-only DB (SHA-1 + filename-prefix).
-        // Pure dictionary + prefix lookups — no file I/O, no network.
-        // Must run BEFORE the default selection below so flagged rows start
-        // unchecked.
+        // Client-only detection runs in two phases so we only default-select
+        // mods that are actually safe to install on the server.
+        //
+        // Phase A (sync, local): path convention + bundled DB. Catches
+        // shaderpacks/resourcepacks by path and the ~100 most-downloaded
+        // client-only mods by SHA-1 / filename prefix.
+        //
+        // Phase B (async, Modrinth): one `/version_file/{sha1}` lookup per
+        // remaining file. Returns authoritative `server_side` AND the
+        // game_versions + loaders we use for compat pills — two signals
+        // for one network hit.
+        //
+        // Must run BEFORE default selection so flagged rows start unchecked.
         let database = ClientOnlyModsDatabase.shared
         let dbDetector = ClientModDetector(database: database, modrinthClient: nil)
-        var conflicts: [String: ClientModClassification] = [:]
+        var clientOnlyByPath: [String: ClientModClassification] = [:]
+        var needsNetwork: [ModrinthIndex.FileEntry] = []
         for decision in plan.decisions {
             let file = decision.incoming
             guard file.shouldInstallOnServer else { continue }
             if let folder = ClientOnlyFolderConvention.match(path: file.path) {
-                conflicts[file.path] = ClientModClassification(
+                clientOnlyByPath[file.path] = ClientModClassification(
                     side: .clientOnly,
                     source: .pathConvention(folder: folder)
                 )
@@ -330,28 +340,15 @@ final class ModpackInstallModel: ObservableObject {
             let filename = (file.path as NSString).lastPathComponent
             let classification = dbDetector.classifyByDatabase(sha1: file.hashes.sha1, filename: filename)
             if classification.side == .clientOnly {
-                conflicts[file.path] = classification
+                clientOnlyByPath[file.path] = classification
+                continue
             }
+            // Not flagged locally — defer to Modrinth for the authoritative
+            // verdict. The same call yields version info, so the version-
+            // compat pills piggyback on this lookup.
+            needsNetwork.append(file)
         }
-        dbConflicts = conflicts
 
-        // Default selection: every server-safe mod that isn't already installed
-        // AND isn't flagged as client-only by the bundled DB. Explicitly
-        // excluded:
-        //   - manifest's `env.server == "unsupported"`
-        //   - already-installed (hash match on server side)
-        //   - DB-flagged as client-only (mispackaged modpacks)
-        // User can force-check any row to override.
-        selectedPaths = Set(plan.decisions.compactMap { decision -> String? in
-            guard decision.incoming.shouldInstallOnServer else { return nil }
-            if case .alreadyInstalled = decision.classification { return nil }
-            if conflicts[decision.incoming.path] != nil { return nil }
-            return decision.incoming.path
-        })
-        // Freeze the initial auto-select set so the sheet can sort
-        // relevant rows to the top and keep them there regardless of
-        // subsequent user toggles.
-        initiallyAutoSelectedPaths = selectedPaths
         // Orphans: existing server jars the new modpack doesn't include.
         // Default selection is empty — user must opt in explicitly (safer
         // default; they also get a confirmation dialog on Install).
@@ -380,78 +377,121 @@ final class ModpackInstallModel: ObservableObject {
             packWideMCMismatch = nil
         }
 
-        // Version checks: look up each file-with-sha1 in Modrinth to get
-        // authoritative game_versions + loaders, then run CompatibilityChecker
-        // against the server's detected MC + loader. Batched 4-wide; results
-        // dropped into `versionConflicts`. Never blocks the flow — failure
-        // or absence just means no pill on that row.
-        let filesWithHashes = plan.decisions
-            .filter { $0.incoming.shouldInstallOnServer }
-            .map { $0.incoming }
-        phase = .checkingVersions(packName: index.name, done: 0, total: filesWithHashes.count)
-        if let serverDetection, filesWithHashes.count > 0 {
-            await performVersionChecks(
-                files: filesWithHashes,
-                serverDetection: serverDetection
+        // Phase B: Modrinth pass. Batched 4-wide. Populates both
+        // `clientOnlyByPath` (for `server_side == "unsupported"`) and
+        // `versionConflicts` (for MC / loader mismatch). Failures are
+        // silently skipped — offline / rate-limited / unknown-to-Modrinth
+        // files just don't get pills.
+        phase = .checkingVersions(packName: index.name, done: 0, total: needsNetwork.count)
+        if !needsNetwork.isEmpty {
+            await performModrinthPass(
+                files: needsNetwork,
+                serverDetection: serverDetection,
+                clientOnlyByPath: &clientOnlyByPath
             )
         }
+
+        clientOnlyConflicts = clientOnlyByPath
+
+        // Final default selection: every server-safe mod that isn't already
+        // installed AND isn't flagged as client-only by any of the three
+        // signals above. Explicitly excluded:
+        //   - manifest's `env.server == "unsupported"`
+        //   - already-installed (hash match on server side)
+        //   - client-only-flagged (path / DB / Modrinth)
+        // User can force-check any row to override.
+        selectedPaths = Set(plan.decisions.compactMap { decision -> String? in
+            guard decision.incoming.shouldInstallOnServer else { return nil }
+            if case .alreadyInstalled = decision.classification { return nil }
+            if clientOnlyByPath[decision.incoming.path] != nil { return nil }
+            return decision.incoming.path
+        })
+        // Freeze the initial auto-select set so the sheet can sort
+        // relevant rows to the top and keep them there regardless of
+        // subsequent user toggles.
+        initiallyAutoSelectedPaths = selectedPaths
 
         phase = .preview(index: index, plan: plan, overrideCount: overrideCount)
     }
 
-    /// Runs Modrinth `/version_file/{sha1}` lookups for each file and
-    /// classifies the result against the server's MC/loader. Writes into
-    /// `versionConflicts`. Failures are silently skipped — offline /
-    /// rate-limited / unknown-to-Modrinth files just don't get a pill.
-    private func performVersionChecks(
+    /// Runs one Modrinth `/version_file/{sha1}` lookup per file and extracts
+    /// two signals per result:
+    ///   - `server_side == "unsupported"` → client-only classification
+    ///     (written into the caller's `clientOnlyByPath` dict)
+    ///   - game_versions + loaders → version conflict (written into
+    ///     `versionConflicts` when mismatched)
+    ///
+    /// Batched 4-wide. Failures are silently skipped — offline / rate-
+    /// limited / unknown-to-Modrinth files just don't get pills. Runs even
+    /// without a server detection so the client-only signal still fires.
+    private func performModrinthPass(
         files: [ModrinthIndex.FileEntry],
-        serverDetection: MinecraftDetection
+        serverDetection: MinecraftDetection?,
+        clientOnlyByPath: inout [String: ClientModClassification]
     ) async {
         let client = ModrinthClient()
         var done = 0
         let total = files.count
         let concurrency = 4
 
-        await withTaskGroup(of: (String, VersionConflict?).self) { group in
+        await withTaskGroup(of: (String, ClientModClassification?, VersionConflict?).self) { group in
             var iterator = files.makeIterator()
             for _ in 0..<min(concurrency, total) {
                 if let next = iterator.next() {
-                    group.addTask { await Self.checkOne(file: next, client: client, serverDetection: serverDetection) }
+                    group.addTask { await Self.lookupOne(file: next, client: client, serverDetection: serverDetection) }
                 }
             }
             while let result = await group.next() {
                 done += 1
                 phase = .checkingVersions(packName: "", done: done, total: total)
-                if let conflict = result.1, conflict.hasMismatch {
+                if let classification = result.1 {
+                    clientOnlyByPath[result.0] = classification
+                }
+                if let conflict = result.2, conflict.hasMismatch {
                     versionConflicts[result.0] = conflict
                 }
                 if let next = iterator.next() {
-                    group.addTask { await Self.checkOne(file: next, client: client, serverDetection: serverDetection) }
+                    group.addTask { await Self.lookupOne(file: next, client: client, serverDetection: serverDetection) }
                 }
             }
         }
     }
 
-    private static func checkOne(
+    private static func lookupOne(
         file: ModrinthIndex.FileEntry,
         client: ModrinthClient,
-        serverDetection: MinecraftDetection
-    ) async -> (String, VersionConflict?) {
+        serverDetection: MinecraftDetection?
+    ) async -> (String, ClientModClassification?, VersionConflict?) {
         do {
             guard let summary = try await client.lookupVersionBySHA1(file.hashes.sha1) else {
-                return (file.path, nil)
+                return (file.path, nil, nil)
             }
-            let mc = CompatibilityChecker.checkMinecraft(
-                serverVersion: serverDetection.minecraftVersion,
-                modVersions: summary.gameVersions
-            )
-            let loader = CompatibilityChecker.checkLoader(
-                serverLoader: serverDetection.engine,
-                modLoaders: summary.loaders
-            )
-            return (file.path, VersionConflict(mc: mc, loader: loader))
+            let side: ClientModClassification.Side
+            switch summary.serverSide.lowercased() {
+            case "unsupported": side = .clientOnly
+            case "required", "optional": side = .serverSafe
+            default: side = .unknown
+            }
+            let classification: ClientModClassification? = (side == .clientOnly)
+                ? ClientModClassification(side: .clientOnly, source: .modrinthAPI(summary: summary))
+                : nil
+            let versionConflict: VersionConflict?
+            if let serverDetection {
+                let mc = CompatibilityChecker.checkMinecraft(
+                    serverVersion: serverDetection.minecraftVersion,
+                    modVersions: summary.gameVersions
+                )
+                let loader = CompatibilityChecker.checkLoader(
+                    serverLoader: serverDetection.engine,
+                    modLoaders: summary.loaders
+                )
+                versionConflict = VersionConflict(mc: mc, loader: loader)
+            } else {
+                versionConflict = nil
+            }
+            return (file.path, classification, versionConflict)
         } catch {
-            return (file.path, nil)
+            return (file.path, nil, nil)
         }
     }
 

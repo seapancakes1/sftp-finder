@@ -84,7 +84,7 @@ struct ConnectionDetailView: View {
                             .fill(Color.accentColor.opacity(0.06))
                     )
                     .overlay {
-                        Label("Drop modpack to install", systemImage: "shippingbox.and.arrow.backward")
+                        Label("Drop modpack or jars", systemImage: "shippingbox.and.arrow.backward")
                             .font(.headline)
                             .foregroundStyle(.tint)
                             .padding(.horizontal, 14)

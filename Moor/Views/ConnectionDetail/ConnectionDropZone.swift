@@ -25,7 +25,7 @@ struct ConnectionDropZone: View {
                 .fileImporter(
                     isPresented: $showFilePicker,
                     allowedContentTypes: allowedContentTypes,
-                    allowsMultipleSelection: false
+                    allowsMultipleSelection: true
                 ) { result in
                     if case .success(let urls) = result, !urls.isEmpty {
                         list.handleDrop(urls, onto: connection)
@@ -39,7 +39,7 @@ struct ConnectionDropZone: View {
             Image(systemName: isHovering ? "shippingbox.and.arrow.backward.fill" : "shippingbox.and.arrow.backward")
                 .font(.title2)
                 .foregroundStyle(isHovering ? Color.accentColor : Color.secondary)
-            Text("Drop a .mrpack file here to install a modpack")
+            Text("Drop a .mrpack modpack or individual .jar mods here")
                 .font(.callout)
                 .foregroundStyle(isHovering ? .primary : .secondary)
             Button("Choose File…") {
@@ -79,10 +79,12 @@ struct ConnectionDropZone: View {
     }
 
     private var allowedContentTypes: [UTType] {
-        if let mrpack = UTType(filenameExtension: "mrpack") {
-            return [mrpack]
-        }
-        return [.item]
+        var types: [UTType] = []
+        if let mrpack = UTType(filenameExtension: "mrpack") { types.append(mrpack) }
+        if let jar = UTType(filenameExtension: "jar") { types.append(jar) }
+        types.append(.zip)
+        types.append(.folder)
+        return types.isEmpty ? [.item] : types
     }
 
     // MARK: - Drop

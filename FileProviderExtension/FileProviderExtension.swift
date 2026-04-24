@@ -416,32 +416,6 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             }
             return Progress()
 
-        case "io.moor.Moor.lastRefreshInfo":
-            // Hand off to the main app — it has the connection nickname and
-            // can render a proper alert. The FPE only sees the UUID.
-            let serverID = itemIdentifiers.lazy
-                .compactMap { ItemLocation.decode($0)?.serverID }.first
-            var components = URLComponents()
-            components.scheme = "moor"
-            components.host = "last-refresh"
-            if let serverID {
-                components.queryItems = [URLQueryItem(name: "id", value: serverID.uuidString)]
-            }
-            if let url = components.url {
-                NSWorkspace.shared.open(url)
-            }
-            completionHandler(nil)
-            return Progress()
-
-        case "io.moor.Moor.freshness.fresh",
-             "io.moor.Moor.freshness.underFive",
-             "io.moor.Moor.freshness.underThirty",
-             "io.moor.Moor.freshness.overThirty":
-            // Informational-only — the title is the information. Clicking is
-            // a no-op; we just log and complete.
-            completionHandler(nil)
-            return Progress()
-
         default:
             completionHandler(NSFileProviderError(.cannotSynchronize))
             return Progress()

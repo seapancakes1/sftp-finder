@@ -132,29 +132,6 @@ targets:
             - NSExtensionFileProviderActionIdentifier: io.moor.Moor.refresh
               NSExtensionFileProviderActionName: ↻ Refresh from Server
               NSExtensionFileProviderActionActivationRule: TRUEPREDICATE
-            # Bucketed "last refreshed" labels. Exactly one appears when all
-            # selected items share a bucket; nothing appears if the selection
-            # spans buckets or contains items with no recorded enumeration.
-            # Bucket strings come from EnumerationTimestampStore.Freshness
-            # raw values — kept in sync manually.
-            - NSExtensionFileProviderActionIdentifier: io.moor.Moor.freshness.fresh
-              NSExtensionFileProviderActionName: ✓ Just refreshed
-              NSExtensionFileProviderActionActivationRule: 'SUBQUERY(items, $i, $i.userInfo.moorFreshness == "fresh").@count == items.@count'
-            - NSExtensionFileProviderActionIdentifier: io.moor.Moor.freshness.underFive
-              NSExtensionFileProviderActionName: ↻ Refreshed < 5 min ago
-              NSExtensionFileProviderActionActivationRule: 'SUBQUERY(items, $i, $i.userInfo.moorFreshness == "underFive").@count == items.@count'
-            - NSExtensionFileProviderActionIdentifier: io.moor.Moor.freshness.underThirty
-              NSExtensionFileProviderActionName: ↻ Refreshed < 30 min ago
-              NSExtensionFileProviderActionActivationRule: 'SUBQUERY(items, $i, $i.userInfo.moorFreshness == "underThirty").@count == items.@count'
-            - NSExtensionFileProviderActionIdentifier: io.moor.Moor.freshness.overThirty
-              NSExtensionFileProviderActionName: ⚠ Refreshed > 30 min ago
-              NSExtensionFileProviderActionActivationRule: 'SUBQUERY(items, $i, $i.userInfo.moorFreshness == "overThirty").@count == items.@count'
-            # Always-visible precise timestamp reveal. Gated to items that
-            # belong to a Moor connection so it doesn't show at the domain
-            # root where there's nothing meaningful to report.
-            - NSExtensionFileProviderActionIdentifier: io.moor.Moor.lastRefreshInfo
-              NSExtensionFileProviderActionName: Last refresh info…
-              NSExtensionFileProviderActionActivationRule: 'SUBQUERY(items, $i, $i.userInfo.moorConnectionID != nil).@count > 0'
           # State-driven corner badges on connection-root folders. The FPE
           # reads the per-connection snapshot from ConnectionStatusStore
           # (App Group UserDefaults written by the main app's

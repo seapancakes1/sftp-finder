@@ -241,40 +241,9 @@ struct MoorApp: App {
                 list.presentDeleteConfirmation(connectionID: serverID, path: path)
             }
 
-        case "last-refresh":
-            let idValue = components.queryItems?.first(where: { $0.name == "id" })?.value
-            let serverID = idValue.flatMap(UUID.init(uuidString:))
-            Task { @MainActor in
-                if let serverID { list.pendingSelection = serverID }
-                Self.presentLastRefreshAlert(connectionID: serverID, list: list)
-            }
-
         default:
             break
         }
-    }
-
-    @MainActor
-    private static func presentLastRefreshAlert(connectionID: UUID?, list: ConnectionListViewModel) {
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        let nickname = connectionID.flatMap { id in
-            list.connections.first(where: { $0.id == id })?.nickname
-        }
-        alert.messageText = nickname.map { "Last refresh — \($0)" } ?? "Last refresh"
-        alert.addButton(withTitle: "OK")
-
-        guard let serverID = connectionID,
-              let lastAt = EnumerationTimestampStore().lastEnumerated(connectionID: serverID) else {
-            alert.informativeText = "This connection has not been browsed in Finder yet."
-            alert.runModal()
-            return
-        }
-
-        let absolute = lastAt.formatted(date: .abbreviated, time: .standard)
-        let relative = RelativeDateTimeFormatter().localizedString(for: lastAt, relativeTo: Date())
-        alert.informativeText = "Refreshed \(absolute)\n(\(relative))"
-        alert.runModal()
     }
 }
 

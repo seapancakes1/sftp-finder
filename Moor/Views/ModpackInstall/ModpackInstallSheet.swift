@@ -327,7 +327,7 @@ struct ModpackInstallSheet: View {
                     ModRowView(
                         decision: decision,
                         isSelected: model.selectedPaths.contains(decision.incoming.path),
-                        dbConflict: model.dbConflicts[decision.incoming.path],
+                        clientOnlyFlag: model.clientOnlyConflicts[decision.incoming.path],
                         versionConflict: model.versionConflicts[decision.incoming.path],
                         onToggle: { model.toggleSelection(path: decision.incoming.path) }
                     )
@@ -579,9 +579,10 @@ private struct OrphanRowView: View {
 private struct ModRowView: View {
     let decision: ModUpdateDecision
     let isSelected: Bool
-    /// Non-nil when the bundled client-only DB disagrees with the manifest's
-    /// `env.server`. Surfaces as a warning pill so the user can override.
-    let dbConflict: ClientModClassification?
+    /// Non-nil when any signal (path convention, bundled DB, or Modrinth
+    /// `server_side`) disagrees with the manifest's `env.server`. Surfaces
+    /// as a warning pill so the user can override.
+    let clientOnlyFlag: ClientModClassification?
     /// Non-nil + `hasMismatch` when Modrinth reports a MC or loader
     /// mismatch vs the server's detected versions. Informational — doesn't
     /// change default selection.
@@ -683,13 +684,14 @@ private struct ModRowView: View {
         }
 
         // Conflict — manifest claims server-safe but we have evidence it's
-        // actually client-only (bundled DB, shaderpacks/ path convention, etc.).
-        // Orange warning styling distinguishes inferred flags from the red
-        // shield the env-based "Client-only" pill uses when the manifest
-        // itself declares unsupported.
-        if dbConflict != nil {
+        // actually client-only (bundled DB, shaderpacks/ path convention,
+        // or Modrinth `server_side == "unsupported"`). Orange warning
+        // styling distinguishes inferred flags from the red shield the
+        // env-based "Client-only" pill uses when the manifest itself
+        // declares unsupported.
+        if clientOnlyFlag != nil {
             tags.append(TagModel(
-                id: "db",
+                id: "client-only",
                 text: "Client-only",
                 systemImage: "exclamationmark.triangle.fill",
                 tint: .orange

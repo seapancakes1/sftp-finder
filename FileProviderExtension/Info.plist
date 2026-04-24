@@ -54,46 +54,6 @@
 				<key>NSExtensionFileProviderActionName</key>
 				<string>↻ Refresh from Server</string>
 			</dict>
-			<dict>
-				<key>NSExtensionFileProviderActionActivationRule</key>
-				<string>SUBQUERY(items, $i, $i.userInfo.moorFreshness == "fresh").@count == items.@count</string>
-				<key>NSExtensionFileProviderActionIdentifier</key>
-				<string>io.moor.Moor.freshness.fresh</string>
-				<key>NSExtensionFileProviderActionName</key>
-				<string>✓ Just refreshed</string>
-			</dict>
-			<dict>
-				<key>NSExtensionFileProviderActionActivationRule</key>
-				<string>SUBQUERY(items, $i, $i.userInfo.moorFreshness == "underFive").@count == items.@count</string>
-				<key>NSExtensionFileProviderActionIdentifier</key>
-				<string>io.moor.Moor.freshness.underFive</string>
-				<key>NSExtensionFileProviderActionName</key>
-				<string>↻ Refreshed &lt; 5 min ago</string>
-			</dict>
-			<dict>
-				<key>NSExtensionFileProviderActionActivationRule</key>
-				<string>SUBQUERY(items, $i, $i.userInfo.moorFreshness == "underThirty").@count == items.@count</string>
-				<key>NSExtensionFileProviderActionIdentifier</key>
-				<string>io.moor.Moor.freshness.underThirty</string>
-				<key>NSExtensionFileProviderActionName</key>
-				<string>↻ Refreshed &lt; 30 min ago</string>
-			</dict>
-			<dict>
-				<key>NSExtensionFileProviderActionActivationRule</key>
-				<string>SUBQUERY(items, $i, $i.userInfo.moorFreshness == "overThirty").@count == items.@count</string>
-				<key>NSExtensionFileProviderActionIdentifier</key>
-				<string>io.moor.Moor.freshness.overThirty</string>
-				<key>NSExtensionFileProviderActionName</key>
-				<string>⚠ Refreshed &gt; 30 min ago</string>
-			</dict>
-			<dict>
-				<key>NSExtensionFileProviderActionActivationRule</key>
-				<string>SUBQUERY(items, $i, $i.userInfo.moorConnectionID != nil).@count &gt; 0</string>
-				<key>NSExtensionFileProviderActionIdentifier</key>
-				<string>io.moor.Moor.lastRefreshInfo</string>
-				<key>NSExtensionFileProviderActionName</key>
-				<string>Last refresh info…</string>
-			</dict>
 		</array>
 		<key>NSExtensionFileProviderDocumentGroup</key>
 		<string>group.3VB6MP29FK.io.moor.Moor</string>
