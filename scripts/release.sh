@@ -96,17 +96,37 @@ xcodebuild -exportArchive \
     -exportOptionsPlist ExportOptions.plist \
     -allowProvisioningUpdates
 
-echo "→ Submitting to Apple notary service (this takes 1–5 minutes)"
-xcrun notarytool submit "$APP_PATH" \
+
+echo "→ Zipping .app for notary submission (notarytool rejects raw .app bundles)"
+APP_ZIP="$EXPORT_PATH/Moor.zip"
+/usr/bin/ditto -c -k --keepParent "$APP_PATH" "$APP_ZIP"
+
+echo "→ Submitting .app to Apple notary service (this takes 1–5 minutes)"
+xcrun notarytool submit "$APP_ZIP" \
     --keychain-profile "$MOOR_NOTARY_KEYCHAIN_PROFILE" \
     --wait
+rm -f "$APP_ZIP"
 
-echo "→ Stapling notarization ticket"
+echo "→ Stapling notarization ticket onto the .app"
 xcrun stapler staple "$APP_PATH"
 
-echo "→ Verifying signature + Gatekeeper"
-codesign --verify --deep --strict --verbose=2 "$APP_PATH"
-spctl -a -vv "$APP_PATH"
+# Moor's own File Provider extension (if registered on the build machine)
+# continuously decorates files inside the bundle with com.apple.FinderInfo
+# and com.apple.fileprovider.fpfs#P xattrs — faster than `xattr -cr` can
+# strip them. Side-step this by ditto'ing the stapled bundle to /tmp with
+# --noextattr, which gives codesign --strict a clean tree. The stapled
+# notarization ticket lives inside the bundle (not in xattrs) so it
+# survives the copy.
+CLEAN_PATH="/tmp/moor-release-$VERSION/Moor.app"
+echo "→ Ditto'ing stapled .app to $CLEAN_PATH (xattr-free — codesign --strict fails otherwise)"
+rm -rf "$(dirname "$CLEAN_PATH")"
+mkdir -p "$(dirname "$CLEAN_PATH")"
+ditto --norsrc --noextattr --noqtn "$APP_PATH" "$CLEAN_PATH"
+
+echo "→ Verifying signature + Gatekeeper (on the clean copy)"
+codesign --verify --deep --strict --verbose=2 "$CLEAN_PATH"
+spctl -a -vv "$CLEAN_PATH"
+xcrun stapler validate "$CLEAN_PATH"
 
 echo "→ Packaging formatted DMG via create-dmg"
 # create-dmg builds a proper installer DMG with a window layout, an icon for
@@ -122,7 +142,7 @@ create-dmg \
     --app-drop-link 400 190 \
     --hdiutil-quiet \
     "$DMG_PATH" \
-    "$APP_PATH"
+    "$CLEAN_PATH"
 
 echo "→ Notarizing the DMG itself (so Gatekeeper accepts the download too)"
 xcrun notarytool submit "$DMG_PATH" \
