@@ -1,9 +1,11 @@
 import SwiftUI
 import AppKit
+import Sparkle
 
 struct AboutView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showAcknowledgements = false
+    let updater: SPUUpdater
 
     private var versionString: String {
         let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "—"
@@ -37,6 +39,10 @@ struct AboutView: View {
             Text(copyrightString)
                 .font(.caption)
                 .foregroundStyle(.tertiary)
+
+            CheckForUpdatesView(updater: updater)
+                .controlSize(.small)
+                .padding(.top, 2)
 
             HStack(spacing: 16) {
                 Button("Acknowledgements") { showAcknowledgements = true }

@@ -41,5 +41,13 @@
 	<true/>
 	<key>NSSupportsSuddenTermination</key>
 	<true/>
+	<key>SUFeedURL</key>
+	<string>https://raw.githubusercontent.com/michaelboyd0407-hash/sftp-finder/master/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>cvB+gSPJvtit2PVHEAK2Svv+IqQWuH/8TX72Zf4+qRw=</string>
+	<key>SUEnableInstallerLauncherService</key>
+	<true/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
 </dict>
 </plist>

@@ -18,5 +18,10 @@
 	<array>
 		<string>3VB6MP29FK.io.moor.Moor.shared</string>
 	</array>
+	<key>com.apple.security.temporary-exception.mach-lookup.global-name</key>
+	<array>
+		<string>io.moor.Moor-spks</string>
+		<string>io.moor.Moor-spki</string>
+	</array>
 </dict>
 </plist>

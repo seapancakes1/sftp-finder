@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import MoorCore
 import MoorMinecraft
+import Sparkle
 
 @main
 struct MoorApp: App {
@@ -147,6 +148,9 @@ struct MoorApp: App {
             CommandGroup(replacing: .appInfo) {
                 Button("About Moor") { openWindow(id: "about") }
             }
+            CommandGroup(after: .appInfo) {
+                CheckForUpdatesView(updater: appDelegate.updaterController.updater)
+            }
             CommandGroup(replacing: .newItem) {
                 Button("New Connection") { list.addConnectionRequested = true }
                     .keyboardShortcut("n", modifiers: .command)
@@ -157,7 +161,7 @@ struct MoorApp: App {
         }
 
         Window("About Moor", id: "about") {
-            AboutView()
+            AboutView(updater: appDelegate.updaterController.updater)
         }
         .windowResizability(.contentSize)
         .windowStyle(.hiddenTitleBar)
@@ -267,6 +271,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// SwiftUI App) so it survives scene lifecycle and can create/destroy
     /// the status item in response to the "Show in the menu bar" toggle.
     let menuBar = MenuBarController()
+
+    /// Sparkle auto-updater. Owned by the delegate so it outlives scene
+    /// lifecycle and is created exactly once per process. `startingUpdater:
+    /// true` means Sparkle begins its background schedule (daily check by
+    /// default) as soon as the app finishes launching — the SUFeedURL +
+    /// SUPublicEDKey in Info.plist drive the feed; the mach-lookup
+    /// entitlements in Moor.entitlements let the sandboxed installer
+    /// service run.
+    let updaterController = SPUStandardUpdaterController(
+        startingUpdater: true,
+        updaterDelegate: nil,
+        userDriverDelegate: nil
+    )
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let showDock = UserDefaults.standard.object(forKey: "moor.showDockIcon") as? Bool ?? true

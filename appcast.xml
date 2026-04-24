@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+    <channel>
+        <title>Moor Updates</title>
+        <link>https://raw.githubusercontent.com/michaelboyd0407-hash/sftp-finder/master/appcast.xml</link>
+        <description>Most recent Moor releases.</description>
+        <language>en</language>
+        <!--
+            Entries are appended here by `scripts/release.sh` each time a new
+            version is cut. Schema reference:
+            https://sparkle-project.org/documentation/publishing/
+
+            Each <item> needs:
+              - enclosure url  → DMG download URL (GitHub Releases download)
+              - enclosure sparkle:edSignature → output of `sign_update DMG`
+              - enclosure length              → DMG size in bytes
+              - enclosure sparkle:version     → CFBundleVersion (build number)
+              - enclosure sparkle:shortVersionString → CFBundleShortVersionString
+              - sparkle:minimumSystemVersion  → 14.0
+
+            Example:
+
+            <item>
+                <title>Version 1.0.0</title>
+                <pubDate>Mon, 24 Apr 2026 12:00:00 +0000</pubDate>
+                <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+                <description><![CDATA[
+                    <h2>Initial public release.</h2>
+                    <ul><li>SFTP + FTP in Finder via File Provider.</li></ul>
+                ]]></description>
+                <enclosure
+                    url="https://github.com/michaelboyd0407-hash/sftp-finder/releases/download/v1.0.0/Moor-1.0.0.dmg"
+                    sparkle:version="1"
+                    sparkle:shortVersionString="1.0.0"
+                    length="XXXXXXX"
+                    type="application/octet-stream"
+                    sparkle:edSignature="PASTE_SIGNATURE_FROM_sign_update_HERE" />
+            </item>
+        -->
+    </channel>
+</rss>
