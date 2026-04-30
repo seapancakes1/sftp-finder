@@ -153,6 +153,16 @@ final class ConnectionListViewModel: ObservableObject {
     let domains: DomainManager
     let notifications = NotificationService()
     private let statusStore = ConnectionStatusStore()
+    private let syncFailureStore = SyncFailureStore()
+    private let enumerationStore = EnumerationTimestampStore()
+    private var freshnessTimer: AnyCancellable?
+
+    /// Bumped whenever a sync-failure URL lands or the freshness ticker
+    /// fires. Views observing this re-read `SyncFailureStore`.
+    @Published var syncFailureVersion: Int = 0
+    /// Bumped on the freshness ticker. Drives "Last synced 2m ago"
+    /// relative-time labels in detail view + sidebar.
+    @Published var freshnessTick: Int = 0
 
     init(
         manager: ConnectionManager,
@@ -171,6 +181,16 @@ final class ConnectionListViewModel: ObservableObject {
         Task { [weak self] in
             await self?.refresh()
         }
+        // 30s ticker for relative-time labels and to pick up FPE-written
+        // sync failures that didn't trigger a URL open (e.g. failures that
+        // happened just before the user focused the app). Cheap — just
+        // bumps two integers.
+        freshnessTimer = Timer.publish(every: 30, on: .main, in: .common)
+            .autoconnect()
+            .sink { [weak self] _ in
+                self?.freshnessTick &+= 1
+                self?.syncFailureVersion &+= 1
+            }
     }
 
     convenience init() {
@@ -551,6 +571,8 @@ final class ConnectionListViewModel: ObservableObject {
         PluginStateStore().clearAll(connectionID: id)
         ProtectedPathRegistry().clear(connectionID: id)
         statusStore.clear(connectionID: id)
+        syncFailureStore.clearAll(connectionID: id)
+        enumerationStore.clear(connectionID: id)
         // Evict the specific server subtree so fileproviderd drops its
         // cached children, then re-enumerate the root so the deleted server
         // disappears from Finder. No full domain reset — materialized state
@@ -579,10 +601,58 @@ final class ConnectionListViewModel: ObservableObject {
 
     func refreshFinder(_ connection: ServerConnection) async {
         await domains.signalServerRefresh(for: connection.id)
+        // Re-read the FPE-written enumeration timestamp shortly after the
+        // signal so the "Last synced" label flips to "just now" without
+        // waiting for the next 30s tick.
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        freshnessTick &+= 1
     }
 
     func status(for connection: ServerConnection) -> ConnectionStatus {
         statuses[connection.id] ?? .disconnected
+    }
+
+    // MARK: - Sync failures + last-synced surface
+
+    /// All recorded sync failures for a connection, oldest first. Reads
+    /// straight from the App Group store so the FPE's writes show up
+    /// without an in-memory cache to invalidate.
+    func syncFailures(for connectionID: UUID) -> [SyncFailure] {
+        syncFailureStore.failures(connectionID: connectionID)
+    }
+
+    func dismissSyncFailure(_ failureID: UUID, on connectionID: UUID) {
+        syncFailureStore.clear(failureID: failureID, connectionID: connectionID)
+        syncFailureVersion &+= 1
+    }
+
+    func clearAllSyncFailures(for connectionID: UUID) {
+        syncFailureStore.clearAll(connectionID: connectionID)
+        syncFailureVersion &+= 1
+    }
+
+    /// Called from `MoorApp.handleIncomingURL` when the FPE deep-links a
+    /// fresh failure. Bumps the published version so listening views
+    /// re-render.
+    func bumpSyncFailureVersion() {
+        syncFailureVersion &+= 1
+    }
+
+    /// Posts a Notification Center entry for an FPE-reported upload
+    /// failure. The FPE itself can't reliably post UN notifications (no
+    /// authorization context) — routing through the main app is simpler.
+    func notifyUploadFailed(_ failure: SyncFailure) async {
+        await notifications.post(.uploadFailed(filename: failure.filename, reason: failure.reason))
+    }
+
+    /// Last successful Finder enumeration for a connection. Written by the
+    /// FPE on every successful directory listing; nil for brand-new
+    /// connections that have never been opened in Finder.
+    func lastEnumerated(for connectionID: UUID) -> Date? {
+        // Re-read freshness tick as a hint to the SwiftUI dependency tracker
+        // so views observing this method recompute when the ticker fires.
+        let _ = freshnessTick
+        return enumerationStore.lastEnumerated(connectionID: connectionID)
     }
 
     /// Single mutation point for connection status so the in-memory view-model

@@ -255,6 +255,23 @@ struct MoorApp: App {
                 list.presentDeleteConfirmation(connectionID: serverID, path: path)
             }
 
+        case "sync-failed":
+            // FPE wrote a SyncFailure to App Group UserDefaults and asked us
+            // to surface it. Bump the published version so listening views
+            // re-read the store; focus the affected connection; post an OS
+            // notification for the most recent failure on that connection.
+            guard let serverValue = components.queryItems?.first(where: { $0.name == "server" })?.value,
+                  let serverID = UUID(uuidString: serverValue) else {
+                return
+            }
+            Task { @MainActor in
+                list.bumpSyncFailureVersion()
+                list.pendingSelection = serverID
+                if let latest = list.syncFailures(for: serverID).last {
+                    await list.notifyUploadFailed(latest)
+                }
+            }
+
         default:
             break
         }

@@ -38,6 +38,7 @@ struct ConnectionDetailView: View {
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                     ConnectionDetailBadgeStrip(connection: connection)
+                    lastSyncedRow
                 }
 
                 if let path = connection.defaultRemotePath {
@@ -46,6 +47,8 @@ struct ConnectionDetailView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
+
+                syncIssuesSection
 
                 ConnectionDetailPluginSections(connection: connection)
 
@@ -60,10 +63,7 @@ struct ConnectionDetailView: View {
                         .keyboardShortcut(.delete, modifiers: .command)
                         .tint(.red)
                     Spacer()
-                    Button("Refresh") {
-                        Task { await list.refreshFinder(connection) }
-                    }
-                    .help("Reload this folder in Finder")
+                    // Refresh moved into the title block's "Last synced" row.
                     Button("Show in Finder") {
                         Task { await list.revealInFinder(connection) }
                     }
@@ -157,6 +157,126 @@ struct ConnectionDetailView: View {
             list.handleDrop(urls, onto: connection)
         }
         return !providers.isEmpty
+    }
+
+    /// "Last synced 2m ago" inline label + Refresh button. Reads
+    /// `EnumerationTimestampStore` (FPE-written) via the view-model so
+    /// the user has an objective signal of how stale the Finder view is.
+    /// Re-renders on the VM's 30s ticker via `freshnessTick`.
+    @ViewBuilder
+    private var lastSyncedRow: some View {
+        let _ = list.freshnessTick
+        let last = list.lastEnumerated(for: connection.id)
+        HStack(spacing: 6) {
+            Image(systemName: "clock.arrow.circlepath")
+                .font(.callout)
+                .foregroundStyle(lastSyncedColor(last))
+            Text(lastSyncedText(last))
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Button("Refresh") {
+                Task { await list.refreshFinder(connection) }
+            }
+            .controlSize(.small)
+            .help("Reload this folder in Finder")
+        }
+        .padding(.top, 2)
+    }
+
+    private func lastSyncedText(_ date: Date?) -> String {
+        guard let date else { return "Never synced" }
+        return "Last synced \(RelativeTime.short(date))"
+    }
+
+    private func lastSyncedColor(_ date: Date?) -> Color {
+        guard let date else { return .red }
+        let elapsed = Date().timeIntervalSince(date)
+        if elapsed < 5 * 60 { return .green }
+        if elapsed < 30 * 60 { return .yellow }
+        return .secondary
+    }
+
+    /// "Sync Issues" panel — visible only when the FPE has recorded
+    /// failed uploads/modifications/deletes for this connection. Tinted
+    /// orange so it draws the eye; rows show a Dismiss button so the
+    /// user can clear individual entries after acknowledging them.
+    @ViewBuilder
+    private var syncIssuesSection: some View {
+        let _ = list.syncFailureVersion
+        let failures = list.syncFailures(for: connection.id)
+        if !failures.isEmpty {
+            GroupBox {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Label("Sync Issues", systemImage: "exclamationmark.triangle.fill")
+                            .font(.headline)
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button("Clear all") {
+                            list.clearAllSyncFailures(for: connection.id)
+                        }
+                        .controlSize(.small)
+                    }
+                    Text("Some files didn't reach the server. Your local copy is fine, but the server didn't receive them — try again or check your connection.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Divider()
+                    ForEach(failures.reversed()) { failure in
+                        syncIssueRow(failure)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.orange.opacity(0.08))
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func syncIssueRow(_ failure: SyncFailure) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "doc.fill")
+                .foregroundStyle(.orange)
+                .font(.callout)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(failure.filename)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text("·")
+                        .foregroundStyle(.secondary)
+                    Text("\(failure.kind.verb) failed")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("·")
+                        .foregroundStyle(.secondary)
+                    Text(RelativeTime.short(failure.at))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Text(failure.reason)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                Text(failure.path)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+            }
+            Spacer(minLength: 0)
+            Button("Dismiss") {
+                list.dismissSyncFailure(failure.id, on: connection.id)
+            }
+            .controlSize(.small)
+        }
+        .padding(.vertical, 2)
     }
 
     @ViewBuilder

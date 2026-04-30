@@ -166,8 +166,12 @@ private struct ConnectionRow: View {
         // gets its sidebar badge without needing a navigation round-trip.
         // Observing updateCheckVersion for the same reason — a just-landed
         // background update check should surface in the sidebar count.
+        // Observing syncFailureVersion so a newly-recorded FPE failure
+        // surfaces an orange ⚠︎ glyph here without a navigation round-trip.
         let _ = list.detectionVersion
         let _ = list.updateCheckVersion
+        let _ = list.syncFailureVersion
+        let failureCount = list.syncFailures(for: connection.id).count
         HStack(spacing: 8) {
             ConnectionStatusDot(status: status, isSelected: isSelected)
             Label {
@@ -177,6 +181,13 @@ private struct ConnectionRow: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            if failureCount > 0 {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .help("\(failureCount) sync issue\(failureCount == 1 ? "" : "s") — open this server for details")
+                    .accessibilityLabel("\(failureCount) sync issue\(failureCount == 1 ? "" : "s")")
+            }
             if let snapshot = list.modUpdateSnapshot(for: connection.id), snapshot.updateCount > 0 {
                 updateCountBadge(snapshot.updateCount)
             }

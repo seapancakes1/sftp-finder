@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Build, sign, notarize, staple, package, and Sparkle-sign a Moor release.
+# Build, sign, notarize, staple, package (PKG), and Sparkle-sign a Moor release.
 #
 # Usage:
 #   ./scripts/release.sh                # reads version from Moor/Info.plist
 #   ./scripts/release.sh 1.0.0          # explicit version
 #
 # Prerequisites (one-time, per machine):
-#   1. Install a "Developer ID Application" certificate for team 3VB6MP29FK
-#      from https://developer.apple.com/account/resources/certificates
-#      into your login Keychain.
+#   1. TWO certificates are needed, both from https://developer.apple.com/account/resources/certificates :
+#        • "Developer ID Application" — signs Moor.app (the app bundle itself).
+#        • "Developer ID Installer"   — signs Moor-<version>.pkg (the installer).
+#      Both must be for team 3VB6MP29FK and installed in your login Keychain.
+#      Verify with:
+#        security find-identity -v | grep "Developer ID"
 #
 #   2. Generate an app-specific password at https://appleid.apple.com and
 #      store it in Keychain:
@@ -18,7 +21,7 @@
 #             --password <app-specific-password>
 #
 #   3. Install toolchain:
-#         brew install xcodegen create-dmg
+#         brew install xcodegen
 #
 #   4. Sparkle's `sign_update` and `generate_keys` binaries ship inside the
 #      Sparkle SPM artifact bundle; this script auto-discovers them under
@@ -35,6 +38,12 @@
 #   6. Export env vars:
 #         export MOOR_APPLE_ID=you@example.com
 #         export MOOR_NOTARY_KEYCHAIN_PROFILE=moor-notary
+#
+# Why PKG instead of DMG:
+#   notarized DMGs can keep a com.apple.quarantine xattr even after first
+#   launch, which on macOS 26 prevents the File Provider extension from
+#   spawning (ExtensionKit error 2). PKGs install via Installer.app, which
+#   deposits files into /Applications without leaving the quarantine flag.
 
 set -euo pipefail
 
@@ -47,15 +56,23 @@ BUILD_DIR="build"
 ARCHIVE_PATH="$BUILD_DIR/Moor-$VERSION.xcarchive"
 EXPORT_PATH="$BUILD_DIR/export-$VERSION"
 APP_PATH="$EXPORT_PATH/Moor.app"
-DMG_PATH="$BUILD_DIR/Moor-$VERSION.dmg"
+PKG_PATH="$BUILD_DIR/Moor-$VERSION.pkg"
 
 : "${MOOR_APPLE_ID:?set MOOR_APPLE_ID to your Apple ID email}"
 : "${MOOR_NOTARY_KEYCHAIN_PROFILE:?run 'xcrun notarytool store-credentials' then export MOOR_NOTARY_KEYCHAIN_PROFILE}"
 
-if ! command -v create-dmg >/dev/null 2>&1; then
-    echo "✗ create-dmg not found. Install it: brew install create-dmg" >&2
+# Auto-detect the Developer ID Installer identity. Override with
+# INSTALLER_IDENTITY=… if you have multiple and want to pick explicitly.
+if [[ -z "${INSTALLER_IDENTITY:-}" ]]; then
+    INSTALLER_IDENTITY="$(security find-identity -v | awk -F'"' '/Developer ID Installer/ {print $2; exit}')"
+fi
+if [[ -z "$INSTALLER_IDENTITY" ]]; then
+    echo "✗ No 'Developer ID Installer' certificate found in Keychain." >&2
+    echo "  Create one at https://developer.apple.com/account/resources/certificates" >&2
+    echo "  (it's a separate cert type from 'Developer ID Application')." >&2
     exit 1
 fi
+echo "→ Using installer identity: $INSTALLER_IDENTITY"
 
 find_sparkle_tool() {
     # Prefer an explicit SPARKLE_BIN_DIR override; otherwise auto-discover
@@ -128,42 +145,44 @@ codesign --verify --deep --strict --verbose=2 "$CLEAN_PATH"
 spctl -a -vv "$CLEAN_PATH"
 xcrun stapler validate "$CLEAN_PATH"
 
-echo "→ Packaging formatted DMG via create-dmg"
-# create-dmg builds a proper installer DMG with a window layout, an icon for
-# Moor.app on the left, and an "Applications" alias on the right for the
-# drag-to-install flow.
-create-dmg \
-    --volname "Moor $VERSION" \
-    --window-pos 200 120 \
-    --window-size 540 380 \
-    --icon-size 96 \
-    --icon "Moor.app" 140 190 \
-    --hide-extension "Moor.app" \
-    --app-drop-link 400 190 \
-    --hdiutil-quiet \
-    "$DMG_PATH" \
-    "$CLEAN_PATH"
+echo "→ Building signed component .pkg with pkgbuild"
+# pkgbuild --component makes a single-component flat installer that drops
+# Moor.app into /Applications on install. --identifier becomes the BOM
+# receipt id the brew cask's `uninstall pkgutil:` stanza targets.
+pkgbuild \
+    --component "$CLEAN_PATH" \
+    --identifier io.moor.Moor \
+    --version "$VERSION" \
+    --install-location /Applications \
+    --sign "$INSTALLER_IDENTITY" \
+    "$PKG_PATH"
 
-echo "→ Notarizing the DMG itself (so Gatekeeper accepts the download too)"
-xcrun notarytool submit "$DMG_PATH" \
+echo "→ Verifying pkg signature"
+pkgutil --check-signature "$PKG_PATH" | head -20
+
+echo "→ Notarizing the .pkg (notarytool accepts pkg directly)"
+xcrun notarytool submit "$PKG_PATH" \
     --keychain-profile "$MOOR_NOTARY_KEYCHAIN_PROFILE" \
     --wait
-xcrun stapler staple "$DMG_PATH"
 
-echo "→ Signing DMG for Sparkle auto-update"
+echo "→ Stapling the .pkg"
+xcrun stapler staple "$PKG_PATH"
+xcrun stapler validate "$PKG_PATH"
+
+echo "→ Signing .pkg for Sparkle auto-update"
 SIGN_UPDATE="$(find_sparkle_tool sign_update)"
 if [[ -z "$SIGN_UPDATE" || ! -x "$SIGN_UPDATE" ]]; then
     echo "✗ Can't locate Sparkle's sign_update binary. Run xcodebuild -resolvePackageDependencies once, or set SPARKLE_BIN_DIR." >&2
     exit 1
 fi
-SIGNATURE_LINE="$("$SIGN_UPDATE" "$DMG_PATH")"
-DMG_LENGTH="$(stat -f%z "$DMG_PATH")"
-DMG_SHA256="$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')"
+SIGNATURE_LINE="$("$SIGN_UPDATE" "$PKG_PATH")"
+PKG_LENGTH="$(stat -f%z "$PKG_PATH")"
+PKG_SHA256="$(shasum -a 256 "$PKG_PATH" | awk '{print $1}')"
 
 echo ""
-echo "✓ Built $DMG_PATH"
-echo "  length: $DMG_LENGTH bytes"
-echo "  sha256: $DMG_SHA256"
+echo "✓ Built $PKG_PATH"
+echo "  length: $PKG_LENGTH bytes"
+echo "  sha256: $PKG_SHA256"
 echo ""
 echo "---- appcast.xml entry (paste into <channel>…</channel>) -----------------"
 cat <<APPCAST
@@ -175,9 +194,10 @@ cat <<APPCAST
                 <!-- TODO: release notes for $VERSION -->
             ]]></description>
             <enclosure
-                url="https://github.com/seapancakes1/sftp-finder/releases/download/v$VERSION/Moor-$VERSION.dmg"
+                url="https://github.com/seapancakes1/sftp-finder/releases/download/v$VERSION/Moor-$VERSION.pkg"
                 sparkle:version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Moor/Info.plist)"
                 sparkle:shortVersionString="$VERSION"
+                sparkle:installationType="package"
                 type="application/octet-stream"
                 $SIGNATURE_LINE />
         </item>
@@ -185,6 +205,9 @@ APPCAST
 echo "--------------------------------------------------------------------------"
 echo ""
 echo "Next steps:"
-echo "  1. Create a GitHub Release tagged v$VERSION and attach Moor-$VERSION.dmg."
-echo "  2. Paste the <item> block above into appcast.xml (inside <channel>)."
-echo "  3. Commit + push appcast.xml so the feed URL picks it up."
+echo "  1. Update the Homebrew cask at seapancakes1/homebrew-moor:"
+echo "       version \"$VERSION\""
+echo "       sha256 \"$PKG_SHA256\""
+echo "  2. Create a GitHub Release tagged v$VERSION and attach Moor-$VERSION.pkg."
+echo "  3. Paste the <item> block above into appcast.xml (inside <channel>)."
+echo "  4. Commit + push appcast.xml so the feed URL picks it up."

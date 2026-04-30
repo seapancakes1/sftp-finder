@@ -213,10 +213,16 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         let isDirectory = itemTemplate.contentType == .folder
         let templateSize = (itemTemplate.documentSize ?? nil)?.int64Value
         Task {
+            // Best-known target path for failure reporting. Starts as just the
+            // filename in case `client(for:)` throws before we resolve the
+            // server-rooted parent; upgraded to the full remote path as soon
+            // as we have enough state to compute it.
+            var recordedPath = filename
             do {
                 let (client, connection) = try await client(for: serverID)
                 let parentPath = Self.parentPath(for: parentLocation, rootOf: connection)
                 let newPath = RemotePath.appending(filename, to: parentPath)
+                recordedPath = newPath
                 if isDirectory {
                     try await client.createDirectory(at: newPath)
                 } else {
@@ -237,6 +243,13 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 )
                 completionHandler(created, [], false, nil)
             } catch {
+                Self.recordSyncFailure(
+                    kind: .create,
+                    serverID: serverID,
+                    path: recordedPath,
+                    filename: filename,
+                    error: error
+                )
                 completionHandler(nil, [], false, FileProviderErrorMapper.map(error))
             }
         }
@@ -264,6 +277,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         let isDirectory = item.contentType == .folder
         let sizeHint = (item.documentSize ?? nil)?.int64Value
         Task {
+            // Track the most-specific path we know for failure reporting,
+            // and which kind of operation is in flight (rename vs upload).
+            var recordedPath = oldPath
+            var failureKind: SyncFailure.Kind = .modify
             do {
                 let (client, connection) = try await client(for: serverID)
                 let newParentPath = Self.parentPath(for: parentLocation, rootOf: connection)
@@ -271,10 +288,13 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 
                 let pathChanged = changedFields.contains(.parentItemIdentifier) || changedFields.contains(.filename)
                 if pathChanged && oldPath != newPath {
+                    failureKind = .rename
                     try await client.rename(from: oldPath, to: newPath)
                     let oldParentPath = RemotePath.parent(of: oldPath)
                     childCountCache.invalidate(serverID: serverID, path: oldParentPath)
                     childCountCache.invalidate(serverID: serverID, path: newParentPath)
+                    recordedPath = newPath
+                    failureKind = .modify
                 }
                 if changedFields.contains(.contents), let newContents {
                     try await client.uploadFile(at: newContents, to: newPath)
@@ -290,6 +310,13 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 )
                 completionHandler(modified, [], false, nil)
             } catch {
+                Self.recordSyncFailure(
+                    kind: failureKind,
+                    serverID: serverID,
+                    path: recordedPath,
+                    filename: newName,
+                    error: error
+                )
                 completionHandler(nil, [], false, FileProviderErrorMapper.map(error))
             }
         }
@@ -335,6 +362,13 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 childCountCache.invalidate(serverID: serverID, path: RemotePath.parent(of: path))
                 completionHandler(nil)
             } catch {
+                Self.recordSyncFailure(
+                    kind: .delete,
+                    serverID: serverID,
+                    path: path,
+                    filename: RemotePath.filename(of: path),
+                    error: error
+                )
                 completionHandler(FileProviderErrorMapper.map(error))
             }
         }
@@ -351,6 +385,50 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         let active = all.filter { enabled.isEnabled(pluginID: $0.pluginID, default: true) }
         guard !active.isEmpty else { return nil }
         return ProtectedPathMatcher.match(deletePath: path, against: active)
+    }
+
+    /// Persists a failed File Provider operation to `SyncFailureStore`,
+    /// flips the connection's shared status to `.failed`, and — only if the
+    /// main app is already running — deep-links it via `moor://sync-failed`
+    /// so the user gets an immediate "Sync Issues" surface in the app and a
+    /// Notification Center alert. We deliberately don't re-launch a closed
+    /// app on every error: the failure is persisted in App Group
+    /// UserDefaults so it surfaces the next time the user opens Moor.
+    private static func recordSyncFailure(
+        kind: SyncFailure.Kind,
+        serverID: UUID,
+        path: String,
+        filename: String,
+        error: Error
+    ) {
+        let reason = HumanErrorFormatter.describe(error)
+        let failure = SyncFailure(
+            kind: kind,
+            path: path,
+            filename: filename,
+            reason: reason
+        )
+        SyncFailureStore().record(failure, connectionID: serverID)
+        ConnectionStatusStore().write(.failed, connectionID: serverID)
+        MoorLog.fileProvider.error(
+            "sync failure recorded: kind=\(kind.rawValue, privacy: .public) server=\(serverID, privacy: .public) path=\(path, privacy: .public) reason=\(reason, privacy: .public)"
+        )
+
+        let isMainAppRunning = NSWorkspace.shared.runningApplications.contains { app in
+            app.bundleIdentifier == "io.moor.Moor"
+        }
+        guard isMainAppRunning else { return }
+
+        var components = URLComponents()
+        components.scheme = "moor"
+        components.host = "sync-failed"
+        components.queryItems = [
+            URLQueryItem(name: "server", value: serverID.uuidString),
+            URLQueryItem(name: "failure", value: failure.id.uuidString)
+        ]
+        if let url = components.url {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     /// Deep-links the main app to show the delete-confirmation sheet. Uses
