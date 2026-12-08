@@ -217,8 +217,12 @@ public final class SQLiteDatabase {
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX
         let rc = sqlite3_open_v2(path ?? ":memory:", &db, flags, nil)
         guard rc == SQLITE_OK, let db else {
-            let message = db.map { String(cString: sqlite3_errmsg($0)) } ?? "out of memory"
-            if let db { sqlite3_close_v2(db) }
+            var message = db.map { String(cString: sqlite3_errmsg($0)) } ?? "out of memory"
+            if let db {
+                let osError = sqlite3_system_errno(db)
+                if osError != 0 { message += " (errno \(osError): \(String(cString: strerror(osError))))" }
+                sqlite3_close_v2(db)
+            }
             throw SQLiteError(code: rc, message: message)
         }
         handle = db

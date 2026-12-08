@@ -99,6 +99,10 @@ public actor SyncEngine {
     private let clock: @Sendable () -> Date
 
     private var servers: [UUID: ServerEntry] = [:]
+    /// False until the first `configure`. Until then the engine doesn't
+    /// know which servers exist, and an empty answer would tell the system
+    /// every server folder was deleted, so calls fail as retryable instead.
+    private var isConfigured = false
     private var scheduler: ScanScheduler
     private var materializedKnown = false
     private var busyServers: Set<UUID> = []
@@ -288,7 +292,22 @@ public actor SyncEngine {
         } catch {
             throw SyncError.from(error)
         }
+        if !isConfigured {
+            isConfigured = true
+            // Calls refused while unconfigured put the system into backoff.
+            let signaler = self.signaler
+            Task { await signaler.signalErrorsResolved() }
+            changed = true
+        }
         if changed { scheduleSignal() }
+    }
+
+    public var hasConfiguration: Bool { isConfigured }
+
+    private func requireConfigured() throws {
+        guard isConfigured else {
+            throw SyncError.serverUnreachable("Moor hasn't loaded its server list yet. If this Mac is locked, unlock it.")
+        }
     }
 
     /// Unique, Finder-safe folder names for the umbrella domain.
@@ -542,6 +561,7 @@ public actor SyncEngine {
     }
 
     public func item(for id: SyncItemID) throws -> SyncItem {
+        try requireConfigured()
         do {
             switch (id, domain) {
             case (.root, .umbrella):
@@ -577,6 +597,7 @@ public actor SyncEngine {
     /// old. If the server is unreachable, serves the last listing, or throws
     /// when there is none.
     public func enumerateContainer(_ id: SyncItemID) async throws -> [SyncItem] {
+        try requireConfigured()
         do {
             if case (.root, .umbrella) = (id, domain) {
                 return servers.values
@@ -696,6 +717,7 @@ public actor SyncEngine {
     /// Full enumeration of everything known, for a fresh working-set
     /// enumeration (first launch, or after an anchor expired).
     public func workingSetPage(after cursor: Int64?, limit: Int) throws -> WorkingSetPage {
+        try requireConfigured()
         do {
             var items: [SyncItem] = []
             if cursor == nil, case .umbrella = domain {
@@ -718,6 +740,7 @@ public actor SyncEngine {
     /// is from another store or was compacted away; the system then
     /// re-enumerates the working set from scratch.
     public func changes(since anchorData: Data, limit: Int) throws -> ChangeSet {
+        try requireConfigured()
         do {
             let anchor: SyncAnchor
             do {
@@ -792,6 +815,7 @@ public actor SyncEngine {
     /// the given folders, or the parents of given files, right away and
     /// waits for the results.
     public func refresh(_ ids: [SyncItemID]) async throws {
+        try requireConfigured()
         var targets: [Int64] = []
         for id in ids {
             switch (id, domain) {
@@ -847,6 +871,7 @@ public actor SyncEngine {
     /// and returns the file plus the item describing exactly what was
     /// downloaded.
     public func fetchContents(_ id: SyncItemID, into directory: URL, progress: TransferProgress?) async throws -> (URL, SyncItem) {
+        try requireConfigured()
         let destination = directory.appendingPathComponent("fetch-\(UUID().uuidString)")
         do {
             guard case .row(let rowID) = id else { throw SyncError.noSuchItem }
@@ -897,6 +922,7 @@ public actor SyncEngine {
     }
 
     public func createItem(_ request: CreateRequest, progress: TransferProgress?) async throws -> SyncItem {
+        try requireConfigured()
         var target: IssueTarget?
         do {
             if Self.isExcludedName(request.filename) { throw SyncError.excludedFromSync }
@@ -985,6 +1011,7 @@ public actor SyncEngine {
     // MARK: - Modify
 
     public func modifyItem(_ request: ModifyRequest, progress: TransferProgress?) async throws -> ModifyResult {
+        try requireConfigured()
         var target: IssueTarget?
         var issueKind = SyncIssue.Kind.update
         do {
@@ -1112,6 +1139,7 @@ public actor SyncEngine {
     // MARK: - Delete
 
     public func deleteItem(_ id: SyncItemID, baseContentVersion: Data?, recursive: Bool) async throws {
+        try requireConfigured()
         var target: IssueTarget?
         do {
             switch id {

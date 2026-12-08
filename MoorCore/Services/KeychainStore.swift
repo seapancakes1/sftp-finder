@@ -74,6 +74,27 @@ public struct KeychainStore: Sendable {
         }
     }
 
+    /// Moves every item under this service to the current access class
+    /// (`AfterFirstUnlockThisDeviceOnly`). Items saved by older versions
+    /// used the default "when unlocked" class, which the File Provider
+    /// extension can't read while the Mac is locked, so Finder sync stopped
+    /// whenever the screen locked. Only succeeds while the Mac is unlocked;
+    /// safe to call repeatedly.
+    @discardableResult
+    public func upgradeAccessibility() -> OSStatus {
+        var query = baseQuery(account: "")
+        query.removeValue(forKey: kSecAttrAccount as String)
+        // Same as `set`: updates match without the group attribute.
+        query.removeValue(forKey: kSecAttrAccessGroup as String)
+        var attributes: [String: Any] = [:]
+        applyAccessibleAttribute(to: &attributes)
+        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status != errSecSuccess && status != errSecItemNotFound {
+            MoorLog.app.error("Keychain accessibility upgrade failed: \(status, privacy: .public)")
+        }
+        return status
+    }
+
     /// Deletes every item under this store's service. Tests use it to
     /// clean up their throwaway services.
     public func removeAllItems() throws {

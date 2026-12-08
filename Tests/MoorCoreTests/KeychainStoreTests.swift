@@ -24,6 +24,16 @@ final class KeychainStoreTests: XCTestCase {
         XCTAssertNoThrow(try store.removeAllItems(), "removing from an empty service is fine")
     }
 
+    func testUpgradeAccessibilityKeepsValues() throws {
+        let store = makeStore()
+        try store.set("one", for: "a")
+        try store.set("two", for: "b")
+        XCTAssertEqual(store.upgradeAccessibility(), errSecSuccess)
+        XCTAssertEqual(try store.string(for: "a"), "one")
+        XCTAssertEqual(try store.string(for: "b"), "two")
+        XCTAssertEqual(store.upgradeAccessibility(), errSecSuccess, "running it again is harmless")
+    }
+
     func makeStore() -> KeychainStore {
         // accessGroup is nil in tests — the xctest host isn't in the shared keychain group.
         KeychainStore(service: testService, accessGroup: nil)

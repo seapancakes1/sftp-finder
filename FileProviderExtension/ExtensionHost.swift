@@ -25,6 +25,7 @@ final class ExtensionHost: @unchecked Sendable {
         var lastReload: Date?
         var handledRescans: [UUID: Date] = [:]
         var readyTask: Task<Void, Never>?
+        var retryTask: Task<Void, Never>?
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -58,13 +59,28 @@ final class ExtensionHost: @unchecked Sendable {
     /// engine that doesn't know its servers yet.
     func start() {
         let task = Task { [self] in
-            await reloadConfiguration(force: true)
+            let loaded = await reloadConfiguration(force: true)
             await engine.start()
+            if !loaded { retryConfigurationUntilLoaded() }
             if let manager = NSFileProviderManager(for: domain) {
                 await MaterializedSetReader.refresh(manager: manager, engine: engine)
             }
         }
         state.withLock { $0.readyTask = task }
+    }
+
+    /// The server list can be unreadable at launch (a Mac that hasn't been
+    /// unlocked since boot, or items saved with an older access class).
+    /// Until it loads, the engine refuses calls as retryable; keep trying.
+    private func retryConfigurationUntilLoaded() {
+        let task = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(10))
+                guard let self else { return }
+                if await self.reloadConfiguration(force: true) { return }
+            }
+        }
+        state.withLock { $0.retryTask = task }
     }
 
     func ready() async -> SyncEngine {
@@ -74,6 +90,7 @@ final class ExtensionHost: @unchecked Sendable {
     }
 
     func shutdown() {
+        state.withLock { $0.retryTask?.cancel() }
         Task { [engine] in await engine.stop() }
         let pools = state.withLock { state -> [Pool] in
             let all = Array(state.pools.values)
@@ -99,17 +116,24 @@ final class ExtensionHost: @unchecked Sendable {
         if let manager = NSFileProviderManager(for: domain) {
             do {
                 let directory = try manager.stateDirectoryURL()
+                // SQLite won't create missing parents; a new domain's state
+                // directory may not exist yet.
+                try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                 let url = directory.appendingPathComponent("metadata-v2.sqlite")
                 do {
                     return try MetadataStore(url: url)
                 } catch {
                     // A damaged index is only a cache of the server. Start over;
                     // the new epoch makes the system re-enumerate.
-                    MoorLog.fileProvider.error("Metadata store unusable, recreating: \(String(describing: error), privacy: .public)")
+                    MoorLog.fileProvider.error("Metadata store at \(url.path, privacy: .public) unusable, recreating: \(String(describing: error), privacy: .public)")
                     for suffix in ["", "-wal", "-shm"] {
                         try? FileManager.default.removeItem(at: URL(fileURLWithPath: url.path + suffix))
                     }
-                    if let store = try? MetadataStore(url: url) { return store }
+                    do {
+                        return try MetadataStore(url: url)
+                    } catch {
+                        MoorLog.fileProvider.error("Metadata store still unusable, keeping it in memory: \(String(describing: error), privacy: .public)")
+                    }
                 }
             } catch {
                 MoorLog.fileProvider.error("No state directory: \(String(describing: error), privacy: .public)")
@@ -126,14 +150,16 @@ final class ExtensionHost: @unchecked Sendable {
 
     // MARK: - Configuration
 
-    func reloadConfiguration(force: Bool) async {
+    /// Returns false when the server list couldn't be read.
+    @discardableResult
+    func reloadConfiguration(force: Bool) async -> Bool {
         let now = Date()
         let shouldRun = state.withLock { state -> Bool in
             if !force, let last = state.lastReload, now.timeIntervalSince(last) < 3 { return false }
             state.lastReload = now
             return true
         }
-        guard shouldRun else { return }
+        guard shouldRun else { return true }
 
         let connections: [ServerConnection]
         do {
@@ -142,7 +168,7 @@ final class ExtensionHost: @unchecked Sendable {
             // Never treat an unreadable list as an empty one: that would
             // delete every server folder from Finder.
             MoorLog.fileProvider.error("Couldn't read connections: \(String(describing: error), privacy: .public)")
-            return
+            return false
         }
         let relevant = connections.filter { connection in
             switch kind {
@@ -187,10 +213,13 @@ final class ExtensionHost: @unchecked Sendable {
             MoorLog.fileProvider.info("Configured \(servers.count, privacy: .public) server(s) for \(self.domain.identifier.rawValue, privacy: .public)")
         } catch {
             MoorLog.fileProvider.error("configure failed: \(String(describing: error), privacy: .public)")
+            for fileSystem in retired { await Self.retire(fileSystem) }
+            return false
         }
         for fileSystem in retired {
             await Self.retire(fileSystem)
         }
+        return true
     }
 
     /// Credentials are read on every connect (SFTP), so a Keychain that's

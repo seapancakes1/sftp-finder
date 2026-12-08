@@ -193,7 +193,17 @@ final class ConnectionListViewModel: ObservableObject {
         ConnectionChangeNotifier.observe { [weak self] in
             Task { @MainActor in await self?.refresh() }
         }
+        // Keychain items saved by older versions can only be upgraded while
+        // the Mac is unlocked; refresh() retries the upgrade, then signals
+        // the extension, which may be waiting to read its server list.
+        unlockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in await self?.refresh() }
+        }
     }
+
+    private var unlockObserver: NSObjectProtocol?
 
     convenience init() {
         // ConnectionStore lives in the shared Keychain access group — same
@@ -215,6 +225,8 @@ final class ConnectionListViewModel: ObservableObject {
         }
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
+            // Retried on every refresh: it only works while unlocked.
+            await Task.detached { KeychainStore().upgradeAccessibility() }.value
             self.connections = await self.manager.list()
             await self.bootstrapDomainsOnce()
             await self.syncDomains()

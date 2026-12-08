@@ -19,6 +19,11 @@ final class SyncEngineTests: XCTestCase {
         server = .test("Survival", root: "/srv")
         engine = try makeEngine(domain: .umbrella)
         try await engine.configure(servers: [server], fileSystems: [server.id: fs])
+        // The first configure lifts any backoff (one errorsResolved signal,
+        // sent from a task); let it land so tests count from a settled state.
+        for _ in 0..<100 where signaler.errorResolvedSignals == 0 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
     }
 
     private func makeEngine(domain: SyncDomainKind, hooks: SyncEngineHooks = SyncEngineHooks()) throws -> SyncEngine {
@@ -296,6 +301,39 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertEqual(fs.text("/srv/" + conflictName), "motd=from-mac")
     }
 
+    // MARK: - Before configuration
+
+    func test_unconfiguredEngineRefusesRetryablyInsteadOfReportingNothing() async throws {
+        let fresh = try makeEngine(domain: .umbrella)
+        for call in ["root", "workingSet", "item"] {
+            do {
+                switch call {
+                case "root": _ = try await fresh.enumerateContainer(.root)
+                case "workingSet": _ = try await fresh.workingSetPage(after: nil, limit: 100)
+                default: _ = try await fresh.item(for: .server(server.id))
+                }
+                XCTFail("\(call): an unconfigured engine must not answer")
+            } catch let error as SyncError {
+                guard case .serverUnreachable = error else { return XCTFail("\(call): \(error)") }
+            }
+        }
+        let resolvedBefore = signaler.errorResolvedSignals
+        try await fresh.configure(servers: [server], fileSystems: [server.id: fs])
+        let items = try await fresh.enumerateContainer(.root)
+        XCTAssertEqual(items.map(\.filename), ["Survival"])
+        for _ in 0..<100 where signaler.errorResolvedSignals == resolvedBefore {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertGreaterThan(signaler.errorResolvedSignals, resolvedBefore, "the system's backoff must be lifted")
+    }
+
+    func test_configuringWithNoServersIsStillConfigured() async throws {
+        let fresh = try makeEngine(domain: .umbrella)
+        try await fresh.configure(servers: [], fileSystems: [:])
+        let items = try await fresh.enumerateContainer(.root)
+        XCTAssertEqual(items, [])
+    }
+
     // MARK: - Sync issues
 
     private struct IssueLog {
@@ -516,7 +554,7 @@ final class SyncEngineTests: XCTestCase {
         clock.advance(10)
         _ = try await engine.enumerateContainer(mods.id)
         try await Task.sleep(for: .milliseconds(50))
-        XCTAssertEqual(signaler.errorResolvedSignals, 1)
+        XCTAssertEqual(signaler.errorResolvedSignals, 2, "one from the first configure, one from recovering")
         let folder = try await engine.item(for: .server(server.id))
         XCTAssertEqual(folder.decoration, .connected)
     }

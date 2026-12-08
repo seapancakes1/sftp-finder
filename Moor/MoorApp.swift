@@ -9,6 +9,9 @@ import Sparkle
 @main
 enum MoorEntryPoint {
     static func main() {
+        // Older versions saved Keychain items that can't be read while the
+        // Mac is locked; move them to the class the extension needs.
+        KeychainStore().upgradeAccessibility()
         let arguments = CommandLine.arguments
         if arguments.count > 1, arguments[1] == "--cli" {
             MoorCLI.runAndExit(Array(arguments.dropFirst(2)))
