@@ -1,3 +1,4 @@
+import ServiceManagement
 import SwiftUI
 import MoorCore
 
@@ -8,7 +9,7 @@ struct SettingsView: View {
         TabView {
             GeneralSettingsView()
                 .tabItem { Label("General", systemImage: "gearshape") }
-                .frame(width: 460, height: 320)
+                .frame(width: 460, height: 420)
 
             NotificationSettingsView()
                 .tabItem { Label("Notifications", systemImage: "bell") }
@@ -125,6 +126,10 @@ private struct GeneralSettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
+            }
+
+            Section {
+                OpenAtLoginToggle()
             }
 
             Section("Minecraft") {
@@ -264,5 +269,52 @@ private struct TrustedHostsView: View {
             return "\(connection.nickname) (\(host.host):\(String(host.port)))"
         }
         return "\(host.host):\(String(host.port))"
+    }
+}
+
+/// Registers Moor as a login item. While Moor runs it wakes the Finder
+/// extension if the system ends it, so changes made on servers keep
+/// arriving; at login means that also holds after a restart.
+private struct OpenAtLoginToggle: View {
+    @State private var status = SMAppService.mainApp.status
+    @State private var errorMessage: String?
+
+    var body: some View {
+        Toggle("Open Moor at login", isOn: Binding(
+            get: { status == .enabled || status == .requiresApproval },
+            set: { setEnabled($0) }
+        ))
+        Text("Moor keeps Finder up to date with changes made on your servers while it's running, including from the menu bar.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        if status == .requiresApproval {
+            HStack {
+                Label("Allow Moor in Login Items to finish.", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                Button("Open Login Items") { SMAppService.openSystemSettingsLoginItems() }
+                    .buttonStyle(.link)
+                    .font(.caption)
+            }
+        }
+        if let errorMessage {
+            Text(errorMessage)
+                .font(.caption)
+                .foregroundStyle(.red)
+        }
+    }
+
+    private func setEnabled(_ enabled: Bool) {
+        errorMessage = nil
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            errorMessage = "Couldn't change the login item: \(error.localizedDescription)"
+        }
+        status = SMAppService.mainApp.status
     }
 }

@@ -1332,6 +1332,9 @@ final class ConnectionListViewModel: ObservableObject {
         } catch {
             MoorLog.app.error("Reset Finder failed: \(String(describing: error), privacy: .public)")
         }
+        // The reset re-adds only the umbrella domain; bring back servers
+        // that have their own Finder location.
+        await syncDomains()
     }
 
     // MARK: - Domain bootstrap
