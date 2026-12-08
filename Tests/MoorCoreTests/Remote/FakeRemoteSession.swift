@@ -64,7 +64,7 @@ final class FakeRemoteSession: RemoteSession, Sendable {
             throw RemoteError.cancelled
         }
         defer { lock.release() }
-        guard isAlive else { throw RemoteError.connectionLost("fake session \(id) is dead") }
+        guard isAlive else { throw RemoteSessionClosedBeforeSending(reason: "fake session \(id) is dead") }
         do {
             return try await body()
         } catch let error as RemoteError {
@@ -92,7 +92,7 @@ final class FakeRemoteSession: RemoteSession, Sendable {
                 return s.dieDuringNextUpload
             }
             if die {
-                server.serverWrite(RemotePath.appending(temporaryName, to: RemotePath.parent(of: path)), contents: Data("partial".utf8))
+                server.serverWrite(RemotePath.appending(temporaryName, to: RemotePath.parent(of: path)), contents: Data("p".utf8))
                 throw RemoteError.connectionLost("dropped mid-upload")
             }
             return try await server.upload(from: localURL, to: path, progress: progress)

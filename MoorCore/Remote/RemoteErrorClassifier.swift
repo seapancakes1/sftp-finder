@@ -72,6 +72,7 @@ import NIOSSH
 public enum RemoteErrorClassifier {
     /// Errors raised while a session exists.
     public static func classify(_ error: any Error, operation: String, path: String) -> RemoteError {
+        if let closed = error as? RemoteSessionClosedBeforeSending { return .connectionLost(closed.reason) }
         switch category(of: error, operation: operation, path: path) {
         case .remote(let remote): return remote
         case .transport(let message): return .connectionLost(message)

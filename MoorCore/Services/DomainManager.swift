@@ -222,7 +222,7 @@ public struct DomainManager: Sendable {
     public func userVisibleURL(connectionID: UUID, path: String) async throws -> URL? {
         guard let base = try await userVisibleURL(for: connectionID) else { return nil }
         let connection = (try? ConnectionStore().load())?.first { $0.id == connectionID }
-        let root = RemotePath.normalize(connection?.defaultRemotePath ?? RemotePath.rootPath)
+        let root = RemotePath.normalizeUserInput(connection?.defaultRemotePath ?? RemotePath.rootPath)
         let target = RemotePath.normalize(path)
         guard let relative = Self.relativePath(of: target, under: root) else { return base }
         return relative.isEmpty ? base : base.appendingPathComponent(relative)

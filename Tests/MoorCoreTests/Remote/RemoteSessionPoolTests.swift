@@ -125,6 +125,21 @@ final class RemoteSessionPoolTests: XCTestCase {
         XCTAssertTrue(server.exists("/d"))
     }
 
+    func testRequestsThatNeverReachedTheServerAreResent() async throws {
+        let pool = makePool()
+        server.serverWrite("/f", contents: Data())
+        _ = try await pool.list("/")
+        // The control session closed (say, a cancelled request ahead of
+        // these had to abort it): a rename queued behind it was never sent,
+        // so it goes out on a fresh session even though rename isn't
+        // idempotent.
+        factory.sessions[0].kill()
+        try await pool.rename("/f", to: "/g")
+        XCTAssertTrue(server.exists("/g"))
+        XCTAssertEqual(server.callCount(.rename), 1, "sent exactly once")
+        XCTAssertEqual(factory.connectCount, 2)
+    }
+
     func testNonSessionErrorsAreNotRetried() async throws {
         let pool = makePool()
         await assertThrows(.notFound(path: "/missing")) { try await pool.stat("/missing") }

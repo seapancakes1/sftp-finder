@@ -40,12 +40,21 @@ public struct KnownHostStore: Sendable {
         try Self.lock.withLock { try load() }.first(where: { $0.connectionID == connectionID })
     }
 
+    /// The lock covers this process only, and the app and the extension
+    /// share the item: a save from the other process landing between this
+    /// one's read and write would drop this entry. So read back, and merge
+    /// again if it's missing.
     public func trust(_ host: KnownHost) throws {
         try Self.lock.withLock {
-            var hosts = try load()
-            hosts.removeAll(where: { $0.connectionID == host.connectionID })
-            hosts.append(host)
-            try save(hosts)
+            for _ in 0..<3 {
+                var hosts = try load()
+                hosts.removeAll(where: { $0.connectionID == host.connectionID })
+                hosts.append(host)
+                try save(hosts)
+                let saved = try load().first(where: { $0.connectionID == host.connectionID })
+                if saved?.fingerprintSHA256 == host.fingerprintSHA256 { return }
+            }
+            throw KnownHostStoreUnreadable(detail: "another process kept replacing the list")
         }
     }
 
@@ -57,9 +66,13 @@ public struct KnownHostStore: Sendable {
         }
     }
 
-    public func updateLastVerified(_ host: KnownHost) {
+    /// Saved at most once a day: every connect from the app and the
+    /// extension verifies, and each save is a read-modify-write of the
+    /// shared list that could race the other process.
+    public func updateLastVerified(_ host: KnownHost, now: Date = Date()) {
+        if now.timeIntervalSince(host.lastVerified) < 24 * 60 * 60 { return }
         var updated = host
-        updated.lastVerified = Date()
+        updated.lastVerified = now
         try? trust(updated)
     }
 

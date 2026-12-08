@@ -78,6 +78,14 @@ public actor FTPFileSystem: RemoteFileSystem {
             _ = try await execute(
                 CurlRequest(url: fileURL(p), body: .download(handle), deadline: .transfer),
                 path: p, intent: .read, operation: "download", progress: progress)
+        } catch RemoteError.notFound(let missing) {
+            try? handle.close()
+            try? fm.removeItem(at: localURL)
+            // RETR answers 550 for "not readable" too. The file was just
+            // stat'ed, so if it's still there, say so: "not found" would make
+            // Finder delete it, and the next scan would bring it back.
+            if (try? await existing(p)) != nil { throw RemoteError.permissionDenied(path: p) }
+            throw RemoteError.notFound(path: missing)
         } catch {
             try? handle.close()
             try? fm.removeItem(at: localURL)
@@ -106,6 +114,7 @@ public actor FTPFileSystem: RemoteFileSystem {
         defer { try? handle.close() }
 
         let failure: Error
+        var uploaded = false
         do {
             do {
                 _ = try await exec(
@@ -118,14 +127,23 @@ public actor FTPFileSystem: RemoteFileSystem {
                 }
                 throw translate(f, path: p, intent: .write, operation: "upload")
             }
+            uploaded = true
             try await moveOver(tempPath, to: p)
             return try await stat(p)
         } catch {
             failure = error
         }
         // Cleanup must run even when the caller was cancelled, so it goes
-        // through a detached task, which doesn't inherit cancellation.
-        await Task.detached { [self] in await removeQuietly(tempPath) }.value
+        // through a detached task, which doesn't inherit cancellation. A
+        // complete upload whose target is missing (a replace that couldn't
+        // put the old file back) is the only copy of the new content: keep it.
+        await Task.detached { [self] in
+            if uploaded, (try? await existing(p)) == nil {
+                MoorLog.ftp.error("Kept \(tempPath, privacy: .public): the upload finished but \(p, privacy: .public) is missing")
+                return
+            }
+            await removeQuietly(tempPath)
+        }.value
         throw failure
     }
 
@@ -404,12 +422,25 @@ public actor FTPFileSystem: RemoteFileSystem {
             }
             if target.kind == .directory { throw RemoteError.wrongKind(path: to) }
         }
+        // Replace without ever deleting the old file before the new one is
+        // in place: rename it aside, rename the new one in, then delete the
+        // old one. If the second rename fails, put the old file back.
+        let aside = RemotePath.appending(
+            RemoteTempNaming.temporaryName(for: RemotePath.filename(of: to)),
+            to: RemotePath.parent(of: to))
         do {
-            _ = try await exec(command(["DELE \(FTPPathEncoding.commandArgument(to))"]))
-            _ = try await exec(command(renameCommands(from, to)))
+            _ = try await exec(command(renameCommands(to, aside)))
         } catch let f as CurlFailure {
             throw translate(f, path: to, intent: .write, operation: "upload")
         }
+        do {
+            _ = try await exec(command(renameCommands(from, to)))
+        } catch {
+            _ = try? await exec(command(renameCommands(aside, to)))
+            if let f = error as? CurlFailure { throw translate(f, path: to, intent: .write, operation: "upload") }
+            throw error
+        }
+        await removeQuietly(aside)
     }
 
     private func removeQuietly(_ p: String) async {

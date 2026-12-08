@@ -24,6 +24,15 @@ public protocol RemoteSession: AnyObject, RemoteFileSystem {
     func close(immediately: Bool) async
 }
 
+/// Thrown by a session that was already closed when an operation reached
+/// it, for example because a cancelled request ahead of it in the queue
+/// had to close the connection. Nothing was sent, so the pool may retry any
+/// operation on a fresh session, idempotent or not.
+public struct RemoteSessionClosedBeforeSending: Error, Sendable {
+    public let reason: String
+    public init(reason: String) { self.reason = reason }
+}
+
 /// Makes connected sessions. Injectable so pool behaviour can be tested
 /// without a server.
 public protocol RemoteSessionFactory: Sendable {

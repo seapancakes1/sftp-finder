@@ -38,6 +38,10 @@ public final class SFTPSession: RemoteSession, Sendable {
         public var connectDeadline: Duration = .seconds(30)
         /// Per server round trip of a metadata operation.
         public var metadataDeadline: Duration = .seconds(20)
+        /// A whole folder listing (realpath, opendir and one readdir per
+        /// ~100 entries, with no progress visible in between). Long enough
+        /// for ~60k entries at 100 ms per round trip.
+        public var listingDeadline: Duration = .seconds(60)
         /// Longest a transfer may go without a chunk completing.
         public var transferIdleDeadline: Duration = .seconds(30)
         public var downloadChunkSize: Int = 64 * 1024
@@ -246,6 +250,7 @@ public final class SFTPSession: RemoteSession, Sendable {
 
     private enum DeadlineKind {
         case metadata
+        case listing
         case transfer
     }
 
@@ -265,11 +270,17 @@ public final class SFTPSession: RemoteSession, Sendable {
 
         guard isHealthy else {
             let reason = state.withLock { $0.deathReason }
-            throw RemoteError.connectionLost("\(configuration.endpoint): \(reason.isEmpty ? "the connection closed" : reason)")
+            throw RemoteSessionClosedBeforeSending(
+                reason: "\(configuration.endpoint): \(reason.isEmpty ? "the connection closed" : reason)")
         }
         if Task.isCancelled { throw RemoteError.cancelled }
 
-        let limit = kind == .metadata ? configuration.metadataDeadline : configuration.transferIdleDeadline
+        let limit: Duration
+        switch kind {
+        case .metadata: limit = configuration.metadataDeadline
+        case .listing: limit = configuration.listingDeadline
+        case .transfer: limit = configuration.transferIdleDeadline
+        }
         let watchdog = OperationWatchdog(limit: limit) { [weak self] in
             self?.abort("\(operation) was aborted")
         }
@@ -303,7 +314,7 @@ public final class SFTPSession: RemoteSession, Sendable {
 
     public func list(_ path: String) async throws -> [RemoteItem] {
         let path = RemotePath.normalize(path)
-        return try await perform("list", path: path, .metadata) { watchdog in
+        return try await perform("list", path: path, .listing) { watchdog in
             let entries = try await rawList(path)
             watchdog.progressed()
             var items: [RemoteItem] = []
@@ -327,7 +338,7 @@ public final class SFTPSession: RemoteSession, Sendable {
 
     public func listUnresolved(_ path: String) async throws -> [RemoteItem] {
         let path = RemotePath.normalize(path)
-        return try await perform("list", path: path, .metadata) { _ in
+        return try await perform("list", path: path, .listing) { _ in
             try await rawList(path)
         }
     }
@@ -391,9 +402,11 @@ public final class SFTPSession: RemoteSession, Sendable {
     ///    the local file into it.
     /// 3. Rename it over the target. OpenSSH (SFTP v3) refuses to rename
     ///    onto an existing file, so if the rename fails and the target
-    ///    exists, remove the target and rename again. Between those two
-    ///    requests other clients briefly see no file at all: SFTP v3 has no
-    ///    atomic replace, and Citadel doesn't expose OpenSSH's
+    ///    exists, rename the target aside, rename the new file into place,
+    ///    then delete the old one; if the second rename fails, put the old
+    ///    file back. The old file is never deleted before the new one is in
+    ///    place. Between the two renames other clients briefly see no file:
+    ///    SFTP v3 has no atomic replace, and Citadel doesn't expose OpenSSH's
     ///    posix-rename@openssh.com extension.
     /// 4. stat the target and return it.
     /// On failure the temporary file is removed on a fresh deadline if the
@@ -421,6 +434,7 @@ public final class SFTPSession: RemoteSession, Sendable {
             watchdog.progressed()
 
             var tempExists = false
+            var tempComplete = false
             do {
                 let file: SFTPFile
                 do {
@@ -450,6 +464,7 @@ public final class SFTPSession: RemoteSession, Sendable {
                 try await file.close()
                 watchdog.progressed()
 
+                tempComplete = true
                 try await renameReplacing(tempPath, target, watchdog: watchdog)
                 tempExists = false
                 watchdog.progressed()
@@ -457,7 +472,13 @@ public final class SFTPSession: RemoteSession, Sendable {
             } catch {
                 if tempExists, watchdog.trip == .none, isHealthy {
                     watchdog.reset(limit: configuration.metadataDeadline)
-                    try? await sftp.remove(at: tempPath)
+                    // A complete upload is the only copy of the new content
+                    // when the target is gone (a replace that couldn't put
+                    // the old file back): keep it then.
+                    let targetPresent = (try? await probe(target)) != nil
+                    if !tempComplete || targetPresent {
+                        try? await sftp.remove(at: tempPath)
+                    }
                 }
                 throw error
             }
@@ -675,15 +696,29 @@ public final class SFTPSession: RemoteSession, Sendable {
         do {
             try await sftp.rename(at: temp, to: target)
         } catch let error where Self.statusCode(of: error) != nil {
-            // Refused because the target exists? Then replace it.
+            // Refused because the target exists? Then replace it, without
+            // ever deleting the old file before the new one is in place.
             watchdog.progressed()
             guard let existing = try await probe(target) else { throw error }
             if Self.kind(of: existing, longname: nil) == .directory {
                 throw RemoteError.wrongKind(path: target)
             }
-            try await sftp.remove(at: target)
+            let aside = RemotePath.appending(
+                RemoteTempNaming.temporaryName(for: RemotePath.filename(of: target)),
+                to: RemotePath.parent(of: target))
+            // If this fails (e.g. renames aren't allowed), nothing changed.
+            try await sftp.rename(at: target, to: aside)
             watchdog.progressed()
-            try await sftp.rename(at: temp, to: target)
+            do {
+                try await sftp.rename(at: temp, to: target)
+            } catch {
+                // Put the old file back. If even that fails, both copies stay
+                // under hidden names and the caller keeps the new one.
+                try? await sftp.rename(at: aside, to: target)
+                throw error
+            }
+            watchdog.progressed()
+            try? await sftp.remove(at: aside)
         }
     }
 

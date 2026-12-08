@@ -353,8 +353,11 @@ final class SFTPSessionIntegrationTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(1900))
         XCTAssertLessThan(elapsed, .seconds(6))
         XCTAssertFalse(session.isHealthy)
-        await assertThrows({ if case .connectionLost = $0 { return true } else { return false } }) {
-            try await session.list(f.scratch)
+        do {
+            _ = try await session.list(f.scratch)
+            XCTFail("a dead session must refuse new requests")
+        } catch is RemoteSessionClosedBeforeSending {
+            // Nothing was sent, so the pool may resend it on a new session.
         }
     }
 

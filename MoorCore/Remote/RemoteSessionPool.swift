@@ -195,7 +195,8 @@ public actor RemoteSessionPool: RemoteFileSystem {
                 return try await session.upload(from: localURL, to: target, temporaryName: temporaryName, progress: progress)
             } catch {
                 if !session.isReusable {
-                    self.removeOrphanedTemporary(RemotePath.appending(temporaryName, to: parent))
+                    let size = (try? localURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { Int64($0) }
+                    self.removeOrphanedTemporary(RemotePath.appending(temporaryName, to: parent), target: target, completeSize: size)
                 }
                 throw error
             }
@@ -250,6 +251,7 @@ public actor RemoteSessionPool: RemoteFileSystem {
         _ body: (any RemoteSession) async throws -> T
     ) async throws -> T {
         var attempt = 0
+        var unsent = 0
         while true {
             let session = try await session(in: control)
             do {
@@ -260,6 +262,12 @@ public actor RemoteSessionPool: RemoteFileSystem {
                 let remote = RemoteErrorClassifier.classify(error, operation: operation, path: path)
                 if remote.invalidatesSession {
                     discard(session, from: control)
+                    // Never reached the server (the session closed while this
+                    // waited behind another request): safe to resend anything.
+                    if error is RemoteSessionClosedBeforeSending, unsent < 2, !Task.isCancelled {
+                        unsent += 1
+                        continue
+                    }
                     if case .once = retry, attempt == 0, !Task.isCancelled {
                         attempt += 1
                         continue
@@ -404,10 +412,20 @@ public actor RemoteSessionPool: RemoteFileSystem {
         Task { await session.close(immediately: true) }
     }
 
-    private func removeOrphanedTemporary(_ path: String) {
+    /// Removes an upload's temporary file after its session died, over
+    /// another session. A complete temporary file whose target is missing
+    /// is the only copy of the new content (the session died mid-replace),
+    /// so it stays.
+    private func removeOrphanedTemporary(_ path: String, target: String, completeSize: Int64?) {
         guard !isShutDown else { return }
         Task.detached { [weak self] in
-            try? await self?.removeFile(path)
+            guard let self else { return }
+            let targetPresent = (try? await self.statNoRetry(target)) != nil
+            if !targetPresent, let completeSize, let temp = try? await self.statNoRetry(path), temp.size >= completeSize {
+                MoorLog.sftp.error("Kept \(path, privacy: .public): the upload finished but \(target, privacy: .public) is missing")
+                return
+            }
+            try? await self.removeFile(path)
         }
     }
 

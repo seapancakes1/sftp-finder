@@ -22,6 +22,12 @@ public enum RemotePath {
         return parentNormalized + "/" + trimmedName
     }
 
+    /// For paths a person typed (a connection's root folder, a CLI
+    /// argument): surrounding whitespace is a typo there, not a name.
+    public static func normalizeUserInput(_ path: String) -> String {
+        normalize(path.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
     public static func filename(of path: String) -> String {
         let normalized = normalize(path)
         guard normalized != rootPath else { return rootPath }
@@ -29,10 +35,11 @@ public enum RemotePath {
     }
 
     /// Collapses duplicate slashes, strips trailing slash (except root).
+    /// Never trims whitespace: "a " and " " are real names on a server, and
+    /// trimming would make them name a sibling or the parent.
     public static func normalize(_ path: String) -> String {
-        let stripped = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        if stripped.isEmpty { return rootPath }
-        let prefixed = stripped.hasPrefix("/") ? stripped : "/" + stripped
+        if path.isEmpty { return rootPath }
+        let prefixed = path.hasPrefix("/") ? path : "/" + path
         let collapsed = prefixed
             .split(separator: "/", omittingEmptySubsequences: true)
             .joined(separator: "/")

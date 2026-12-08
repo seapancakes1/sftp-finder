@@ -268,7 +268,7 @@ enum MoorCLI {
 
     private static func serverCommand(_ command: String, _ options: Options) async throws {
         let connection = try lookup(options)
-        let path = RemotePath.normalize(try options.required("path"))
+        let path = RemotePath.normalizeUserInput(try options.required("path"))
         let vault = CredentialVault()
         let fileSystem = try RemoteFileSystems.make(connection: connection, credentials: { try vault.resolve(for: connection) })
         do {
@@ -354,7 +354,7 @@ enum MoorCLI {
         let vault = CredentialVault()
         let fileSystem = try RemoteFileSystems.make(connection: connection, credentials: { try vault.resolve(for: connection) })
         do {
-            try await createDirectories(RemotePath.normalize(path), in: fileSystem)
+            try await createDirectories(RemotePath.normalizeUserInput(path), in: fileSystem)
         } catch {
             await fileSystem.shutdown()
             throw error

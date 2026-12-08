@@ -10,6 +10,16 @@ final class RemotePathTests: XCTestCase {
         XCTAssertEqual(RemotePath.normalize("//srv//www///"), "/srv/www")
     }
 
+    func testNormalizeKeepsWhitespaceInNames() {
+        XCTAssertEqual(RemotePath.normalize("/d/ "), "/d/ ")
+        XCTAssertEqual(RemotePath.normalize("/srv/a "), "/srv/a ")
+        XCTAssertEqual(RemotePath.filename(of: "/d/ "), " ")
+        XCTAssertEqual(RemotePath.filename(of: "/srv/a "), "a ")
+        XCTAssertEqual(RemotePath.parent(of: "/d/ "), "/d")
+        XCTAssertEqual(RemotePath.appending("a ", to: "/srv"), "/srv/a ")
+        XCTAssertEqual(RemotePath.normalizeUserInput("  /srv/mc/ \n"), "/srv/mc")
+    }
+
     func testParentAndFilename() {
         XCTAssertEqual(RemotePath.parent(of: "/srv/www/index.html"), "/srv/www")
         XCTAssertEqual(RemotePath.parent(of: "/srv"), "/")

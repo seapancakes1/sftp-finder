@@ -28,6 +28,7 @@ final class ConnectionFormModel: ObservableObject {
     @Published var portText: String = "22"
     @Published var username: String = ""
     @Published var defaultRemotePath: String = ""
+    private var trimmedRemotePath: String { defaultRemotePath.trimmingCharacters(in: .whitespacesAndNewlines) }
     @Published var finderPresentation: FinderPresentation = .umbrella
 
     @Published var authKind: AuthKind = .password
@@ -168,7 +169,7 @@ final class ConnectionFormModel: ObservableObject {
             port: resolvedPort,
             username: username.trimmingCharacters(in: .whitespaces),
             authentication: auth,
-            defaultRemotePath: defaultRemotePath.isEmpty ? nil : defaultRemotePath,
+            defaultRemotePath: trimmedRemotePath.isEmpty ? nil : trimmedRemotePath,
             finderPresentation: finderPresentation
         )
     }

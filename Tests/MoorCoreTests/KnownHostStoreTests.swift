@@ -37,6 +37,19 @@ final class KnownHostStoreTests: XCTestCase {
         XCTAssertEqual(try store.host(for: host.connectionID)?.fingerprintSHA256, "SHA256:abcdef")
     }
 
+    func testLastVerifiedIsSavedAtMostDaily() throws {
+        let store = makeStore()
+        let verified = Date(timeIntervalSince1970: 1_800_000_000)
+        let host = KnownHost(connectionID: UUID(), fingerprintSHA256: "SHA256:abc", algorithm: "ssh-ed25519",
+                             host: "example.com", port: 22, lastVerified: verified)
+        try store.trust(host)
+        store.updateLastVerified(host, now: verified.addingTimeInterval(3600))
+        XCTAssertEqual(try store.host(for: host.connectionID)?.lastVerified, verified, "no write within a day")
+        let later = verified.addingTimeInterval(25 * 3600)
+        store.updateLastVerified(host, now: later)
+        XCTAssertEqual(try store.host(for: host.connectionID)?.lastVerified, later)
+    }
+
     func testTrustReplacesExistingForSameConnection() throws {
         let store = makeStore()
         let id = UUID()

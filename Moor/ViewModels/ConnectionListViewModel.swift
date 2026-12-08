@@ -782,7 +782,12 @@ final class ConnectionListViewModel: ObservableObject {
     /// Connection will TOFU-accept and persist whatever the server presents.
     func acceptNewHostKey(for connection: ServerConnection) async -> TestOutcome {
         try? knownHosts.forget(connectionID: connection.id)
-        return await testAndTrackConnection(connection)
+        let outcome = await testAndTrackConnection(connection)
+        // Finder's sessions for this server are sitting out a host-key
+        // cooldown; a new revision makes the extension rebuild them now.
+        SyncSharedState.bumpCredentialRevision(serverID: connection.id)
+        await domains.signalServerRefresh(for: connection.id)
+        return outcome
     }
 
     @discardableResult
