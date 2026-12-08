@@ -85,6 +85,16 @@ public struct ScanScheduler: Sendable {
         entries[rowID]?.lastScan = date
     }
 
+    /// Restores what an earlier process knew about a folder: its last scan
+    /// and the user's last activity in it, which set its tier.
+    public mutating func track(rowID: Int64, serverID: UUID, scannedAt date: Date?, activeAt: Date?) {
+        track(rowID: rowID, serverID: serverID)
+        if let date { entries[rowID]?.lastScan = date }
+        if let activeAt, entries[rowID]?.lastActivity.map({ $0 < activeAt }) ?? true {
+            entries[rowID]?.lastActivity = activeAt
+        }
+    }
+
     public mutating func untrack(rowID: Int64) {
         entries.removeValue(forKey: rowID)
     }
@@ -155,6 +165,22 @@ public struct ScanScheduler: Sendable {
         entries.values.contains { entry in
             entry.forced || entry.lastActivity.map { now.timeIntervalSince($0) < policy.hotWindow } ?? false
         }
+    }
+
+    /// When the earliest tracked folder comes due (now or in the past if
+    /// one is overdue), honouring offline backoff; nil when nothing is
+    /// tracked. Tiers are judged as of `now`, so a folder about to cool
+    /// down is reported early, never late.
+    public func nextScanDate(at now: Date) -> Date? {
+        var earliest: Date?
+        for entry in entries.values {
+            var due = dueDate(for: entry, at: now)
+            if let backoff = offline[entry.serverID], !entry.forced {
+                due = max(due, backoff.nextProbe)
+            }
+            earliest = min(earliest ?? due, due)
+        }
+        return earliest
     }
 
     // MARK: - Planning

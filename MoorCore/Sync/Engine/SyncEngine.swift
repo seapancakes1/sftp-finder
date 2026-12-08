@@ -137,6 +137,9 @@ public actor SyncEngine {
     private var mutationsInFlight: [Int64: Int] = [:]
     private var mutationEpoch: [Int64: UInt64] = [:]
     private var lastKeepAlive: Date?
+    /// When each folder's activity was last written to the index.
+    private var savedActivity: [Int64: Date] = [:]
+    private let activitySaveInterval: TimeInterval = 30
     /// The system ends an extension about 5 s after its last request
     /// (measured on macOS 26), and polling only runs while the process
     /// does. While a folder is hot or a scan is running, a working-set
@@ -306,7 +309,7 @@ public actor SyncEngine {
                         changed = true
                     }
                     if newSettings {
-                        scheduler.requestImmediate(rowID: root.rowID, serverID: config.id, at: clock())
+                        requestImmediate(rowID: root.rowID, serverID: config.id, at: clock())
                     }
                 } else {
                     servers[config.id] = ServerEntry(
@@ -486,6 +489,7 @@ public actor SyncEngine {
         signalTask = Task {
             try? await Task.sleep(for: .milliseconds(200))
             self.signalFired()
+            MoorLog.sync.debug("signal working set")
             await signaler.signalWorkingSet()
         }
     }
@@ -651,7 +655,7 @@ public actor SyncEngine {
             }
             let (entry, dir) = try resolveDirectory(id)
             let now = clock()
-            scheduler.noteActivity(rowID: dir.rowID, serverID: entry.config.id, at: now)
+            noteActivity(rowID: dir.rowID, serverID: entry.config.id, at: now)
             let fresh = dir.isListed && (dir.listedAt.map { now.timeIntervalSince($0) < enumerationFreshness } ?? false)
             if !fresh {
                 do {
@@ -707,6 +711,7 @@ public actor SyncEngine {
             return false
         }
         guard !listingMayBeStale(rowID, epochBefore: epochBefore) else {
+            MoorLog.sync.debug("scan \(rowID, privacy: .public): dropped, a local change overlapped")
             scheduler.recordFailedScan(rowID: rowID, at: clock())
             return false
         }
@@ -718,6 +723,7 @@ public actor SyncEngine {
             throw SyncError.from(error)
         }
         let now = clock()
+        MoorLog.sync.debug("scan \(rowID, privacy: .public): \(visible.count, privacy: .public) entries, \(changes.isEmpty ? "unchanged" : "changed", privacy: .public)")
         scheduler.track(rowID: rowID, serverID: entry.config.id)
         scheduler.recordScan(rowID: rowID, at: now, changed: !changes.isEmpty)
         if !changes.isEmpty {
@@ -749,7 +755,7 @@ public actor SyncEngine {
             return false
         }
         guard let parent = dir.parentRowID else { return false }
-        scheduler.noteActivity(rowID: parent, serverID: entry.config.id, at: clock())
+        noteActivity(rowID: parent, serverID: entry.config.id, at: clock())
         let changed = try await scanDirectory(parent)
         if try store.item(rowID: dir.rowID) == nil {
             scheduler.untrack(rowID: dir.rowID)
@@ -877,11 +883,37 @@ public actor SyncEngine {
         let now = clock()
         scheduler.retain(Set(rows.keys), at: now)
         for (rowID, serverID) in rows {
-            if let row = try? store.item(rowID: rowID), let listedAt = row.listedAt {
-                scheduler.track(rowID: rowID, serverID: serverID, scannedAt: listedAt)
-            } else {
-                scheduler.track(rowID: rowID, serverID: serverID)
-            }
+            let listedAt = (try? store.item(rowID: rowID))?.listedAt
+            let activeAt = (try? store.activity(rowID: rowID)) ?? nil
+            scheduler.track(rowID: rowID, serverID: serverID, scannedAt: listedAt, activeAt: activeAt)
+        }
+    }
+
+    /// When the next poll is due, for the app's watchdog: the system ends an
+    /// idle extension within seconds, so between polls it usually isn't
+    /// running.
+    public var nextScanDate: Date? { scheduler.nextScanDate(at: clock()) }
+
+    /// A folder's activity sets how often it's polled. It's also saved in
+    /// the index, because the system ends idle extensions within seconds
+    /// and a fresh process would otherwise treat every folder as cold.
+    private func noteActivity(rowID: Int64, serverID: UUID, at now: Date) {
+        scheduler.noteActivity(rowID: rowID, serverID: serverID, at: now)
+        saveActivity(rowID, at: now)
+    }
+
+    private func requestImmediate(rowID: Int64, serverID: UUID, at now: Date) {
+        scheduler.requestImmediate(rowID: rowID, serverID: serverID, at: now)
+        saveActivity(rowID, at: now)
+    }
+
+    private func saveActivity(_ rowID: Int64, at now: Date) {
+        if let saved = savedActivity[rowID], now.timeIntervalSince(saved) < activitySaveInterval { return }
+        do {
+            try store.setActivity(rowID: rowID, at: now)
+            savedActivity[rowID] = now
+        } catch {
+            MoorLog.fileProvider.error("Couldn't save folder activity: \(String(describing: error), privacy: .public)")
         }
     }
 
@@ -911,7 +943,7 @@ public actor SyncEngine {
         var firstError: SyncError?
         for rowID in targets {
             guard let row = try? store.item(rowID: rowID) else { continue }
-            scheduler.noteActivity(rowID: rowID, serverID: row.serverID, at: clock())
+            noteActivity(rowID: rowID, serverID: row.serverID, at: clock())
             do {
                 try await scanDirectory(rowID)
             } catch {
@@ -927,7 +959,7 @@ public actor SyncEngine {
         guard let entry = servers[serverID] else { return }
         let now = clock()
         if let path, let row = try? store.item(serverID: serverID, path: RemotePath.normalize(path)), row.kind == .directory {
-            scheduler.requestImmediate(rowID: row.rowID, serverID: serverID, at: now)
+            requestImmediate(rowID: row.rowID, serverID: serverID, at: now)
             return
         }
         var rows = scheduler.trackedRowIDs.filter { rowID in
@@ -935,7 +967,7 @@ public actor SyncEngine {
         }
         rows.insert(entry.rootRowID)
         for rowID in rows {
-            scheduler.requestImmediate(rowID: rowID, serverID: serverID, at: now)
+            requestImmediate(rowID: rowID, serverID: serverID, at: now)
         }
     }
 
@@ -952,7 +984,7 @@ public actor SyncEngine {
             let row = try requireRow(rowID)
             let entry = try requireEntry(row.serverID)
             if let parent = row.parentRowID {
-                scheduler.noteActivity(rowID: parent, serverID: entry.config.id, at: clock())
+                noteActivity(rowID: parent, serverID: entry.config.id, at: clock())
             }
             switch row.kind {
             case .directory:
@@ -1009,7 +1041,7 @@ public actor SyncEngine {
             case .symlink, .other: throw SyncError.excludedFromSync
             }
             let (entry, parent) = try resolveDirectory(request.parentID)
-            scheduler.noteActivity(rowID: parent.rowID, serverID: entry.config.id, at: clock())
+            noteActivity(rowID: parent.rowID, serverID: entry.config.id, at: clock())
             let path = RemotePath.appending(request.filename, to: parent.path)
             target = IssueTarget(serverID: entry.config.id, path: path)
             beginMutation([parent.rowID])
@@ -1173,7 +1205,7 @@ public actor SyncEngine {
             guard let parentRowID = row.parentRowID else {
                 return ModifyResult(item: makeItem(row, entry), shouldFetchContent: false)
             }
-            scheduler.noteActivity(rowID: parentRowID, serverID: entry.config.id, at: clock())
+            noteActivity(rowID: parentRowID, serverID: entry.config.id, at: clock())
             target = IssueTarget(serverID: entry.config.id, path: row.path)
 
             // 1. Rename / move.
@@ -1257,7 +1289,7 @@ public actor SyncEngine {
             scheduleSignal()
             throw SyncError.noSuchItem
         }
-        scheduler.noteActivity(rowID: targetParent.rowID, serverID: entry.config.id, at: clock())
+        noteActivity(rowID: targetParent.rowID, serverID: entry.config.id, at: clock())
         return (try store.move(rowID: row.rowID, toParent: targetParent.rowID, newName: name), false)
     }
 
@@ -1330,7 +1362,7 @@ public actor SyncEngine {
                     throw SyncError.deletionRejected(reason: reason)
                 }
                 if let parent = row.parentRowID {
-                    scheduler.noteActivity(rowID: parent, serverID: entry.config.id, at: clock())
+                    noteActivity(rowID: parent, serverID: entry.config.id, at: clock())
                 }
                 target = IssueTarget(serverID: entry.config.id, path: row.path)
                 let folders = [row.parentRowID, row.kind == .directory ? row.rowID : nil].compactMap { $0 }

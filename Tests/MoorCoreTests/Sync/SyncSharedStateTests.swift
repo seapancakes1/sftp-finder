@@ -24,6 +24,36 @@ final class SyncSharedStateTests: XCTestCase {
         XCTAssertEqual(SyncSharedState.heartbeat(domainID: "moor-server-x", defaults: defaults)?.watchedFolders, 0)
     }
 
+    func testHeartbeatCarriesTheNextPoll() {
+        let at = Date(timeIntervalSince1970: 1_700_000_000)
+        let next = at.addingTimeInterval(45)
+        SyncSharedState.publishHeartbeat(domainID: "moor-root", watchedFolders: 2, nextScanAt: next, at: at, defaults: defaults)
+        XCTAssertEqual(SyncSharedState.heartbeat(domainID: "moor-root", defaults: defaults)?.nextScanAt, next)
+    }
+
+    func testHeartbeatsFromOlderBuildsStillDecode() throws {
+        let old = #"{"aliveAt":700000000,"watchedFolders":1}"#
+        defaults.set(Data(old.utf8), forKey: "moor.sync.heartbeat.moor-root")
+        let beat = try XCTUnwrap(SyncSharedState.heartbeat(domainID: "moor-root", defaults: defaults))
+        XCTAssertNil(beat.nextScanAt)
+        XCTAssertTrue(beat.needsWake(at: beat.aliveAt.addingTimeInterval(60), staleAfter: 20), "no due date counts as due")
+    }
+
+    func testWakeOnlyWhenEndedOrSilentAndAPollIsDue() {
+        let t = Date(timeIntervalSince1970: 1_700_000_000)
+        typealias Beat = SyncSharedState.Heartbeat
+        // Running (recent beat): never.
+        XCTAssertFalse(Beat(aliveAt: t, watchedFolders: 1, nextScanAt: t).needsWake(at: t.addingTimeInterval(10), staleAfter: 20))
+        // Ended, poll due: wake.
+        XCTAssertTrue(Beat(aliveAt: .distantPast, watchedFolders: 1, nextScanAt: t).needsWake(at: t, staleAfter: 20))
+        // Ended, poll not due yet: wait.
+        XCTAssertFalse(Beat(aliveAt: .distantPast, watchedFolders: 1, nextScanAt: t.addingTimeInterval(30)).needsWake(at: t, staleAfter: 20))
+        // Killed without saying so (silent), poll due: wake.
+        XCTAssertTrue(Beat(aliveAt: t, watchedFolders: 1, nextScanAt: t).needsWake(at: t.addingTimeInterval(21), staleAfter: 20))
+        // Nothing to watch: never.
+        XCTAssertFalse(Beat(aliveAt: .distantPast, watchedFolders: 0, nextScanAt: t).needsWake(at: t, staleAfter: 20))
+    }
+
     func testRescanRequestsMergeWithinTwoMinutes() {
         let server = UUID()
         let start = Date(timeIntervalSince1970: 1_700_000_000)

@@ -32,6 +32,39 @@ final class MetadataStoreTests: XCTestCase {
         try XCTUnwrap(store.item(rowID: id))
     }
 
+    // MARK: Folder activity
+
+    func testFolderActivityRoundTrips() throws {
+        let mods = try mkdir("mods", in: root)
+        XCTAssertNil(try store.activity(rowID: mods.rowID))
+        let at = Date(timeIntervalSince1970: 1_700_000_000)
+        try store.setActivity(rowID: mods.rowID, at: at)
+        XCTAssertEqual(try store.activity(rowID: mods.rowID), at)
+        XCTAssertNil(try store.activity(rowID: 999_999), "unknown rows have none")
+    }
+
+    func testVersionOneIndexesGainTheActivityColumn() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("moor-store-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let mods: Int64
+        do {
+            let current = try MetadataStore(url: url)
+            let root = try current.ensureServerRoot(serverID: server, path: "/srv")
+            mods = try current.upsert(parentRowID: root.rowID, item: dir("mods", "/srv")).rowID
+        }
+        // Turn it back into a version 1 file.
+        do {
+            let db = try SQLiteDatabase(path: url.path)
+            try db.execute("ALTER TABLE items DROP COLUMN active_at")
+            try db.setUserVersion(1)
+        }
+        let migrated = try MetadataStore(url: url)
+        XCTAssertNotNil(try migrated.item(rowID: mods), "items survive the migration")
+        let at = Date(timeIntervalSince1970: 1_700_000_000)
+        try migrated.setActivity(rowID: mods, at: at)
+        XCTAssertEqual(try migrated.activity(rowID: mods), at)
+    }
+
     // MARK: ensureServerRoot / removeServer
 
     func testEnsureServerRootCreatesRoot() throws {

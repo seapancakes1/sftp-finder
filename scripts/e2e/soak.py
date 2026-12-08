@@ -20,7 +20,7 @@ connection's Finder folder, read-only, and reports how far Finder lags.
 Usage:
   python3 -I scripts/e2e/soak.py --source-id UUID [--minutes 30]
       [--root /moor-test] [--watch /logs/latest.log] [--keep]
-      [--idle-every 4] [--idle-seconds 90]
+      [--idle-every 4] [--idle-seconds 150]
 
 Every --idle-every cycles it waits --idle-seconds before the server change,
 so the system ends the idle extension and the change has to arrive through
@@ -281,7 +281,9 @@ def main():
     parser.add_argument("--watch", help="server path of a file the server keeps writing, followed read-only")
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--idle-every", type=int, default=4, help="pause before every Nth server change (0: never)")
-    parser.add_argument("--idle-seconds", type=float, default=90)
+    # Past the engine's 120 s hot window, after which its keep-alive stops
+    # and the system ends the extension within seconds.
+    parser.add_argument("--idle-seconds", type=float, default=150)
     args = parser.parse_args()
     soak = Soak(args)
     try:

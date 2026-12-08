@@ -52,6 +52,37 @@ final class ScanSchedulerTests: XCTestCase {
         XCTAssertEqual(due(s, at: coldScan + 300), [1])
     }
 
+    func test_restoredActivityKeepsTheTier() {
+        var s = ScanScheduler()
+        // Listed 10 s ago, used 20 s ago: hot, 4 s base interval, overdue.
+        s.track(rowID: 1, serverID: server, scannedAt: t0.addingTimeInterval(-10), activeAt: t0.addingTimeInterval(-20))
+        XCTAssertEqual(due(s, at: 0), [1])
+        // Listed 10 s ago, used 10 min ago: warm, 45 s.
+        s.track(rowID: 2, serverID: server, scannedAt: t0.addingTimeInterval(-10), activeAt: t0.addingTimeInterval(-600))
+        XCTAssertEqual(due(s, at: 34), [1])
+        XCTAssertEqual(due(s, at: 35), [1, 2])
+        // An older saved activity doesn't replace a newer one.
+        s.noteActivity(rowID: 3, serverID: server, at: t0)
+        s.track(rowID: 3, serverID: server, scannedAt: t0, activeAt: t0.addingTimeInterval(-3_600))
+        XCTAssertTrue(s.hasHotActivity(at: t0.addingTimeInterval(60)))
+    }
+
+    func test_nextScanDate() {
+        var s = ScanScheduler()
+        XCTAssertNil(s.nextScanDate(at: t0))
+        s.track(rowID: 1, serverID: server, scannedAt: t0, activeAt: nil) // cold: 5 min
+        XCTAssertEqual(s.nextScanDate(at: t0), t0.addingTimeInterval(300))
+        s.track(rowID: 2, serverID: server, scannedAt: t0, activeAt: t0.addingTimeInterval(-600)) // warm: 45 s
+        XCTAssertEqual(s.nextScanDate(at: t0), t0.addingTimeInterval(45))
+        // Offline: not before the next probe.
+        s.recordServerOffline(server, at: t0)
+        s.recordServerOffline(server, at: t0)
+        s.recordServerOffline(server, at: t0) // 40 s backoff
+        XCTAssertEqual(s.nextScanDate(at: t0), t0.addingTimeInterval(45))
+        s.track(rowID: 3, serverID: server) // never scanned: due now, but the server is backing off
+        XCTAssertEqual(s.nextScanDate(at: t0), t0.addingTimeInterval(40))
+    }
+
     func test_forcedRunsFirstAndImmediately() {
         var s = ScanScheduler()
         s.track(rowID: 1, serverID: server, scannedAt: t0)

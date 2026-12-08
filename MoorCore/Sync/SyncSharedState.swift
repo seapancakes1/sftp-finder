@@ -37,24 +37,45 @@ public enum SyncSharedState {
     // MARK: Heartbeats
 
     public struct Heartbeat: Codable, Equatable, Sendable {
+        /// When the instance last reported in. `.distantPast` once it has
+        /// been ended (it says so on the way out).
         public var aliveAt: Date
         /// Folders the instance keeps fresh. With none, there's no reason
         /// to wake it.
         public var watchedFolders: Int
+        /// When its next poll is due; nil from older builds, or when
+        /// nothing is tracked.
+        public var nextScanAt: Date?
 
-        public init(aliveAt: Date, watchedFolders: Int) {
+        public init(aliveAt: Date, watchedFolders: Int, nextScanAt: Date? = nil) {
             self.aliveAt = aliveAt
             self.watchedFolders = watchedFolders
+            self.nextScanAt = nextScanAt
+        }
+
+        public var hasEnded: Bool { aliveAt == .distantPast }
+
+        /// Whether the app should wake this instance: it has folders to
+        /// watch, isn't running (ended, or silent past `staleAfter`), and a
+        /// poll is due. Heartbeats from older builds carry no due date and
+        /// count as due.
+        public func needsWake(at now: Date, staleAfter: TimeInterval) -> Bool {
+            guard watchedFolders > 0 else { return false }
+            let running = !hasEnded && now.timeIntervalSince(aliveAt) <= staleAfter
+            guard !running else { return false }
+            return (nextScanAt ?? .distantPast) <= now
         }
     }
 
     public static func publishHeartbeat(
         domainID: String,
         watchedFolders: Int,
+        nextScanAt: Date? = nil,
         at date: Date = Date(),
         defaults: UserDefaults = AppGroup.defaults
     ) {
-        if let data = try? JSONEncoder().encode(Heartbeat(aliveAt: date, watchedFolders: watchedFolders)) {
+        let beat = Heartbeat(aliveAt: date, watchedFolders: watchedFolders, nextScanAt: nextScanAt)
+        if let data = try? JSONEncoder().encode(beat) {
             defaults.set(data, forKey: heartbeatPrefix + domainID)
         }
     }

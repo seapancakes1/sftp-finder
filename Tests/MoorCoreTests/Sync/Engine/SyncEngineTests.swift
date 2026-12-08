@@ -733,6 +733,53 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertEqual(changes.updated.map(\.filename), ["late.txt"])
     }
 
+    /// The system ends an idle extension within seconds; the next process
+    /// must still poll a folder the user was just in at the hot rate, not
+    /// treat it as cold (5 min) for lack of in-memory activity.
+    func test_aRestartedEngineStillPollsARecentlyUsedFolderOften() async throws {
+        let store = try MetadataStore(url: nil)
+        let clock = self.clock!
+        let first = SyncEngine(domain: .umbrella, store: store, signaler: signaler, hooks: SyncEngineHooks(), clock: { clock.now })
+        try await first.configure(servers: [server], fileSystems: [server.id: fs])
+        _ = try await first.enumerateContainer(.server(server.id))
+        await first.waitForScans()
+        await first.stop()
+
+        clock.advance(30)
+        let second = SyncEngine(domain: .umbrella, store: store, signaler: signaler, hooks: SyncEngineHooks(), clock: { clock.now })
+        try await second.configure(servers: [server], fileSystems: [server.id: fs])
+        await second.setMaterializedContainers([.server(server.id)])
+        let nextDate = await second.nextScanDate
+        let next = try XCTUnwrap(nextDate)
+        XCTAssertLessThanOrEqual(next, clock.now, "a folder used 30 s ago is overdue at the hot rate")
+
+        fs.resetCalls()
+        await second.tick()
+        await second.waitForScans()
+        XCTAssertTrue(fs.calls.contains("list /srv"), "calls: \(fs.calls)")
+    }
+
+    func test_aFolderNobodyUsedIsPolledAtTheColdRateAfterARestart() async throws {
+        let store = try MetadataStore(url: nil)
+        let clock = self.clock!
+        let first = SyncEngine(domain: .umbrella, store: store, signaler: signaler, hooks: SyncEngineHooks(), clock: { clock.now })
+        try await first.configure(servers: [server], fileSystems: [server.id: fs])
+        _ = try await first.enumerateContainer(.server(server.id))
+        await first.waitForScans()
+        await first.stop()
+
+        // Long after the user left: it's cold, and was listed 31 min ago.
+        clock.advance(31 * 60)
+        let second = SyncEngine(domain: .umbrella, store: store, signaler: signaler, hooks: SyncEngineHooks(), clock: { clock.now })
+        try await second.configure(servers: [server], fileSystems: [server.id: fs])
+        await second.setMaterializedContainers([.server(server.id)])
+        await second.tick()
+        await second.waitForScans()
+        let nextDate = await second.nextScanDate
+        let next = try XCTUnwrap(nextDate)
+        XCTAssertEqual(next.timeIntervalSince(clock.now), 5 * 60, accuracy: 1)
+    }
+
     func test_hotFoldersKeepTheExtensionAwake() async throws {
         _ = try await engine.enumerateContainer(.server(server.id))
         await engine.waitForScans()

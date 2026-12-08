@@ -94,7 +94,8 @@ public enum MetadataStoreError: Error, Equatable {
 /// Per-domain SQLite store of remote metadata plus the change journal that
 /// backs the working-set enumerator. Use from one actor/queue only.
 public final class MetadataStore {
-    private static let schemaVersion: Int32 = 1
+    /// 1: items, journal, meta. 2: items.active_at.
+    private static let schemaVersion: Int32 = 2
     private static let floorKey = "journal_floor"
     private static let epochKey = "epoch"
 
@@ -121,8 +122,12 @@ public final class MetadataStore {
     private static func migrate(_ db: SQLiteDatabase) throws {
         let version = try db.userVersion
         if version == schemaVersion { return }
-        guard version == 0 else { throw MetadataStoreError.unsupportedSchema(version) }
+        guard version == 0 || version == 1 else { throw MetadataStoreError.unsupportedSchema(version) }
         try db.transaction {
+            if version == 1 {
+                try addActivityColumn(db)
+                return
+            }
             try db.execute("""
                 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE items(
@@ -149,8 +154,15 @@ public final class MetadataStore {
                     op INTEGER NOT NULL
                 );
                 """)
-            try db.setUserVersion(schemaVersion)
+            try addActivityColumn(db)
         }
+    }
+
+    /// When the user last did something in a folder. Kept so a restarted
+    /// extension polls it at the same rate as before.
+    private static func addActivityColumn(_ db: SQLiteDatabase) throws {
+        try db.execute("ALTER TABLE items ADD COLUMN active_at REAL")
+        try db.setUserVersion(schemaVersion)
     }
 
     private static func loadOrCreateEpoch(_ db: SQLiteDatabase) throws -> UUID {
@@ -410,6 +422,18 @@ public final class MetadataStore {
     public func setListed(rowID: Int64, _ listed: Bool, at date: Date?) throws {
         try db.run("UPDATE items SET listed = ?, listed_at = ? WHERE id = ?",
                    [.int(listed ? 1 : 0), .double(listed ? date?.timeIntervalSince1970 : nil), .int(rowID)])
+    }
+
+    public func setActivity(rowID: Int64, at date: Date) throws {
+        try db.run("UPDATE items SET active_at = ? WHERE id = ?", [.double(date.timeIntervalSince1970), .int(rowID)])
+    }
+
+    /// When the user last did something in this folder, if ever recorded.
+    public func activity(rowID: Int64) throws -> Date? {
+        let values = try db.rows("SELECT active_at FROM items WHERE id = ?", [.int(rowID)]) { row -> Date? in
+            row.isNull(0) ? nil : Date(timeIntervalSince1970: row.double(0))
+        }
+        return values.first ?? nil
     }
 
     // MARK: - Journal

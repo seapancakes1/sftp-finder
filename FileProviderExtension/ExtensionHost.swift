@@ -29,6 +29,8 @@ final class ExtensionHost: @unchecked Sendable {
         var readyTask: Task<Void, Never>?
         var retryTask: Task<Void, Never>?
         var heartbeatTask: Task<Void, Never>?
+        /// What the last heartbeat said, for the final one.
+        var lastBeat: (watched: Int, next: Date?)?
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -79,14 +81,28 @@ final class ExtensionHost: @unchecked Sendable {
     /// (see ExtensionWatchdog in the app).
     private func startHeartbeat() {
         let domainID = domain.identifier.rawValue
-        let task = Task { [engine] in
+        let task = Task { [engine, state] in
             while !Task.isCancelled {
                 let watched = await engine.watchedFolderCount
-                SyncSharedState.publishHeartbeat(domainID: domainID, watchedFolders: watched)
-                try? await Task.sleep(for: .seconds(15))
+                let next = await engine.nextScanDate
+                state.withLock { $0.lastBeat = (watched, next) }
+                SyncSharedState.publishHeartbeat(domainID: domainID, watchedFolders: watched, nextScanAt: next)
+                try? await Task.sleep(for: .seconds(5))
             }
         }
         state.withLock { $0.heartbeatTask = task }
+    }
+
+    /// The system is ending this instance: say so, with when the next poll
+    /// is due, so the app wakes it then rather than guessing.
+    private func publishFinalHeartbeat() {
+        guard let beat = state.withLock({ $0.lastBeat }) else { return }
+        SyncSharedState.publishHeartbeat(
+            domainID: domain.identifier.rawValue,
+            watchedFolders: beat.watched,
+            nextScanAt: beat.next,
+            at: .distantPast
+        )
     }
 
     /// The server list can be unreadable at launch (a Mac that hasn't been
@@ -114,6 +130,7 @@ final class ExtensionHost: @unchecked Sendable {
             $0.retryTask?.cancel()
             $0.heartbeatTask?.cancel()
         }
+        publishFinalHeartbeat()
         Task { [engine] in await engine.stop() }
         let pools = state.withLock { state -> [Pool] in
             let all = Array(state.pools.values)
