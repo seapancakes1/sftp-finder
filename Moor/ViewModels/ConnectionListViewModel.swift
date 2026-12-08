@@ -155,6 +155,7 @@ final class ConnectionListViewModel: ObservableObject {
     private let syncFailureStore = SyncFailureStore()
     private var freshnessTimer: AnyCancellable?
     private let extensionWatchdog = ExtensionWatchdog()
+    private let serverNotifier = ServerNotifier(role: .app)
 
     /// Bumped whenever a sync-failure URL lands or the freshness ticker
     /// fires. Views observing this re-read `SyncFailureStore`.
@@ -190,6 +191,7 @@ final class ConnectionListViewModel: ObservableObject {
                 self?.syncFailureVersion &+= 1
                 self?.notifyNewSyncIssues()
                 self?.extensionWatchdog.check()
+                self?.serverNotifier.check()
             }
         // `Moor --cli add/remove` edits the saved list from another process.
         ConnectionChangeNotifier.observe { [weak self] in

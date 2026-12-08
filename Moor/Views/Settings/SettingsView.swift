@@ -184,7 +184,7 @@ private struct NotificationSettingsView: View {
         Form {
             Section {
                 Toggle("Connection established", isOn: binding(\.connectionEstablished))
-                Toggle("Connection lost", isOn: binding(\.connectionLost))
+                Toggle("Server offline or needs a sign-in", isOn: binding(\.connectionLost))
                 Toggle("Upload failed", isOn: binding(\.uploadFailed))
                 Toggle("Large transfer complete (over 100 MB)", isOn: binding(\.largeTransferComplete))
             } footer: {

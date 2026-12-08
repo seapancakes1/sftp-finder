@@ -10,7 +10,8 @@ import MoorCore
 /// it when a poll is due (`ExtensionWatchdog`). The app does that while it
 /// runs. This LaunchAgent does it the rest of the time: launchd starts
 /// Moor's own binary with `--background-watchdog`, which runs only the
-/// watchdog, with no window and without starting AppKit. It's the same
+/// watchdog (and the server notifications, `ServerNotifier`), with no
+/// window and without starting AppKit. It's the same
 /// binary and bundle as the app, so it has the app's App Group and File
 /// Provider access (a separate helper bundle wouldn't own the domains).
 enum BackgroundUpdates {
@@ -26,9 +27,11 @@ enum BackgroundUpdates {
     static func runWatchdogForever() -> Never {
         MoorLog.app.notice("Background updates running")
         let watchdog = ExtensionWatchdog()
+        let notifier = ServerNotifier(role: .backgroundAgent)
         Task { @MainActor in
             while true {
                 watchdog.check()
+                notifier.check()
                 try? await Task.sleep(for: .seconds(10))
             }
         }

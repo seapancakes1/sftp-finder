@@ -3,6 +3,7 @@ import AppKit
 import MoorCore
 import MoorMinecraft
 import Sparkle
+import UserNotifications
 
 /// `Moor --cli …` runs a headless command and exits; `Moor
 /// --background-watchdog` is the background-updates LaunchAgent (see
@@ -321,6 +322,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         userDriverDelegate: nil
     )
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Before launch finishes, so a click that launched the app arrives.
+        UNUserNotificationCenter.current().delegate = self
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let showDock = UserDefaults.standard.object(forKey: "moor.showDockIcon") as? Bool ?? true
         NSApp.setActivationPolicy(showDock ? .regular : .accessory)
@@ -340,5 +346,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Keep the app running in the menu bar after the main window closes.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+}
+
+extension AppDelegate: UNUserNotificationCenterDelegate {
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        let userInfo = response.notification.request.content.userInfo
+        await MainActor.run { ServerNotifier.handleClick(userInfo: userInfo) }
+    }
+
+    /// Show Moor's notifications even while the app is in front.
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async
+        -> UNNotificationPresentationOptions {
+        [.banner, .sound]
     }
 }

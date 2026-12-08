@@ -50,6 +50,32 @@ public struct NotificationService: Sendable {
         try? await current.add(request)
     }
 
+    /// Keys in a server alert's `userInfo`, for the click handler.
+    public static let serverIDKey = "moor.serverID"
+    public static let alertKindKey = "moor.alertKind"
+
+    /// A server went offline, needs a sign-in, or came back (`ServerAlerts`).
+    /// Governed by the "Connection lost" preference. Never asks for
+    /// permission: the background agent may be the caller, and a prompt
+    /// with no window behind it would be confusing. One notification per
+    /// server: a newer one replaces the last ("back online" replaces
+    /// "offline").
+    public func post(_ alert: ServerAlerts.Alert) async {
+        guard preferences.load().connectionLost else { return }
+        let current = center()
+        let settings = await current.notificationSettings()
+        guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
+
+        let content = UNMutableNotificationContent()
+        content.title = alert.title
+        content.body = alert.body
+        content.threadIdentifier = "server-\(alert.serverID.uuidString)"
+        content.userInfo = [Self.serverIDKey: alert.serverID.uuidString, Self.alertKindKey: alert.kind.rawValue]
+        if alert.kind != .backOnline { content.sound = .default }
+        let request = UNNotificationRequest(identifier: "moor.server.\(alert.serverID.uuidString)", content: content, trigger: nil)
+        try? await current.add(request)
+    }
+
     private func shouldFire(_ event: NotificationEvent, prefs: NotificationPreferences) -> Bool {
         switch event {
         case .connectionEstablished: return prefs.connectionEstablished
