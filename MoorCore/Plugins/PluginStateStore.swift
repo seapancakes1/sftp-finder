@@ -8,7 +8,7 @@ import Foundation
 /// Each plugin owns its own state shape. `PluginStateStore` just moves
 /// `Encodable`/`Decodable` blobs in and out under deterministic keys.
 public struct PluginStateStore: Sendable {
-    public static let defaultSuiteName = "group.3VB6MP29FK.io.moor.Moor"
+    public static let defaultSuiteName = AppGroup.identifier
 
     private let defaults: UserDefaults
 

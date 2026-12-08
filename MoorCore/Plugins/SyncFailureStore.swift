@@ -10,7 +10,7 @@ import Foundation
 /// so the FPE can write while the main app is closed and the failures persist
 /// until the user dismisses them.
 public struct SyncFailureStore: Sendable {
-    public static let defaultSuiteName = "group.3VB6MP29FK.io.moor.Moor"
+    public static let defaultSuiteName = AppGroup.identifier
 
     /// How many failures we keep per connection. Old entries roll off the
     /// front of the list when the cap is hit so a runaway server doesn't

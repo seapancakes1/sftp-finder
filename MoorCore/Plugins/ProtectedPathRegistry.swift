@@ -8,7 +8,7 @@ import Foundation
 /// The extension reads this to decide whether to intercept a delete — it never
 /// invokes plugin code directly, since it doesn't link plugin modules.
 public struct ProtectedPathRegistry: Sendable {
-    public static let defaultSuiteName = "group.3VB6MP29FK.io.moor.Moor"
+    public static let defaultSuiteName = AppGroup.identifier
 
     private let defaults: UserDefaults
 

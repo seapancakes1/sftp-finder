@@ -56,7 +56,7 @@
 			</dict>
 		</array>
 		<key>NSExtensionFileProviderDocumentGroup</key>
-		<string>group.3VB6MP29FK.io.moor.Moor</string>
+		<string>3VB6MP29FK.io.moor.Moor</string>
 		<key>NSExtensionFileProviderSupportsEnumeration</key>
 		<true/>
 		<key>NSExtensionPointIdentifier</key>

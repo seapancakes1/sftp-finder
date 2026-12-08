@@ -11,7 +11,7 @@ import Foundation
 /// re-checks (e.g. the FPE only re-probes a connection whose last snapshot
 /// is older than ~2 minutes).
 public struct ConnectionStatusStore: Sendable {
-    public static let defaultSuiteName = "group.3VB6MP29FK.io.moor.Moor"
+    public static let defaultSuiteName = AppGroup.identifier
 
     public enum Snapshot: String, Codable, Sendable {
         case connected

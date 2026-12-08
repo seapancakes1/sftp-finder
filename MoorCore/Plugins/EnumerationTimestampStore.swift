@@ -7,7 +7,7 @@ import Foundation
 /// bucket in the right-click menu, and the main app reads when the user
 /// clicks the "Last refresh info…" action.
 public struct EnumerationTimestampStore: Sendable {
-    public static let defaultSuiteName = "group.3VB6MP29FK.io.moor.Moor"
+    public static let defaultSuiteName = AppGroup.identifier
 
     /// Coarse freshness buckets surfaced as static right-click menu labels.
     /// Raw values are the exact strings matched by NSPredicate activation

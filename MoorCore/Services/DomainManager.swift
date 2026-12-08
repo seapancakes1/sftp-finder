@@ -200,7 +200,7 @@ public struct DomainManager: Sendable {
     /// is needed; falls back to `.standard` if the suite is unavailable
     /// (e.g. tests).
     private static func migrationDefaults() -> UserDefaults {
-        UserDefaults(suiteName: "group.3VB6MP29FK.io.moor.Moor") ?? .standard
+        AppGroup.defaults
     }
 
     /// Fully unregisters the Moor domain and registers it again. Used to wipe
