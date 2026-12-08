@@ -62,6 +62,7 @@ final class ExtensionHost: @unchecked Sendable {
             let loaded = await reloadConfiguration(force: true)
             await engine.start()
             if !loaded { retryConfigurationUntilLoaded() }
+            await pruneOrphanedIndexes()
             if let manager = NSFileProviderManager(for: domain) {
                 await MaterializedSetReader.refresh(manager: manager, engine: engine)
             }
@@ -148,22 +149,41 @@ final class ExtensionHost: @unchecked Sendable {
         }
     }
 
-    /// The system's per-domain state directory first (removed with the
-    /// domain), then the extension's own container as a fallback.
+    /// The extension's own container. The system's per-domain state
+    /// directory would be removed with the domain, but on macOS 26 the
+    /// extension was refused permission to create files in it (seen while
+    /// the screen was locked), and moving between the two would start a new
+    /// epoch each time, so the index lives in one predictable place.
     private static func storeDirectories(for domain: NSFileProviderDomain) -> [URL] {
-        var directories: [URL] = []
-        if let manager = NSFileProviderManager(for: domain) {
-            do {
-                directories.append(try manager.stateDirectoryURL())
-            } catch {
-                MoorLog.fileProvider.error("No state directory: \(String(describing: error), privacy: .public)")
-            }
+        guard let root = indexRoot else { return [] }
+        return [root.appendingPathComponent(indexFolderName(domain.identifier.rawValue), isDirectory: true)]
+    }
+
+    private static var indexRoot: URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Moor/Index", isDirectory: true)
+    }
+
+    private static func indexFolderName(_ domainIdentifier: String) -> String {
+        domainIdentifier.replacingOccurrences(of: "/", with: "_")
+    }
+
+    /// Deletes the indexes of domains that no longer exist (a server moved
+    /// back under the umbrella, or removed). Only the umbrella host runs it.
+    private func pruneOrphanedIndexes() async {
+        guard case .umbrella = kind, let root = Self.indexRoot else { return }
+        let domains: [NSFileProviderDomain]
+        do {
+            domains = try await NSFileProviderManager.domains()
+        } catch {
+            return
         }
-        if let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            let safeName = domain.identifier.rawValue.replacingOccurrences(of: "/", with: "_")
-            directories.append(support.appendingPathComponent("Moor/Index/\(safeName)", isDirectory: true))
+        let live = Set(domains.map { Self.indexFolderName($0.identifier.rawValue) })
+        let folders = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+        for folder in folders where !live.contains(folder) {
+            try? FileManager.default.removeItem(at: root.appendingPathComponent(folder))
+            MoorLog.fileProvider.info("Removed the index of a domain that no longer exists: \(folder, privacy: .public)")
         }
-        return directories
     }
 
     // MARK: - Configuration
