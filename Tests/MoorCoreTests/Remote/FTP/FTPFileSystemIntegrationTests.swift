@@ -189,6 +189,53 @@ class FTPFileSystemIntegrationTests: XCTestCase {
         try assertNoTemporaries()
     }
 
+    func testSavingThroughASymlinkChangesTheFileItPointsTo() async throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: local("real"), withIntermediateDirectories: true)
+        try Data("old".utf8).write(to: local("real/target.txt"))
+        try fm.createDirectory(at: local("links"), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: local("links/via-dotdot.txt").path, withDestinationPath: "../real/target.txt")
+        try fm.createSymbolicLink(atPath: local("links/hop.txt").path, withDestinationPath: "via-dotdot.txt")
+        let src = localTemp()
+        defer { try? fm.removeItem(at: src) }
+
+        try Data("first save".utf8).write(to: src)
+        let item = try await fs.upload(from: src, to: remote("links/via-dotdot.txt"), progress: nil)
+        XCTAssertEqual(item.path, remote("links/via-dotdot.txt"))
+        XCTAssertEqual(item.kind, .file)
+        XCTAssertEqual(item.size, 10)
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: local("links/via-dotdot.txt").path), "../real/target.txt")
+        XCTAssertEqual(try String(contentsOf: local("real/target.txt")), "first save")
+
+        try Data("through two links".utf8).write(to: src)
+        _ = try await fs.upload(from: src, to: remote("links/hop.txt"), progress: nil)
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: local("links/hop.txt").path), "via-dotdot.txt")
+        XCTAssertEqual(try String(contentsOf: local("real/target.txt")), "through two links")
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: local("real").path), ["target.txt"], "no temporaries left")
+        try assertNoTemporaries()
+    }
+
+    func testSavingOverALinkThatPointsNowhereReplacesIt() async throws {
+        let fm = FileManager.default
+        try fm.createSymbolicLink(atPath: local("dangling.txt").path, withDestinationPath: "gone.txt")
+        // An absolute target is a path on the server's disk, which needn't
+        // be one in the FTP view; here it isn't.
+        try Data("x".utf8).write(to: local("elsewhere.txt"))
+        try fm.createSymbolicLink(atPath: local("absolute.txt").path, withDestinationPath: local("elsewhere.txt").path)
+        let src = localTemp()
+        try Data("plain now".utf8).write(to: src)
+        defer { try? fm.removeItem(at: src) }
+
+        for name in ["dangling.txt", "absolute.txt"] {
+            _ = try await fs.upload(from: src, to: remote(name), progress: nil)
+            XCTAssertNil(try? fm.destinationOfSymbolicLink(atPath: local(name).path), "\(name) is a plain file now")
+            XCTAssertEqual(try String(contentsOf: local(name)), "plain now")
+        }
+        XCTAssertFalse(fm.fileExists(atPath: local("gone.txt").path))
+        XCTAssertEqual(try String(contentsOf: local("elsewhere.txt")), "x")
+        try assertNoTemporaries()
+    }
+
     func testUploadToMissingParentIsNotFound() async throws {
         let src = localTemp()
         try Data("x".utf8).write(to: src)

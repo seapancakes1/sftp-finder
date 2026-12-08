@@ -91,4 +91,12 @@ final class FTPListParserTests: XCTestCase {
         let files = FTPListParser.parseUnixListing(raw, parentPath: "/")
         XCTAssertEqual(files[0].path, "/file.txt")
     }
+
+    func testSymlinkLineGivesNameAndTarget() {
+        let link = FTPListParser.symlink(inLine: "lrwxrwxrwx   1 ftp ftp           12 Dec 08 12:00 my notes.txt -> ../real/notes.txt")
+        XCTAssertEqual(link?.name, "my notes.txt")
+        XCTAssertEqual(link?.target, "../real/notes.txt")
+        XCTAssertNil(FTPListParser.symlink(inLine: "-rw-r--r--   1 ftp ftp           12 Dec 08 12:00 a -> b"))
+        XCTAssertNil(FTPListParser.symlink(inLine: "lrwxrwxrwx   1 ftp ftp           12 Dec 08 12:00 no-arrow"))
+    }
 }

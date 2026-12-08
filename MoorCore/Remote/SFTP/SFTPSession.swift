@@ -697,8 +697,7 @@ public final class SFTPSession: RemoteSession, Sendable {
     /// points. Servers whose realpath doesn't resolve links (it's only
     /// required to canonicalize) answer the same path both ways, and keep
     /// the old behaviour. Two extra round trips, only when overwriting.
-    /// TODO: FTPFileSystem.moveOver still replaces a link (FTP has no
-    /// portable way to resolve one).
+    /// FTPFileSystem does the same from LIST's "name -> target".
     private func linkDestination(of target: String) async -> String {
         guard let real = try? await sftp.getRealPath(atPath: target),
               let realParent = try? await sftp.getRealPath(atPath: RemotePath.parent(of: target))

@@ -34,6 +34,24 @@ public enum RemotePath {
         return String(normalized.split(separator: "/", omittingEmptySubsequences: true).last ?? "")
     }
 
+    /// Where a symlink's `target` points when the link sits in `directory`:
+    /// relative targets start from `directory`, and "." and ".." are
+    /// applied (".." at the root stays at the root). Only for link targets:
+    /// `normalize` deliberately leaves ".." alone.
+    public static func resolve(_ target: String, against directory: String) -> String {
+        var components = target.hasPrefix("/")
+            ? []
+            : normalize(directory).split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        for piece in target.split(separator: "/", omittingEmptySubsequences: true) {
+            switch piece {
+            case ".": continue
+            case "..": _ = components.popLast()
+            default: components.append(String(piece))
+            }
+        }
+        return components.isEmpty ? rootPath : "/" + components.joined(separator: "/")
+    }
+
     /// Collapses duplicate slashes, strips trailing slash (except root).
     /// Never trims whitespace: "a " and " " are real names on a server, and
     /// trimming would make them name a sibling or the parent.

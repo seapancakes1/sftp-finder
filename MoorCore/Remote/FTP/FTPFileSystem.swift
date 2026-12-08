@@ -98,8 +98,9 @@ public actor FTPFileSystem: RemoteFileSystem {
     public func upload(from localURL: URL, to path: String, progress: TransferProgress?) async throws -> RemoteItem {
         let p = try normalized(path)
         if p == RemotePath.rootPath { throw RemoteError.wrongKind(path: p) }
-        let parent = RemotePath.parent(of: p)
-        let tempPath = RemotePath.appending(RemoteTempNaming.temporaryName(for: RemotePath.filename(of: p)), to: parent)
+        let destination = await writeDestination(p)
+        let parent = RemotePath.parent(of: destination)
+        let tempPath = RemotePath.appending(RemoteTempNaming.temporaryName(for: RemotePath.filename(of: destination)), to: parent)
         guard FTPPathEncoding.isSendable(tempPath) else { throw RemoteError.other("Path contains control characters") }
 
         let handle: FileHandle
@@ -128,8 +129,13 @@ public actor FTPFileSystem: RemoteFileSystem {
                 throw translate(f, path: p, intent: .write, operation: "upload")
             }
             uploaded = true
-            try await moveOver(tempPath, to: p)
-            return try await stat(p)
+            try await moveOver(tempPath, to: destination)
+            if destination == p { return try await stat(p) }
+            // Report the file under the name it was saved as; without MLST
+            // a stat of the link itself would only say "symlink".
+            let saved = try await stat(destination)
+            return RemoteItem(path: p, name: RemotePath.filename(of: p), kind: saved.kind, size: saved.size,
+                              modifiedAt: saved.modifiedAt, permissions: saved.permissions)
         } catch {
             failure = error
         }
@@ -138,8 +144,8 @@ public actor FTPFileSystem: RemoteFileSystem {
         // complete upload whose target is missing (a replace that couldn't
         // put the old file back) is the only copy of the new content: keep it.
         await Task.detached { [self] in
-            if uploaded, (try? await existing(p)) == nil {
-                MoorLog.ftp.error("Kept \(tempPath, privacy: .public): the upload finished but \(p, privacy: .public) is missing")
+            if uploaded, (try? await existing(destination)) == nil {
+                MoorLog.ftp.error("Kept \(tempPath, privacy: .public): the upload finished but \(destination, privacy: .public) is missing")
                 return
             }
             await removeQuietly(tempPath)
@@ -405,6 +411,51 @@ public actor FTPFileSystem: RemoteFileSystem {
 
     // MARK: - Upload helpers
 
+    private static let maxLinkHops = 8
+
+    /// Where an upload to `p` lands. Saving over a symlink changes the file
+    /// it points to (as on SFTP, and as an editor saving in place would),
+    /// instead of replacing the link with a plain file. `p` itself when it
+    /// is missing or not a link, and when the link's target isn't a file
+    /// this login can see: dangling, a folder, a loop, or an absolute target
+    /// outside a chrooted server's view. Then the link is replaced as before.
+    private func writeDestination(_ p: String) async -> String {
+        if mlstSupported != false {
+            // A cheap check that spares new files a listing of their folder.
+            do { _ = try await mlst(p) } catch { return p }
+        }
+        var current = p
+        var resolvedEveryLink = false
+        for _ in 0..<Self.maxLinkHops {
+            guard let target = await symlinkTarget(current) else {
+                resolvedEveryLink = true
+                break
+            }
+            let next = RemotePath.resolve(target, against: RemotePath.parent(of: current))
+            guard next != current, next != RemotePath.rootPath, FTPPathEncoding.isSendable(next) else { return p }
+            current = next
+        }
+        guard resolvedEveryLink, current != p,
+              let item = try? await existing(current), item.kind == .file else { return p }
+        return current
+    }
+
+    /// The target of `p` if LIST shows it as a symlink. MLST could say so
+    /// too ("type=OS.unix=slink:<target>"), but several servers give a link
+    /// its target's facts there, while every Unix-style LIST marks links.
+    private func symlinkTarget(_ p: String) async -> String? {
+        let parent = RemotePath.parent(of: p)
+        let name = RemotePath.filename(of: p)
+        guard let out = try? await exec(CurlRequest(url: dirURL(parent), body: .collect, deadline: .transfer)) else {
+            return nil
+        }
+        let text = String(decoding: out.body, as: UTF8.self).replacingOccurrences(of: "\r\n", with: "\n")
+        for line in text.split(whereSeparator: \.isNewline) {
+            if let link = FTPListParser.symlink(inLine: String(line)), link.name == name { return link.target }
+        }
+        return nil
+    }
+
     private func renameCommands(_ from: String, _ to: String) -> [String] {
         ["RNFR \(FTPPathEncoding.commandArgument(from))", "RNTO \(FTPPathEncoding.commandArgument(to))"]
     }
@@ -412,15 +463,16 @@ public actor FTPFileSystem: RemoteFileSystem {
     /// RNFR/RNTO `from` onto `to`. If the server refuses because `to`
     /// exists, deletes `to` and tries once more (FTP has no atomic replace).
     private func moveOver(_ from: String, to: String) async throws {
+        let refusal: CurlFailure
         do {
             _ = try await exec(command(renameCommands(from, to)))
             return
         } catch let f as CurlFailure {
             guard isPathRejection(f) else { throw translate(f, path: to, intent: .write, operation: "upload") }
-            guard let target = try await existing(to) else {
-                throw translate(f, path: to, intent: .write, operation: "upload")
-            }
-            if target.kind == .directory { throw RemoteError.wrongKind(path: to) }
+            // A stat that finds nothing doesn't settle it: MLST follows
+            // links, so a dangling link looks missing yet blocks the rename.
+            if let target = try await existing(to), target.kind == .directory { throw RemoteError.wrongKind(path: to) }
+            refusal = f
         }
         // Replace without ever deleting the old file before the new one is
         // in place: rename it aside, rename the new one in, then delete the
@@ -430,8 +482,9 @@ public actor FTPFileSystem: RemoteFileSystem {
             to: RemotePath.parent(of: to))
         do {
             _ = try await exec(command(renameCommands(to, aside)))
-        } catch let f as CurlFailure {
-            throw translate(f, path: to, intent: .write, operation: "upload")
+        } catch is CurlFailure {
+            // Nothing there to move aside: the first refusal was the reason.
+            throw translate(refusal, path: to, intent: .write, operation: "upload")
         }
         do {
             _ = try await exec(command(renameCommands(from, to)))

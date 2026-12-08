@@ -33,4 +33,13 @@ final class RemotePathTests: XCTestCase {
         XCTAssertEqual(RemotePath.appending("foo.txt", to: "/srv/www"), "/srv/www/foo.txt")
         XCTAssertEqual(RemotePath.appending("/bar", to: "/srv"), "/srv/bar")
     }
+
+    func testResolvingALinkTarget() {
+        XCTAssertEqual(RemotePath.resolve("b.txt", against: "/srv/a"), "/srv/a/b.txt")
+        XCTAssertEqual(RemotePath.resolve("../real/b.txt", against: "/srv/a"), "/srv/real/b.txt")
+        XCTAssertEqual(RemotePath.resolve("./x//y/", against: "/srv"), "/srv/x/y")
+        XCTAssertEqual(RemotePath.resolve("/etc/../opt/f", against: "/srv"), "/opt/f")
+        XCTAssertEqual(RemotePath.resolve("../../../f", against: "/srv"), "/f")
+        XCTAssertEqual(RemotePath.resolve("..", against: "/"), "/")
+    }
 }

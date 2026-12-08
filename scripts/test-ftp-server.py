@@ -94,14 +94,17 @@ class Session(socketserver.StreamRequestHandler):
         return "type=%s;size=%d;modify=%s;UNIX.mode=%04o;" % (
             kind, st.st_size, mod, stat.S_IMODE(st.st_mode))
 
-    def ls_line(self, name, st):
+    def ls_line(self, name, st, target=None):
         mode = stat.filemode(st.st_mode)
         t = time.localtime(st.st_mtime)  # LIST has no zone; clients assume local
         if time.time() - st.st_mtime < 180 * 86400:
             when = time.strftime("%b %d %H:%M", t)
         else:
             when = time.strftime("%b %d  %Y", t)
-        return "%s   1 ftp ftp %12d %s %s" % (mode, st.st_size, when, name)
+        line = "%s   1 ftp ftp %12d %s %s" % (mode, st.st_size, when, name)
+        if stat.S_ISLNK(st.st_mode) and target is not None:
+            line += " -> " + target  # as ls -l and real servers print links
+        return line
 
     # -- main loop ---------------------------------------------------------
     def handle(self):
@@ -223,7 +226,10 @@ class Session(socketserver.StreamRequestHandler):
         if os.path.isdir(real):
             for name in sorted(os.listdir(real)):
                 try:
-                    lines.append(self.ls_line(name, os.lstat(os.path.join(real, name))))
+                    full = os.path.join(real, name)
+                    st = os.lstat(full)
+                    target = os.readlink(full) if stat.S_ISLNK(st.st_mode) else None
+                    lines.append(self.ls_line(name, st, target))
                 except OSError:
                     pass
         else:
