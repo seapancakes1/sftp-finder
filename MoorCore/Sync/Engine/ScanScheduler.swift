@@ -1,0 +1,197 @@
+import Foundation
+
+/// Decides which directories to re-list, and when.
+///
+/// SFTP and FTP can't push change notifications, and File Provider never
+/// re-enumerates a materialized folder on its own, so polling is the only
+/// way remote changes reach Finder. Traversing a materialized folder in
+/// Finder doesn't call the extension either. So "the user is looking at
+/// this" has to be inferred from activity the extension does see:
+/// enumerations, downloads, uploads, renames and deletes in a folder,
+/// explicit refreshes.
+///
+/// Tiers (all intervals measured from the last scan):
+/// - **hot**: activity within `hotWindow`. Starts at `hotBaseInterval` and
+///   backs off ×1.5 per unchanged scan up to `hotMaxInterval`. Any detected
+///   change or new activity resets the backoff.
+/// - **warm**: activity within `warmWindow`. Every `warmInterval`.
+/// - **cold**: everything else that's tracked (materialized). Every
+///   `coldInterval`.
+/// - **forced**: an explicit refresh. Runs on the next tick, even while the
+///   server is offline.
+///
+/// When a server is offline only one directory per server is scanned, and
+/// only when its probe comes due (exponential backoff). That keeps an
+/// unreachable host from soaking up connection attempts.
+///
+/// Pure value type with no clock of its own, so it's fully unit-testable.
+public struct ScanScheduler: Sendable {
+    public struct Policy: Sendable, Equatable {
+        public var hotWindow: TimeInterval = 120
+        public var warmWindow: TimeInterval = 30 * 60
+        public var hotBaseInterval: TimeInterval = 4
+        public var hotBackoffFactor: Double = 1.5
+        public var hotMaxInterval: TimeInterval = 20
+        public var warmInterval: TimeInterval = 45
+        public var coldInterval: TimeInterval = 5 * 60
+        public var offlineProbeBase: TimeInterval = 10
+        public var offlineProbeMax: TimeInterval = 120
+
+        public init() {}
+    }
+
+    struct Entry: Sendable, Equatable {
+        var serverID: UUID
+        var lastScan: Date?
+        var lastActivity: Date?
+        var unchangedStreak: Int = 0
+        var forced = false
+    }
+
+    struct ServerBackoff: Sendable, Equatable {
+        var failures: Int
+        var nextProbe: Date
+    }
+
+    public let policy: Policy
+    private(set) var entries: [Int64: Entry] = [:]
+    private var offline: [UUID: ServerBackoff] = [:]
+
+    public init(policy: Policy = Policy()) {
+        self.policy = policy
+    }
+
+    // MARK: - Tracking
+
+    public var trackedRowIDs: Set<Int64> { Set(entries.keys) }
+
+    public func isTracked(_ rowID: Int64) -> Bool { entries[rowID] != nil }
+
+    public func trackedCount(for serverID: UUID) -> Int {
+        entries.values.reduce(0) { $0 + ($1.serverID == serverID ? 1 : 0) }
+    }
+
+    /// Starts polling a directory, if it isn't tracked yet.
+    public mutating func track(rowID: Int64, serverID: UUID) {
+        if entries[rowID] == nil {
+            entries[rowID] = Entry(serverID: serverID)
+        }
+    }
+
+    /// Records a scan the engine did anyway (e.g. while enumerating), so the
+    /// next poll is pushed back instead of repeating it.
+    public mutating func track(rowID: Int64, serverID: UUID, scannedAt date: Date) {
+        track(rowID: rowID, serverID: serverID)
+        entries[rowID]?.lastScan = date
+    }
+
+    public mutating func untrack(rowID: Int64) {
+        entries.removeValue(forKey: rowID)
+    }
+
+    public mutating func untrackServer(_ serverID: UUID) {
+        entries = entries.filter { $0.value.serverID != serverID }
+        offline.removeValue(forKey: serverID)
+    }
+
+    /// Keeps only `keep` plus directories active within the hot window, since
+    /// a folder that was just enumerated may not be in the system's
+    /// materialized set yet.
+    public mutating func retain(_ keep: Set<Int64>, at now: Date) {
+        entries = entries.filter { rowID, entry in
+            if keep.contains(rowID) { return true }
+            guard let active = entry.lastActivity else { return false }
+            return now.timeIntervalSince(active) < policy.hotWindow
+        }
+    }
+
+    // MARK: - Signals
+
+    public mutating func noteActivity(rowID: Int64, serverID: UUID, at now: Date) {
+        track(rowID: rowID, serverID: serverID)
+        entries[rowID]?.lastActivity = now
+        entries[rowID]?.unchangedStreak = 0
+    }
+
+    public mutating func requestImmediate(rowID: Int64, serverID: UUID, at now: Date) {
+        noteActivity(rowID: rowID, serverID: serverID, at: now)
+        entries[rowID]?.forced = true
+    }
+
+    public mutating func recordScan(rowID: Int64, at now: Date, changed: Bool) {
+        guard entries[rowID] != nil else { return }
+        entries[rowID]?.lastScan = now
+        entries[rowID]?.forced = false
+        if changed {
+            entries[rowID]?.unchangedStreak = 0
+        } else {
+            entries[rowID]?.unchangedStreak += 1
+        }
+    }
+
+    /// A scan failed before producing a listing. It counts as a scan for
+    /// spacing, so a failing folder isn't retried every tick.
+    public mutating func recordFailedScan(rowID: Int64, at now: Date) {
+        guard entries[rowID] != nil else { return }
+        entries[rowID]?.lastScan = now
+        entries[rowID]?.forced = false
+    }
+
+    public mutating func recordServerOffline(_ serverID: UUID, at now: Date) {
+        let failures = (offline[serverID]?.failures ?? 0) + 1
+        let delay = min(policy.offlineProbeBase * pow(2, Double(failures - 1)), policy.offlineProbeMax)
+        offline[serverID] = ServerBackoff(failures: failures, nextProbe: now.addingTimeInterval(delay))
+    }
+
+    public mutating func recordServerOnline(_ serverID: UUID) {
+        offline.removeValue(forKey: serverID)
+    }
+
+    public func isOffline(_ serverID: UUID) -> Bool { offline[serverID] != nil }
+
+    // MARK: - Planning
+
+    func interval(for entry: Entry, at now: Date) -> TimeInterval {
+        if entry.forced || entry.lastScan == nil { return 0 }
+        let age = entry.lastActivity.map { now.timeIntervalSince($0) } ?? .infinity
+        if age < policy.hotWindow {
+            let grown = policy.hotBaseInterval * pow(policy.hotBackoffFactor, Double(entry.unchangedStreak))
+            return min(grown, policy.hotMaxInterval)
+        }
+        if age < policy.warmWindow { return policy.warmInterval }
+        return policy.coldInterval
+    }
+
+    func dueDate(for entry: Entry, at now: Date) -> Date {
+        guard let last = entry.lastScan, !entry.forced else { return .distantPast }
+        return last.addingTimeInterval(interval(for: entry, at: now))
+    }
+
+    /// Directories to scan now, grouped by server, most urgent first.
+    /// Servers in `busy` already have a scan running and are skipped.
+    public func dueScans(at now: Date, maxPerServer: Int, excluding busy: Set<UUID> = []) -> [UUID: [Int64]] {
+        var byServer: [UUID: [(rowID: Int64, forced: Bool, due: Date)]] = [:]
+        for (rowID, entry) in entries where !busy.contains(entry.serverID) {
+            let due = dueDate(for: entry, at: now)
+            guard due <= now else { continue }
+            byServer[entry.serverID, default: []].append((rowID, entry.forced, due))
+        }
+        var result: [UUID: [Int64]] = [:]
+        for (serverID, candidates) in byServer {
+            let ordered = candidates.sorted {
+                if $0.forced != $1.forced { return $0.forced }
+                if $0.due != $1.due { return $0.due < $1.due }
+                return $0.rowID < $1.rowID
+            }
+            if let backoff = offline[serverID] {
+                // One probe at a time. A forced scan (explicit refresh) may
+                // probe early; otherwise wait for the backoff.
+                guard let first = ordered.first, first.forced || backoff.nextProbe <= now else { continue }
+                result[serverID] = [first.rowID]
+            } else {
+                result[serverID] = ordered.prefix(max(1, maxPerServer)).map(\.rowID)
+            }
+        }
+        return result
+    }
+}

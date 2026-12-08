@@ -1,0 +1,97 @@
+import XCTest
+@testable import MoorCore
+
+final class ScanSchedulerTests: XCTestCase {
+    private let server = UUID()
+    private let t0 = Date(timeIntervalSince1970: 1_000_000)
+
+    private func due(_ s: ScanScheduler, at offset: TimeInterval) -> [Int64] {
+        s.dueScans(at: t0.addingTimeInterval(offset), maxPerServer: 10)[server] ?? []
+    }
+
+    func test_neverScannedIsDueImmediately() {
+        var s = ScanScheduler()
+        s.track(rowID: 1, serverID: server)
+        XCTAssertEqual(due(s, at: 0), [1])
+    }
+
+    func test_hotFolderBacksOffWhileUnchanged() {
+        var s = ScanScheduler()
+        s.noteActivity(rowID: 1, serverID: server, at: t0)
+        s.recordScan(rowID: 1, at: t0, changed: false) // streak 1 → 6 s
+        XCTAssertEqual(due(s, at: 5), [])
+        XCTAssertEqual(due(s, at: 6), [1])
+        s.recordScan(rowID: 1, at: t0.addingTimeInterval(6), changed: false) // streak 2 → 9 s
+        XCTAssertEqual(due(s, at: 14), [])
+        XCTAssertEqual(due(s, at: 15), [1])
+        // A change resets the backoff to the base interval.
+        s.recordScan(rowID: 1, at: t0.addingTimeInterval(15), changed: true)
+        XCTAssertEqual(due(s, at: 19), [1])
+    }
+
+    func test_hotIntervalIsCapped() {
+        var s = ScanScheduler()
+        s.noteActivity(rowID: 1, serverID: server, at: t0)
+        for _ in 0..<20 { s.recordScan(rowID: 1, at: t0, changed: false) }
+        XCTAssertEqual(due(s, at: 19), [])
+        XCTAssertEqual(due(s, at: 20), [1])
+    }
+
+    func test_warmAndColdIntervals() {
+        var s = ScanScheduler()
+        s.noteActivity(rowID: 1, serverID: server, at: t0)
+        // Five minutes later the folder is warm: 45 s.
+        let warmScan: TimeInterval = 300
+        s.recordScan(rowID: 1, at: t0.addingTimeInterval(warmScan), changed: false)
+        XCTAssertEqual(due(s, at: warmScan + 44), [])
+        XCTAssertEqual(due(s, at: warmScan + 45), [1])
+        // An hour later it's cold: 5 min.
+        let coldScan: TimeInterval = 3_600
+        s.recordScan(rowID: 1, at: t0.addingTimeInterval(coldScan), changed: false)
+        XCTAssertEqual(due(s, at: coldScan + 299), [])
+        XCTAssertEqual(due(s, at: coldScan + 300), [1])
+    }
+
+    func test_forcedRunsFirstAndImmediately() {
+        var s = ScanScheduler()
+        s.track(rowID: 1, serverID: server, scannedAt: t0)
+        s.track(rowID: 2, serverID: server, scannedAt: t0)
+        s.requestImmediate(rowID: 2, serverID: server, at: t0)
+        XCTAssertEqual(due(s, at: 0), [2])
+    }
+
+    func test_offlineServerOnlyProbesOnBackoff() {
+        var s = ScanScheduler()
+        s.track(rowID: 1, serverID: server)
+        s.track(rowID: 2, serverID: server)
+        s.recordServerOffline(server, at: t0) // next probe at +10
+        XCTAssertEqual(due(s, at: 5), [])
+        XCTAssertEqual(due(s, at: 10).count, 1)
+        s.recordServerOffline(server, at: t0.addingTimeInterval(10)) // +20 → 30
+        XCTAssertEqual(due(s, at: 29), [])
+        XCTAssertEqual(due(s, at: 30).count, 1)
+        // A forced refresh probes right away.
+        s.requestImmediate(rowID: 2, serverID: server, at: t0.addingTimeInterval(11))
+        XCTAssertEqual(due(s, at: 11), [2])
+        s.recordServerOnline(server)
+        XCTAssertEqual(due(s, at: 11).count, 2)
+    }
+
+    func test_busyServersAreSkippedAndPerServerLimitApplies() {
+        var s = ScanScheduler()
+        for row in 1...6 { s.track(rowID: Int64(row), serverID: server) }
+        XCTAssertEqual(s.dueScans(at: t0, maxPerServer: 4)[server]?.count, 4)
+        XCTAssertNil(s.dueScans(at: t0, maxPerServer: 4, excluding: [server])[server])
+    }
+
+    func test_retainKeepsMaterializedAndRecentlyActive() {
+        var s = ScanScheduler()
+        s.track(rowID: 1, serverID: server)
+        s.track(rowID: 2, serverID: server)
+        s.noteActivity(rowID: 3, serverID: server, at: t0)
+        s.retain([1], at: t0.addingTimeInterval(60))
+        XCTAssertEqual(s.trackedRowIDs, [1, 3])
+        s.retain([1], at: t0.addingTimeInterval(600))
+        XCTAssertEqual(s.trackedRowIDs, [1])
+    }
+}

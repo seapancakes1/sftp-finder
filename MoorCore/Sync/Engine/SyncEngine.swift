@@ -1,0 +1,1123 @@
+import Foundation
+
+/// The sync engine for one File Provider domain. Every File Provider
+/// callback is a thin translation onto one of these methods, so the full
+/// sync behaviour can be exercised in unit tests against an in-memory
+/// `RemoteFileSystem` without the File Provider framework.
+///
+/// How a remote change reaches Finder:
+/// 1. A scan (scheduled by `ScanScheduler`, or explicit) lists a folder.
+/// 2. `MetadataStore.applyListing` diffs it, updates rows and journals one
+///    entry per changed row.
+/// 3. The engine signals the working set. The system calls
+///    `enumerateChanges` on it, and `changes(since:)` replays the journal
+///    from the system's anchor.
+///
+/// How a local change reaches the server: create/modify/delete call the
+/// server, and the store is updated with the attributes the server reports
+/// afterwards. Item versions derive only from server attributes, so the next
+/// scan sees no difference and there is no echo.
+public actor SyncEngine {
+
+    // MARK: - Request / result types
+
+    public struct CreateRequest: Sendable {
+        public enum Kind: Sendable { case file, directory, symlink, other }
+        public var parentID: SyncItemID
+        public var filename: String
+        public var kind: Kind
+        /// Local file with the content; nil for folders (or a dataless reimport).
+        public var contents: URL?
+        /// `NSFileProviderCreateItemMayAlreadyExist`: a reimport, so adopt
+        /// a matching remote item rather than reporting a collision.
+        public var mayAlreadyExist: Bool
+
+        public init(parentID: SyncItemID, filename: String, kind: Kind, contents: URL?, mayAlreadyExist: Bool) {
+            self.parentID = parentID
+            self.filename = filename
+            self.kind = kind
+            self.contents = contents
+            self.mayAlreadyExist = mayAlreadyExist
+        }
+    }
+
+    public struct ModifyRequest: Sendable {
+        public var id: SyncItemID
+        /// Content version the local edit was based on.
+        public var baseContentVersion: Data?
+        /// Set when the item was moved.
+        public var newParentID: SyncItemID?
+        /// Set when the item was renamed.
+        public var newFilename: String?
+        /// Set when the file's content changed.
+        public var contents: URL?
+
+        public init(id: SyncItemID, baseContentVersion: Data?, newParentID: SyncItemID?, newFilename: String?, contents: URL?) {
+            self.id = id
+            self.baseContentVersion = baseContentVersion
+            self.newParentID = newParentID
+            self.newFilename = newFilename
+            self.contents = contents
+        }
+    }
+
+    public struct ModifyResult: Sendable {
+        public var item: SyncItem
+        /// True when the server had a newer version than the edit was based
+        /// on. The edit was saved beside it as a conflict copy, and the
+        /// system should download the server version.
+        public var shouldFetchContent: Bool
+    }
+
+    public struct WorkingSetPage: Sendable {
+        public var items: [SyncItem]
+        /// Pass back as `after:` for the next page; nil when done.
+        public var nextCursor: Int64?
+    }
+
+    public struct ChangeSet: Sendable {
+        public var updated: [SyncItem]
+        public var deleted: [SyncItemID]
+        public var anchor: Data
+        public var moreComing: Bool
+    }
+
+    // MARK: - State
+
+    struct ServerEntry {
+        var config: SyncServer
+        var fs: any RemoteFileSystem
+        var rootRowID: Int64
+        var folderName: String
+        var status: ServerSyncStatus
+    }
+
+    public let domain: SyncDomainKind
+    private let store: MetadataStore
+    private let signaler: any SyncSignaling
+    private let hooks: SyncEngineHooks
+    private let clock: @Sendable () -> Date
+
+    private var servers: [UUID: ServerEntry] = [:]
+    private var scheduler: ScanScheduler
+    private var materializedKnown = false
+    private var busyServers: Set<UUID> = []
+    private var inFlight: [UUID: Task<Void, Never>] = [:]
+    private var loopTask: Task<Void, Never>?
+    private var signalTask: Task<Void, Never>?
+    private var lastCompaction: Date?
+    private var lastContactPublished: [UUID: Date] = [:]
+
+    /// A listing younger than this is served from the store when enumerating.
+    private let enumerationFreshness: TimeInterval = 2
+    /// Journal entries kept when compacting. Anchors older than that expire
+    /// and the system re-enumerates the working set.
+    private let journalRetention = 50_000
+    private let compactionInterval: TimeInterval = 30 * 60
+    private let maxScansPerServerPerTick = 4
+
+    public init(
+        domain: SyncDomainKind,
+        store: MetadataStore,
+        signaler: any SyncSignaling,
+        hooks: SyncEngineHooks = SyncEngineHooks(),
+        policy: ScanScheduler.Policy = ScanScheduler.Policy(),
+        clock: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.domain = domain
+        self.store = store
+        self.signaler = signaler
+        self.hooks = hooks
+        self.clock = clock
+        self.scheduler = ScanScheduler(policy: policy)
+    }
+
+    // MARK: - Lifecycle
+
+    /// Starts the polling loop. Idempotent.
+    public func start(tick: Duration = .seconds(1)) {
+        guard loopTask == nil else { return }
+        loopTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.tick()
+                try? await Task.sleep(for: tick)
+            }
+        }
+    }
+
+    public func stop() {
+        loopTask?.cancel()
+        loopTask = nil
+        signalTask?.cancel()
+        signalTask = nil
+        for task in inFlight.values { task.cancel() }
+    }
+
+    /// One scheduling pass: starts due scans (without waiting for them) and
+    /// compacts the journal now and then.
+    public func tick() {
+        let now = clock()
+        let due = scheduler.dueScans(at: now, maxPerServer: maxScansPerServerPerTick, excluding: busyServers)
+        for (serverID, rowIDs) in due where servers[serverID] != nil {
+            busyServers.insert(serverID)
+            inFlight[serverID] = Task { await self.runScans(serverID: serverID, rowIDs: rowIDs) }
+        }
+        if lastCompaction.map({ now.timeIntervalSince($0) > compactionInterval }) ?? true {
+            lastCompaction = now
+            do {
+                try store.compactJournal(keepingLast: journalRetention)
+            } catch {
+                MoorLog.fileProvider.error("Journal compaction failed: \(String(describing: error), privacy: .public)")
+            }
+        }
+    }
+
+    /// Waits for every scan started by `tick()` to finish. For tests and
+    /// for "refresh" actions that must report completion.
+    public func waitForScans() async {
+        while let first = inFlight.first {
+            await first.value.value
+            if inFlight[first.key] == first.value { inFlight.removeValue(forKey: first.key) }
+        }
+    }
+
+    private func runScans(serverID: UUID, rowIDs: [Int64]) async {
+        defer {
+            busyServers.remove(serverID)
+            inFlight.removeValue(forKey: serverID)
+        }
+        for rowID in rowIDs {
+            if Task.isCancelled { return }
+            do {
+                try await scanDirectory(rowID)
+            } catch let error as SyncError {
+                switch error {
+                case .serverUnreachable, .notAuthenticated, .cancelled:
+                    return // the rest would fail the same way
+                default:
+                    continue
+                }
+            } catch {
+                continue
+            }
+        }
+    }
+
+    // MARK: - Configuration
+
+    /// Applies the configured server list. Call at launch and whenever the
+    /// app reports a settings change. Servers that belong to this domain
+    /// gain a root row; servers that left lose every row, and the journal
+    /// turns that into deletions in Finder.
+    public func configure(servers configs: [SyncServer], fileSystems: [UUID: any RemoteFileSystem]) throws {
+        let wanted = configs.filter { config in
+            guard fileSystems[config.id] != nil else { return false }
+            switch domain {
+            case .umbrella: return true
+            case .single(let id): return config.id == id
+            }
+        }
+        let wantedIDs = Set(wanted.map(\.id))
+        let names = Self.folderNames(for: wanted)
+        var changed = false
+
+        do {
+            for storedID in try store.serverIDs() where !wantedIDs.contains(storedID) {
+                try store.removeServer(serverID: storedID)
+                changed = true
+            }
+            for id in servers.keys where !wantedIDs.contains(id) {
+                servers.removeValue(forKey: id)
+                scheduler.untrackServer(id)
+                inFlight[id]?.cancel()
+            }
+
+            for config in wanted {
+                guard let fs = fileSystems[config.id] else { continue }
+                let before = try store.serverRoot(serverID: config.id)
+                let root = try store.ensureServerRoot(serverID: config.id, path: config.rootPath)
+                let rootMoved = before.map { $0.path != root.path } ?? true
+                if rootMoved {
+                    changed = true
+                    scheduler.untrackServer(config.id)
+                }
+                let folderName = names[config.id] ?? config.displayName
+                if var entry = servers[config.id] {
+                    let renamed = entry.folderName != folderName
+                    let newSettings = entry.config.settingsFingerprint != config.settingsFingerprint
+                    entry.config = config
+                    entry.fs = fs
+                    entry.rootRowID = root.rowID
+                    entry.folderName = folderName
+                    if newSettings {
+                        entry.status = ServerSyncStatus(updatedAt: clock())
+                        scheduler.recordServerOnline(config.id)
+                    }
+                    servers[config.id] = entry
+                    if renamed || newSettings {
+                        try store.touch(rowID: root.rowID)
+                        changed = true
+                    }
+                    if newSettings {
+                        scheduler.requestImmediate(rowID: root.rowID, serverID: config.id, at: clock())
+                    }
+                } else {
+                    servers[config.id] = ServerEntry(
+                        config: config,
+                        fs: fs,
+                        rootRowID: root.rowID,
+                        folderName: folderName,
+                        status: ServerSyncStatus(updatedAt: clock())
+                    )
+                    if !rootMoved {
+                        // Known from a previous run: the system may still hold
+                        // a stale decoration, so re-report it.
+                        try store.touch(rowID: root.rowID)
+                        changed = true
+                    }
+                }
+                if !materializedKnown {
+                    // Until the system tells us what's materialized, keep
+                    // every folder we have a listing of fresh.
+                    for dir in try store.listedDirectories(serverID: config.id) {
+                        scheduler.track(rowID: dir.rowID, serverID: config.id, scannedAt: dir.listedAt ?? .distantPast)
+                    }
+                }
+            }
+        } catch {
+            throw SyncError.from(error)
+        }
+        if changed { scheduleSignal() }
+    }
+
+    /// Unique, Finder-safe folder names for the umbrella domain.
+    static func folderNames(for configs: [SyncServer]) -> [UUID: String] {
+        var used = Set<String>()
+        var result: [UUID: String] = [:]
+        let ordered = configs.sorted {
+            let order = $0.displayName.localizedStandardCompare($1.displayName)
+            return order == .orderedSame ? $0.id.uuidString < $1.id.uuidString : order == .orderedAscending
+        }
+        for config in ordered {
+            var base = config.displayName
+                .replacingOccurrences(of: "/", with: "-")
+                .replacingOccurrences(of: ":", with: "-")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            while base.hasPrefix(".") { base.removeFirst() }
+            if base.isEmpty { base = "Server" }
+            var candidate = base
+            var n = 2
+            while used.contains(candidate.lowercased()) {
+                candidate = "\(base) (\(n))"
+                n += 1
+            }
+            used.insert(candidate.lowercased())
+            result[config.id] = candidate
+        }
+        return result
+    }
+
+    // MARK: - Status
+
+    public func status(of serverID: UUID) -> ServerSyncStatus? {
+        servers[serverID].map { status(for: $0) }
+    }
+
+    private func status(for entry: ServerEntry) -> ServerSyncStatus {
+        var status = entry.status
+        status.watchedFolders = scheduler.trackedCount(for: entry.config.id)
+        return status
+    }
+
+    private func recordSuccess(_ serverID: UUID) {
+        guard var entry = servers[serverID] else { return }
+        let now = clock()
+        let previous = entry.status.health
+        entry.status.lastContact = now
+        entry.status.message = nil
+        if previous != .connected {
+            entry.status.health = .connected
+            entry.status.updatedAt = now
+            servers[serverID] = entry
+            scheduler.recordServerOnline(serverID)
+            touchServerRoot(entry)
+            publish(entry)
+            if previous == .offline || previous == .signInProblem {
+                Task { await signaler.signalErrorsResolved() }
+            }
+        } else {
+            servers[serverID] = entry
+            // Refresh "last contact" for the app at most every 15 s.
+            if lastContactPublished[serverID].map({ now.timeIntervalSince($0) > 15 }) ?? true {
+                publish(entry)
+            }
+        }
+    }
+
+    private func recordFailure(_ serverID: UUID, _ error: RemoteError) {
+        let health: ServerSyncStatus.Health
+        switch error {
+        case .unreachable, .connectionLost, .timedOut:
+            health = .offline
+        case .authenticationFailed, .hostKeyMismatch:
+            health = .signInProblem
+        case .cancelled:
+            return
+        default:
+            // The server answered, it just said no.
+            recordSuccess(serverID)
+            return
+        }
+        guard var entry = servers[serverID] else { return }
+        let now = clock()
+        scheduler.recordServerOffline(serverID, at: now)
+        let changedHealth = entry.status.health != health
+        entry.status.health = health
+        entry.status.message = error.description
+        entry.status.updatedAt = now
+        servers[serverID] = entry
+        if changedHealth {
+            touchServerRoot(entry)
+            publish(entry)
+        }
+    }
+
+    private func publish(_ entry: ServerEntry) {
+        lastContactPublished[entry.config.id] = clock()
+        hooks.statusChanged(entry.config.id, status(for: entry))
+    }
+
+    /// Re-reports the server folder so its decoration updates.
+    private func touchServerRoot(_ entry: ServerEntry) {
+        guard case .umbrella = domain else { return }
+        do {
+            try store.touch(rowID: entry.rootRowID)
+            scheduleSignal()
+        } catch {
+            MoorLog.fileProvider.error("touch(server root) failed: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    /// Runs a remote call and feeds the outcome into the server's health.
+    private func remote<T>(_ entry: ServerEntry, _ body: (any RemoteFileSystem) async throws -> T) async throws -> T {
+        do {
+            let value = try await body(entry.fs)
+            recordSuccess(entry.config.id)
+            return value
+        } catch let error as RemoteError {
+            recordFailure(entry.config.id, error)
+            throw error
+        } catch is CancellationError {
+            throw RemoteError.cancelled
+        }
+    }
+
+    // MARK: - Signalling
+
+    /// Coalesces working-set signals: many changes in quick succession
+    /// produce one `enumerateChanges` pass.
+    private func scheduleSignal() {
+        guard signalTask == nil else { return }
+        signalTask = Task {
+            try? await Task.sleep(for: .milliseconds(200))
+            self.signalFired()
+            await signaler.signalWorkingSet()
+        }
+    }
+
+    private func signalFired() {
+        signalTask = nil
+    }
+
+    // MARK: - Items
+
+    private func requireRow(_ rowID: Int64) throws -> StoredItem {
+        guard let row = try store.item(rowID: rowID) else { throw SyncError.noSuchItem }
+        return row
+    }
+
+    private func requireEntry(_ serverID: UUID) throws -> ServerEntry {
+        guard let entry = servers[serverID] else { throw SyncError.noSuchItem }
+        return entry
+    }
+
+    /// The container identifier Finder uses for a server's root folder.
+    private func rootContainerID(for entry: ServerEntry) -> SyncItemID {
+        switch domain {
+        case .umbrella: return .server(entry.config.id)
+        case .single: return .root
+        }
+    }
+
+    private func umbrellaRootItem() -> SyncItem {
+        let kind = SyncItem.Kind.root
+        return SyncItem(
+            id: .root, parentID: .root, filename: "Moor", kind: kind,
+            size: nil, modifiedAt: nil, permissions: nil,
+            capabilities: [.read, .enumerate],
+            decoration: nil,
+            contentVersion: SyncItem.contentVersion(kind: kind, size: nil, modifiedAt: nil),
+            metadataVersion: SyncItem.metadataVersion(filename: "Moor", parentID: .root, kind: kind, permissions: nil, decoration: nil)
+        )
+    }
+
+    private func serverRootItem(_ entry: ServerEntry) -> SyncItem {
+        switch domain {
+        case .umbrella:
+            let kind = SyncItem.Kind.serverFolder
+            let decoration = Self.decoration(for: entry.status.health)
+            return SyncItem(
+                id: .server(entry.config.id), parentID: .root, filename: entry.folderName, kind: kind,
+                size: nil, modifiedAt: nil, permissions: nil,
+                capabilities: [.read, .enumerate, .addSubItems],
+                decoration: decoration,
+                contentVersion: SyncItem.contentVersion(kind: kind, size: nil, modifiedAt: nil),
+                metadataVersion: SyncItem.metadataVersion(filename: entry.folderName, parentID: .root, kind: kind,
+                                                          permissions: nil, decoration: decoration)
+            )
+        case .single:
+            let kind = SyncItem.Kind.root
+            return SyncItem(
+                id: .root, parentID: .root, filename: entry.folderName, kind: kind,
+                size: nil, modifiedAt: nil, permissions: nil,
+                capabilities: [.read, .enumerate, .addSubItems],
+                decoration: nil,
+                contentVersion: SyncItem.contentVersion(kind: kind, size: nil, modifiedAt: nil),
+                metadataVersion: SyncItem.metadataVersion(filename: entry.folderName, parentID: .root, kind: kind,
+                                                          permissions: nil, decoration: nil)
+            )
+        }
+    }
+
+    static func decoration(for health: ServerSyncStatus.Health) -> SyncItem.Decoration? {
+        switch health {
+        case .unknown: return nil
+        case .connected: return .connected
+        case .offline: return .offline
+        case .signInProblem: return .signInProblem
+        }
+    }
+
+    private func makeItem(_ row: StoredItem, _ entry: ServerEntry) -> SyncItem {
+        guard let parentRowID = row.parentRowID else { return serverRootItem(entry) }
+        let parentID: SyncItemID = parentRowID == entry.rootRowID ? rootContainerID(for: entry) : .row(parentRowID)
+        let kind: SyncItem.Kind
+        let capabilities: SyncItem.Capabilities
+        switch row.kind {
+        case .directory:
+            kind = .directory
+            capabilities = [.read, .enumerate, .addSubItems, .rename, .reparent, .delete]
+        case .file:
+            kind = .file
+            capabilities = [.read, .write, .rename, .reparent, .delete, .evict]
+        case .symlink, .other:
+            kind = .brokenLink
+            capabilities = [.read, .rename, .reparent, .delete]
+        }
+        let size: Int64? = kind == .directory ? nil : row.size
+        return SyncItem(
+            id: .row(row.rowID), parentID: parentID, filename: row.name, kind: kind,
+            size: size, modifiedAt: row.modifiedAt, permissions: row.permissions,
+            capabilities: capabilities, decoration: nil,
+            contentVersion: SyncItem.contentVersion(kind: kind, size: size, modifiedAt: row.modifiedAt),
+            metadataVersion: SyncItem.metadataVersion(filename: row.name, parentID: parentID, kind: kind,
+                                                      permissions: row.permissions, decoration: nil)
+        )
+    }
+
+    /// The folder an identifier names, as a store row.
+    private func resolveDirectory(_ id: SyncItemID) throws -> (ServerEntry, StoredItem) {
+        switch (id, domain) {
+        case (.root, .single(let serverID)), (.server(let serverID), .umbrella):
+            let entry = try requireEntry(serverID)
+            return (entry, try requireRow(entry.rootRowID))
+        case (.row(let rowID), _):
+            let row = try requireRow(rowID)
+            guard row.kind == .directory else { throw SyncError.noSuchItem }
+            return (try requireEntry(row.serverID), row)
+        default:
+            throw SyncError.noSuchItem
+        }
+    }
+
+    public func item(for id: SyncItemID) throws -> SyncItem {
+        do {
+            switch (id, domain) {
+            case (.root, .umbrella):
+                return umbrellaRootItem()
+            case (.root, .single(let serverID)), (.server(let serverID), .umbrella):
+                return serverRootItem(try requireEntry(serverID))
+            case (.row(let rowID), _):
+                let row = try requireRow(rowID)
+                return makeItem(row, try requireEntry(row.serverID))
+            default:
+                throw SyncError.noSuchItem
+            }
+        } catch {
+            throw SyncError.from(error)
+        }
+    }
+
+    // MARK: - Enumeration
+
+    /// Children of a folder. Re-lists it unless a listing is only seconds
+    /// old. If the server is unreachable, serves the last listing, or throws
+    /// when there is none.
+    public func enumerateContainer(_ id: SyncItemID) async throws -> [SyncItem] {
+        do {
+            if case (.root, .umbrella) = (id, domain) {
+                return servers.values
+                    .sorted { $0.folderName.localizedStandardCompare($1.folderName) == .orderedAscending }
+                    .map { serverRootItem($0) }
+            }
+            let (entry, dir) = try resolveDirectory(id)
+            let now = clock()
+            scheduler.noteActivity(rowID: dir.rowID, serverID: entry.config.id, at: now)
+            let fresh = dir.isListed && (dir.listedAt.map { now.timeIntervalSince($0) < enumerationFreshness } ?? false)
+            if !fresh {
+                do {
+                    try await scanDirectory(dir.rowID)
+                } catch let error as SyncError {
+                    // With a previous listing, stale beats failing: the poll
+                    // loop keeps retrying and Finder updates once it
+                    // succeeds.
+                    switch error {
+                    case .serverUnreachable, .notAuthenticated:
+                        if !dir.isListed { throw error }
+                    default:
+                        throw error
+                    }
+                }
+            }
+            guard let current = try store.item(rowID: dir.rowID) else { throw SyncError.noSuchItem }
+            let entryNow = try requireEntry(current.serverID)
+            return try store.children(of: current.rowID)
+                .filter { $0.kind != .other }
+                .map { makeItem($0, entryNow) }
+        } catch {
+            throw SyncError.from(error)
+        }
+    }
+
+    /// Re-lists one folder and journals the differences. Returns whether
+    /// anything changed.
+    @discardableResult
+    public func scanDirectory(_ rowID: Int64) async throws -> Bool {
+        guard let dir = try store.item(rowID: rowID), dir.kind == .directory,
+              let entry = servers[dir.serverID] else {
+            scheduler.untrack(rowID: rowID)
+            return false
+        }
+        let entries: [RemoteItem]
+        do {
+            entries = try await remote(entry) { try await $0.list(dir.path) }
+        } catch let error as RemoteError {
+            scheduler.recordFailedScan(rowID: rowID, at: clock())
+            switch error {
+            case .notFound, .wrongKind:
+                try handleVanishedDirectory(dir, entry: entry, error: error)
+                return true
+            default:
+                throw SyncError(error)
+            }
+        }
+        // Awaiting let other calls run on the actor: re-check that the row
+        // still names the folder that was listed before writing anything.
+        guard let current = try store.item(rowID: rowID), current.path == dir.path, current.kind == .directory else {
+            return false
+        }
+        let visible = entries.filter { $0.kind != .other }
+        let changes: ListingChanges
+        do {
+            changes = try store.applyListing(parentRowID: rowID, entries: visible, markListed: true, at: clock())
+        } catch {
+            throw SyncError.from(error)
+        }
+        let now = clock()
+        scheduler.track(rowID: rowID, serverID: entry.config.id)
+        scheduler.recordScan(rowID: rowID, at: now, changed: !changes.isEmpty)
+        if !changes.isEmpty {
+            if var updated = servers[entry.config.id] {
+                updated.status.lastChangeSeen = now
+                servers[entry.config.id] = updated
+            }
+            scheduleSignal()
+        }
+        return !changes.isEmpty
+    }
+
+    private func handleVanishedDirectory(_ dir: StoredItem, entry: ServerEntry, error: RemoteError) throws {
+        if dir.isServerRoot {
+            // The configured root is gone. Keep the server folder; surface it.
+            guard var updated = servers[entry.config.id] else { return }
+            updated.status.message = "The folder \(dir.path) doesn't exist on the server."
+            updated.status.updatedAt = clock()
+            servers[entry.config.id] = updated
+            publish(updated)
+            return
+        }
+        scheduler.untrack(rowID: dir.rowID)
+        do {
+            try store.delete(rowID: dir.rowID)
+        } catch MetadataStoreError.noSuchRow {
+            return
+        } catch {
+            throw SyncError.from(error)
+        }
+        if let parent = dir.parentRowID {
+            scheduler.requestImmediate(rowID: parent, serverID: entry.config.id, at: clock())
+        }
+        scheduleSignal()
+    }
+
+    // MARK: - Working set
+
+    public func currentAnchor() throws -> Data {
+        do {
+            return try store.currentAnchor().encoded
+        } catch {
+            throw SyncError.from(error)
+        }
+    }
+
+    /// Full enumeration of everything known, for a fresh working-set
+    /// enumeration (first launch, or after an anchor expired).
+    public func workingSetPage(after cursor: Int64?, limit: Int) throws -> WorkingSetPage {
+        do {
+            var items: [SyncItem] = []
+            if cursor == nil, case .umbrella = domain {
+                items += servers.values.map { serverRootItem($0) }
+            }
+            let pageSize = max(1, limit)
+            let rows = try store.allItems(afterRowID: cursor, limit: pageSize)
+            for row in rows where !row.isServerRoot && row.kind != .other {
+                guard let entry = servers[row.serverID] else { continue }
+                items.append(makeItem(row, entry))
+            }
+            let next = rows.count == pageSize ? rows.last?.rowID : nil
+            return WorkingSetPage(items: items, nextCursor: next)
+        } catch {
+            throw SyncError.from(error)
+        }
+    }
+
+    /// Changes since `anchor`. Throws `.syncAnchorExpired` when the anchor
+    /// is from another store or was compacted away; the system then
+    /// re-enumerates the working set from scratch.
+    public func changes(since anchorData: Data, limit: Int) throws -> ChangeSet {
+        do {
+            let anchor: SyncAnchor
+            do {
+                anchor = try SyncAnchor(decoding: anchorData)
+            } catch {
+                throw SyncError.syncAnchorExpired
+            }
+            guard anchor.epoch == store.epoch else { throw SyncError.syncAnchorExpired }
+            let batch = try store.changes(since: anchor, limit: max(1, limit))
+
+            var updated: [SyncItem] = []
+            var updatedIDs = Set<SyncItemID>()
+            for row in batch.upserted where row.kind != .other {
+                guard let entry = servers[row.serverID] else { continue }
+                if row.isServerRoot, case .single = domain { continue }
+                let item = makeItem(row, entry)
+                updated.append(item)
+                updatedIDs.insert(item.id)
+            }
+            var deleted: [SyncItemID] = []
+            for ref in batch.deleted {
+                let id: SyncItemID
+                if ref.isServerRoot {
+                    guard case .umbrella = domain else { continue }
+                    id = .server(ref.serverID)
+                } else {
+                    id = .row(ref.rowID)
+                }
+                // A server removed and re-added within one batch: its folder
+                // exists, so don't also report it deleted.
+                if updatedIDs.contains(id) || (ref.isServerRoot && servers[ref.serverID] != nil) { continue }
+                deleted.append(id)
+            }
+            return ChangeSet(updated: updated, deleted: deleted, anchor: batch.nextAnchor.encoded, moreComing: batch.moreComing)
+        } catch {
+            throw SyncError.from(error)
+        }
+    }
+
+    // MARK: - Materialized set and refresh
+
+    /// The folders the system has materialized on disk. They are the ones
+    /// whose remote changes must be pushed (see
+    /// `materializedItemsDidChange` in NSFileProviderReplicatedExtension.h).
+    public func setMaterializedContainers(_ ids: Set<SyncItemID>) {
+        var rows: [Int64: UUID] = [:]
+        for id in ids {
+            switch (id, domain) {
+            case (.root, .single(let serverID)), (.server(let serverID), .umbrella):
+                if let entry = servers[serverID] { rows[entry.rootRowID] = serverID }
+            case (.row(let rowID), _):
+                if let row = try? store.item(rowID: rowID), row.kind == .directory {
+                    rows[rowID] = row.serverID
+                }
+            default:
+                break
+            }
+        }
+        materializedKnown = true
+        let now = clock()
+        scheduler.retain(Set(rows.keys), at: now)
+        for (rowID, serverID) in rows {
+            if let row = try? store.item(rowID: rowID), let listedAt = row.listedAt {
+                scheduler.track(rowID: rowID, serverID: serverID, scannedAt: listedAt)
+            } else {
+                scheduler.track(rowID: rowID, serverID: serverID)
+            }
+        }
+    }
+
+    /// Explicit refresh (Finder action or the app's Refresh button). Lists
+    /// the given folders, or the parents of given files, right away and
+    /// waits for the results.
+    public func refresh(_ ids: [SyncItemID]) async throws {
+        var targets: [Int64] = []
+        for id in ids {
+            switch (id, domain) {
+            case (.root, .umbrella):
+                targets += servers.values.map(\.rootRowID)
+            case (.root, .single), (.server, .umbrella):
+                if let resolved = try? resolveDirectory(id) { targets.append(resolved.1.rowID) }
+            case (.row(let rowID), _):
+                guard let row = try? store.item(rowID: rowID) else { continue }
+                if row.kind == .directory {
+                    targets.append(rowID)
+                } else if let parent = row.parentRowID {
+                    targets.append(parent)
+                }
+            default:
+                continue
+            }
+        }
+        var firstError: SyncError?
+        for rowID in targets {
+            guard let row = try? store.item(rowID: rowID) else { continue }
+            scheduler.noteActivity(rowID: rowID, serverID: row.serverID, at: clock())
+            do {
+                try await scanDirectory(rowID)
+            } catch {
+                firstError = firstError ?? SyncError.from(error)
+            }
+        }
+        if let firstError { throw firstError }
+    }
+
+    /// The app asked for a rescan of a server (path nil: every watched
+    /// folder) or one remote folder. Scans run on the next tick.
+    public func requestRescan(serverID: UUID, path: String?) {
+        guard let entry = servers[serverID] else { return }
+        let now = clock()
+        if let path, let row = try? store.item(serverID: serverID, path: RemotePath.normalize(path)), row.kind == .directory {
+            scheduler.requestImmediate(rowID: row.rowID, serverID: serverID, at: now)
+            return
+        }
+        var rows = scheduler.trackedRowIDs.filter { rowID in
+            (try? store.item(rowID: rowID))?.serverID == serverID
+        }
+        rows.insert(entry.rootRowID)
+        for rowID in rows {
+            scheduler.requestImmediate(rowID: rowID, serverID: serverID, at: now)
+        }
+    }
+
+    // MARK: - Contents
+
+    /// Downloads a file into `directory` (the domain's temporary directory)
+    /// and returns the file plus the item describing exactly what was
+    /// downloaded.
+    public func fetchContents(_ id: SyncItemID, into directory: URL, progress: TransferProgress?) async throws -> (URL, SyncItem) {
+        let destination = directory.appendingPathComponent("fetch-\(UUID().uuidString)")
+        do {
+            guard case .row(let rowID) = id else { throw SyncError.noSuchItem }
+            let row = try requireRow(rowID)
+            let entry = try requireEntry(row.serverID)
+            if let parent = row.parentRowID {
+                scheduler.noteActivity(rowID: parent, serverID: entry.config.id, at: clock())
+            }
+            switch row.kind {
+            case .directory:
+                throw SyncError.noSuchItem
+            case .symlink, .other:
+                // Dangling link: present it as an empty file.
+                guard FileManager.default.createFile(atPath: destination.path, contents: Data()) else {
+                    throw SyncError.other("Couldn't create a temporary file.")
+                }
+                return (destination, makeItem(row, entry))
+            case .file:
+                break
+            }
+            let downloaded: RemoteItem
+            do {
+                downloaded = try await remote(entry) { try await $0.download(row.path, to: destination, progress: progress) }
+            } catch RemoteError.notFound {
+                try? store.delete(rowID: row.rowID)
+                scheduleSignal()
+                throw SyncError.noSuchItem
+            }
+            // Record what was downloaded, if the row still names that path.
+            var result = row
+            if let current = try store.item(rowID: rowID), current.path == row.path, let parent = current.parentRowID,
+               downloaded.kind == .file {
+                result = try store.upsert(parentRowID: parent, item: downloaded)
+            }
+            return (destination, makeItem(result, try requireEntry(result.serverID)))
+        } catch {
+            try? FileManager.default.removeItem(at: destination)
+            throw SyncError.from(error)
+        }
+    }
+
+    // MARK: - Create
+
+    /// Finder-generated files that should never reach a server.
+    static func isExcludedName(_ name: String) -> Bool {
+        name == ".DS_Store" || name.hasPrefix("._") || name == "Icon\r" || name == ".localized"
+            || RemoteTempNaming.isTemporary(name)
+    }
+
+    public func createItem(_ request: CreateRequest, progress: TransferProgress?) async throws -> SyncItem {
+        do {
+            if Self.isExcludedName(request.filename) { throw SyncError.excludedFromSync }
+            if case (.root, .umbrella) = (request.parentID, domain) {
+                // The umbrella root only holds server folders.
+                throw SyncError.excludedFromSync
+            }
+            switch request.kind {
+            case .file, .directory: break
+            case .symlink, .other: throw SyncError.excludedFromSync
+            }
+            let (entry, parent) = try resolveDirectory(request.parentID)
+            scheduler.noteActivity(rowID: parent.rowID, serverID: entry.config.id, at: clock())
+            let path = RemotePath.appending(request.filename, to: parent.path)
+
+            let created: RemoteItem
+            if request.kind == .directory {
+                do {
+                    created = try await remote(entry) { try await $0.createDirectory(path) }
+                } catch RemoteError.alreadyExists {
+                    // Adopt an existing folder: the contents merge, nothing is lost.
+                    let existing = try await remote(entry) { try await $0.stat(path) }
+                    guard existing.isDirectory else { throw SyncError.filenameCollision }
+                    created = existing
+                }
+            } else {
+                if let existing = try await statIfExists(entry, path) {
+                    guard request.mayAlreadyExist, existing.kind == .file else { throw SyncError.filenameCollision }
+                    created = existing
+                } else {
+                    let source = try request.contents ?? emptyFile()
+                    created = try await remote(entry) { try await $0.upload(from: source, to: path, progress: progress) }
+                }
+            }
+
+            guard let parentNow = try store.item(rowID: parent.rowID), parentNow.path == parent.path else {
+                throw SyncError.noSuchItem
+            }
+            let row = try store.upsert(parentRowID: parentNow.rowID, item: created)
+            return makeItem(row, try requireEntry(row.serverID))
+        } catch {
+            throw SyncError.from(error)
+        }
+    }
+
+    private func statIfExists(_ entry: ServerEntry, _ path: String) async throws -> RemoteItem? {
+        do {
+            return try await remote(entry) { try await $0.stat(path) }
+        } catch RemoteError.notFound {
+            return nil
+        }
+    }
+
+    private func emptyFile() throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("moor-empty-\(UUID().uuidString)")
+        guard FileManager.default.createFile(atPath: url.path, contents: Data()) else {
+            throw SyncError.other("Couldn't create a temporary file.")
+        }
+        return url
+    }
+
+    // MARK: - Modify
+
+    public func modifyItem(_ request: ModifyRequest, progress: TransferProgress?) async throws -> ModifyResult {
+        do {
+            guard case .row(let rowID) = request.id else {
+                // Roots and server folders can't be renamed or moved.
+                // Returning them unchanged makes the system undo the edit.
+                return ModifyResult(item: try item(for: request.id), shouldFetchContent: false)
+            }
+            var row = try requireRow(rowID)
+            let entry = try requireEntry(row.serverID)
+            guard let parentRowID = row.parentRowID else {
+                return ModifyResult(item: makeItem(row, entry), shouldFetchContent: false)
+            }
+            scheduler.noteActivity(rowID: parentRowID, serverID: entry.config.id, at: clock())
+
+            // 1. Rename / move.
+            if request.newParentID != nil || request.newFilename != nil {
+                row = try await move(row, entry: entry, to: request.newParentID, name: request.newFilename)
+            }
+
+            // 2. Content.
+            var shouldFetch = false
+            if let contents = request.contents, row.kind == .file {
+                (row, shouldFetch) = try await upload(contents, over: row, entry: entry,
+                                                      baseContentVersion: request.baseContentVersion,
+                                                      progress: progress)
+            }
+            return ModifyResult(item: makeItem(row, try requireEntry(row.serverID)), shouldFetchContent: shouldFetch)
+        } catch {
+            throw SyncError.from(error)
+        }
+    }
+
+    private func move(_ row: StoredItem, entry: ServerEntry, to newParentID: SyncItemID?, name newName: String?) async throws -> StoredItem {
+        guard let currentParent = row.parentRowID else { return row }
+        let name = newName ?? row.name
+        let targetParent: StoredItem
+        if let newParentID {
+            if case (.root, .umbrella) = (newParentID, domain) {
+                // Can't put items beside server folders; undo the move.
+                return row
+            }
+            let (targetEntry, parent) = try resolveDirectory(newParentID)
+            guard targetEntry.config.id == entry.config.id else {
+                // TODO(R2): cross-server moves (copy, then delete the source).
+                throw SyncError.unsupported("Items can't be moved between servers yet. Copy them instead.")
+            }
+            targetParent = parent
+        } else {
+            targetParent = try requireRow(currentParent)
+        }
+        let newPath = RemotePath.appending(name, to: targetParent.path)
+        guard newPath != row.path else { return row }
+
+        do {
+            try await remote(entry) { try await $0.rename(row.path, to: newPath) }
+        } catch RemoteError.alreadyExists {
+            throw SyncError.filenameCollision
+        } catch RemoteError.notFound {
+            try? store.delete(rowID: row.rowID)
+            scheduleSignal()
+            throw SyncError.noSuchItem
+        }
+        scheduler.noteActivity(rowID: targetParent.rowID, serverID: entry.config.id, at: clock())
+        return try store.move(rowID: row.rowID, toParent: targetParent.rowID, newName: name)
+    }
+
+    private func upload(
+        _ contents: URL,
+        over row: StoredItem,
+        entry: ServerEntry,
+        baseContentVersion: Data?,
+        progress: TransferProgress?
+    ) async throws -> (StoredItem, Bool) {
+        guard let parentRowID = row.parentRowID else { return (row, false) }
+        let parent = try requireRow(parentRowID)
+
+        if let base = baseContentVersion, let current = try await statIfExists(entry, row.path), current.kind == .file,
+           SyncItem.contentVersion(kind: .file, size: current.size, modifiedAt: current.modifiedAt) != base {
+            // The server copy changed since this edit started. Keep both:
+            // the edit goes up as a conflict copy, and the system
+            // downloads the server version.
+            let conflictName = Self.conflictName(for: row.name, at: clock())
+            let conflictPath = RemotePath.appending(conflictName, to: parent.path)
+            let uploaded = try await remote(entry) { try await $0.upload(from: contents, to: conflictPath, progress: progress) }
+            _ = try store.upsert(parentRowID: parent.rowID, item: uploaded)
+            let refreshed = try store.upsert(parentRowID: parent.rowID, item: current)
+            scheduleSignal()
+            return (refreshed, true)
+        }
+
+        let uploaded = try await remote(entry) { try await $0.upload(from: contents, to: row.path, progress: progress) }
+        guard let now = try store.item(rowID: row.rowID), now.path == row.path, let currentParent = now.parentRowID else {
+            // Moved or deleted while uploading. The next scan reconciles.
+            return (row, false)
+        }
+        return (try store.upsert(parentRowID: currentParent, item: uploaded), false)
+    }
+
+    static func conflictName(for name: String, at date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        let stamp = formatter.string(from: date)
+        let ext = (name as NSString).pathExtension
+        let base = (name as NSString).deletingPathExtension
+        let suffix = " (conflict \(stamp))"
+        if ext.isEmpty || base.isEmpty { return name + suffix }
+        return "\(base)\(suffix).\(ext)"
+    }
+
+    // MARK: - Delete
+
+    public func deleteItem(_ id: SyncItemID, baseContentVersion: Data?, recursive: Bool) async throws {
+        do {
+            switch id {
+            case .root, .workingSet:
+                throw SyncError.deletionRejected(reason: nil)
+            case .server:
+                throw SyncError.deletionRejected(reason: "To remove a server, use Moor's settings.")
+            case .row(let rowID):
+                // Unknown items are already gone, which is what was asked.
+                guard let row = try store.item(rowID: rowID), let entry = servers[row.serverID] else { return }
+                if row.isServerRoot { throw SyncError.deletionRejected(reason: nil) }
+                if let reason = hooks.protectionReason(entry.config.id, row.path) {
+                    hooks.protectedDeleteAttempted(entry.config.id, row.path, reason)
+                    throw SyncError.deletionRejected(reason: reason)
+                }
+                if let parent = row.parentRowID {
+                    scheduler.noteActivity(rowID: parent, serverID: entry.config.id, at: clock())
+                }
+                do {
+                    try await removeRemote(row, entry: entry, baseContentVersion: baseContentVersion, recursive: recursive)
+                } catch RemoteError.notFound {
+                    // Already gone on the server.
+                }
+                scheduler.untrack(rowID: row.rowID)
+                if try store.item(rowID: row.rowID) != nil {
+                    try store.delete(rowID: row.rowID)
+                }
+            }
+        } catch {
+            throw SyncError.from(error)
+        }
+    }
+
+    private func removeRemote(_ row: StoredItem, entry: ServerEntry, baseContentVersion: Data?, recursive: Bool) async throws {
+        switch row.kind {
+        case .directory:
+            if recursive {
+                try await remote(entry) { try await $0.removeRecursively(row.path) }
+            } else {
+                do {
+                    try await remote(entry) { try await $0.removeDirectory(row.path) }
+                } catch RemoteError.notEmpty {
+                    throw SyncError.directoryNotEmpty
+                }
+            }
+        case .file:
+            if let base = baseContentVersion, let current = try await statIfExists(entry, row.path), current.kind == .file,
+               SyncItem.contentVersion(kind: .file, size: current.size, modifiedAt: current.modifiedAt) != base,
+               let parent = row.parentRowID {
+                // Changed on the server since Finder last saw it. Refuse, so
+                // the system brings back the newer version instead of
+                // deleting work it never showed the user.
+                _ = try store.upsert(parentRowID: parent, item: current)
+                scheduleSignal()
+                throw SyncError.deletionRejected(reason: "The file changed on the server.")
+            }
+            try await remote(entry) { try await $0.removeFile(row.path) }
+        case .symlink, .other:
+            try await remote(entry) { try await $0.removeFile(row.path) }
+        }
+    }
+}

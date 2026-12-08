@@ -1,0 +1,89 @@
+import Foundation
+
+/// What the engine needs to know about one configured server.
+public struct SyncServer: Sendable, Hashable {
+    public let id: UUID
+    /// Shown as the server folder's name in the umbrella domain.
+    public var displayName: String
+    /// Remote folder that the server folder (or a single domain's root) shows.
+    public var rootPath: String
+    /// Changes whenever connection settings or credentials change. When it
+    /// changes, the engine resets the server's health and probes it
+    /// straight away.
+    public var settingsFingerprint: String
+
+    public init(id: UUID, displayName: String, rootPath: String, settingsFingerprint: String) {
+        self.id = id
+        self.displayName = displayName
+        self.rootPath = rootPath
+        self.settingsFingerprint = settingsFingerprint
+    }
+}
+
+/// Per-server sync state that the extension publishes for the app.
+public struct ServerSyncStatus: Codable, Equatable, Sendable {
+    public enum Health: String, Codable, Sendable {
+        case unknown
+        case connected
+        case offline
+        case signInProblem
+    }
+
+    public var health: Health
+    /// Human-readable reason for `offline` / `signInProblem`.
+    public var message: String?
+    /// Last time any request to the server succeeded.
+    public var lastContact: Date?
+    /// Last time a scan found a change on the server.
+    public var lastChangeSeen: Date?
+    /// Number of folders the extension is keeping fresh.
+    public var watchedFolders: Int
+    public var updatedAt: Date
+
+    public init(
+        health: Health = .unknown,
+        message: String? = nil,
+        lastContact: Date? = nil,
+        lastChangeSeen: Date? = nil,
+        watchedFolders: Int = 0,
+        updatedAt: Date = Date()
+    ) {
+        self.health = health
+        self.message = message
+        self.lastContact = lastContact
+        self.lastChangeSeen = lastChangeSeen
+        self.watchedFolders = watchedFolders
+        self.updatedAt = updatedAt
+    }
+}
+
+/// Things the engine asks of its host (the File Provider extension).
+public protocol SyncSignaling: Sendable {
+    /// `NSFileProviderManager.signalEnumerator(for: .workingSet)`.
+    func signalWorkingSet() async
+    /// `signalErrorResolved` for the back-off errors (`serverUnreachable`,
+    /// `notAuthenticated`, `cannotSynchronize`), then a working-set signal.
+    func signalErrorsResolved() async
+}
+
+/// Optional policy callbacks.
+public struct SyncEngineHooks: Sendable {
+    /// Returns a user-facing reason if deleting `path` on `serverID` must be
+    /// refused (e.g. a Minecraft world folder), or nil to allow it.
+    public var protectionReason: @Sendable (_ serverID: UUID, _ path: String) -> String?
+    /// Called after a delete was refused for a protection reason, so the
+    /// host can offer a guided delete flow in the app.
+    public var protectedDeleteAttempted: @Sendable (_ serverID: UUID, _ path: String, _ reason: String) -> Void
+    /// Called when a server's published status changes.
+    public var statusChanged: @Sendable (_ serverID: UUID, _ status: ServerSyncStatus) -> Void
+
+    public init(
+        protectionReason: @escaping @Sendable (UUID, String) -> String? = { _, _ in nil },
+        protectedDeleteAttempted: @escaping @Sendable (UUID, String, String) -> Void = { _, _, _ in },
+        statusChanged: @escaping @Sendable (UUID, ServerSyncStatus) -> Void = { _, _ in }
+    ) {
+        self.protectionReason = protectionReason
+        self.protectedDeleteAttempted = protectedDeleteAttempted
+        self.statusChanged = statusChanged
+    }
+}
