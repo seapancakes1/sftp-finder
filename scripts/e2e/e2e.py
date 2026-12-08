@@ -116,6 +116,7 @@ class Fixture:
         self.nickname = f"E2E {self.run_id}"
         self.server_id = None
         self.local = None
+        self.key = None
 
     def setup(self):
         os.makedirs(os.path.join(self.remote, "dir"))
@@ -123,6 +124,7 @@ class Fixture:
         write_text(os.path.join(self.remote, "dir", "b.txt"), "bravo\n")
         with open(self.env["MOOR_TEST_SFTP_KEY"], "r", encoding="utf-8") as handle:
             key = handle.read()
+        self.key = key
         self.server_id = moor_cli(
             "add",
             "--nickname", self.nickname,
@@ -290,6 +292,40 @@ def test_offline_then_recover(fx):
     wait_for("status connected", lambda: fx.status().get("health") == "connected", 90)
 
 
+def test_sign_in_problem_then_fixed(fx):
+    """Wrong credentials surface as a sign-in problem; fixing them resumes sync."""
+    moor_cli("set-auth", "--id", fx.server_id, "--password-stdin", stdin="definitely-wrong\n")
+    try:
+        moor_cli("rescan", "--id", fx.server_id)
+        wait_for("status signInProblem", lambda: fx.status().get("health") == "signInProblem", 90)
+        write_text(fx.l("while-signed-out.txt"), "queued\n")
+    finally:
+        moor_cli("set-auth", "--id", fx.server_id, "--key-stdin", stdin=fx.key)
+    moor_cli("rescan", "--id", fx.server_id)
+    wait_for("queued edit uploaded after the fix", lambda: os.path.exists(fx.r("while-signed-out.txt")), 150)
+    wait_for("status connected", lambda: fx.status().get("health") == "connected", 90)
+
+
+def extension_pids():
+    out = subprocess.run(["pgrep", "-f", "/Applications/Moor.app/Contents/PlugIns/FileProviderExtension.appex/"],
+                         capture_output=True, text=True).stdout
+    return [int(p) for p in out.split()]
+
+
+def test_extension_killed_mid_run(fx):
+    """Sync survives the extension being killed: index on disk, sessions rebuilt."""
+    pids = extension_pids()
+    assert pids, "no Moor extension process to kill"
+    for pid in pids:
+        os.kill(pid, 9)
+    wait_for("old extension gone", lambda: not set(pids) & set(extension_pids()), 10)
+    write_text(fx.l("after-kill.txt"), "local after kill\n")
+    wait_for("local file uploaded after kill", lambda: os.path.exists(fx.r("after-kill.txt")), LOCAL_TO_REMOTE_TIMEOUT)
+    write_text(fx.r("remote-after-kill.txt"), "remote after kill\n")
+    wait_for("remote file listed after kill", lambda: "remote-after-kill.txt" in os.listdir(fx.l()), REMOTE_TO_LOCAL_TIMEOUT)
+    assert read_text(fx.l("remote-after-kill.txt")) == "remote after kill\n"
+
+
 TESTS = [
     test_initial_listing,
     test_read_contents,
@@ -307,6 +343,8 @@ TESTS = [
     test_conflict_keeps_both,
     test_status_is_fresh,
     test_offline_then_recover,
+    test_sign_in_problem_then_fixed,
+    test_extension_killed_mid_run,
 ]
 
 

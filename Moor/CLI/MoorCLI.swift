@@ -9,6 +9,7 @@ import MoorCore
 ///                    [--protocol sftp|ftp|ftps] [--own-location]
 ///                    (--key-stdin | --password-stdin)
 ///     Moor --cli clone --id UUID [--nickname N] [--path /dir [--create-path]] [--own-location]
+///     Moor --cli set-auth --id UUID (--key-stdin | --password-stdin)
 ///     Moor --cli remove --id UUID
 ///     Moor --cli status --id UUID
 ///     Moor --cli rescan --id UUID [--path /dir]
@@ -58,6 +59,7 @@ enum MoorCLI {
         case "list": try list()
         case "add": try await add(options)
         case "clone": try await clone(options)
+        case "set-auth": try await setAuth(options)
         case "remove": try await remove(options)
         case "status": try status(options)
         case "rescan": try await rescan(options)
@@ -75,6 +77,7 @@ enum MoorCLI {
       add --nickname N --host H [--port P] --user U [--path DIR] [--protocol sftp|ftp|ftps]
           [--own-location] (--key-stdin | --password-stdin)
       clone --id UUID [--nickname N] [--path DIR [--create-path]] [--own-location]
+      set-auth --id UUID (--key-stdin | --password-stdin)
       remove --id UUID
       status --id UUID
       rescan --id UUID [--path DIR]
@@ -126,32 +129,7 @@ enum MoorCLI {
 
         let id = UUID()
         let vault = CredentialVault()
-        let authentication: AuthenticationMethod
-        switch (options.flag("key-stdin"), options.flag("password-stdin")) {
-        case (true, false):
-            guard proto == .sftp else { throw CLIError.usage("key sign-in is only for SFTP") }
-            let pem = readStandardInput()
-            guard pem.contains("PRIVATE KEY") else {
-                throw CLIError(message: "stdin did not contain a private key")
-            }
-            try vault.setPrivateKey(pem: pem, for: id)
-            let passphrase = ProcessInfo.processInfo.environment["MOOR_KEY_PASSPHRASE"] ?? ""
-            if !passphrase.isEmpty {
-                try vault.setPassphrase(passphrase, for: id)
-            }
-            authentication = .privateKey(
-                path: storedKeyPlaceholder,
-                passphraseKeychainReference: passphrase.isEmpty ? nil : id.uuidString
-            )
-        case (false, true):
-            var password = readStandardInput()
-            if password.hasSuffix("\n") { password.removeLast() }
-            guard !password.isEmpty else { throw CLIError(message: "stdin did not contain a password") }
-            try vault.setPassword(password, for: id)
-            authentication = .password(keychainReference: id.uuidString)
-        default:
-            throw CLIError.usage("pass exactly one of --key-stdin or --password-stdin")
-        }
+        let authentication = try storeCredentials(options, protocol: proto, id: id, vault: vault)
 
         let connection = ServerConnection(
             id: id,
@@ -175,6 +153,58 @@ enum MoorCLI {
         try await syncDomains()
         ConnectionChangeNotifier.post()
         print(id.uuidString)
+    }
+
+    /// Saves the key or password from stdin for `id` and returns the
+    /// matching authentication method.
+    private static func storeCredentials(
+        _ options: Options,
+        protocol proto: NetworkProtocol,
+        id: UUID,
+        vault: CredentialVault
+    ) throws -> AuthenticationMethod {
+        switch (options.flag("key-stdin"), options.flag("password-stdin")) {
+        case (true, false):
+            guard proto == .sftp else { throw CLIError.usage("key sign-in is only for SFTP") }
+            let pem = readStandardInput()
+            guard pem.contains("PRIVATE KEY") else {
+                throw CLIError(message: "stdin did not contain a private key")
+            }
+            try vault.setPrivateKey(pem: pem, for: id)
+            let passphrase = ProcessInfo.processInfo.environment["MOOR_KEY_PASSPHRASE"] ?? ""
+            if !passphrase.isEmpty {
+                try vault.setPassphrase(passphrase, for: id)
+            }
+            return .privateKey(
+                path: storedKeyPlaceholder,
+                passphraseKeychainReference: passphrase.isEmpty ? nil : id.uuidString
+            )
+        case (false, true):
+            var password = readStandardInput()
+            if password.hasSuffix("\n") { password.removeLast() }
+            guard !password.isEmpty else { throw CLIError(message: "stdin did not contain a password") }
+            try vault.setPassword(password, for: id)
+            return .password(keychainReference: id.uuidString)
+        default:
+            throw CLIError.usage("pass exactly one of --key-stdin or --password-stdin")
+        }
+    }
+
+    /// Replaces a connection's sign-in (password or key from stdin), like
+    /// editing it in the app: the extension rebuilds its sessions.
+    private static func setAuth(_ options: Options) async throws {
+        let source = try lookup(options)
+        let vault = CredentialVault()
+        let authentication = try storeCredentials(options, protocol: source.networkProtocol, id: source.id, vault: vault)
+        if case .password = authentication {
+            try vault.removePrivateKey(for: source.id)
+        }
+        var updated = source
+        updated.authentication = authentication
+        try await PersistentConnectionManager(store: try ConnectionStore(), vault: vault).update(updated)
+        SyncSharedState.bumpCredentialRevision(serverID: source.id)
+        try await syncDomains()
+        ConnectionChangeNotifier.post()
     }
 
     /// A copy of a saved connection (new id), with its secrets and trusted
