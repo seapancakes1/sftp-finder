@@ -68,5 +68,6 @@ public struct ConnectionStore: @unchecked Sendable {
             MoorLog.app.error("ConnectionStore.save keychain write failed: \(String(describing: error), privacy: .public)")
             throw ConnectionStoreError.encodingFailed
         }
+        SyncSharedState.bumpConfigurationRevision()
     }
 }

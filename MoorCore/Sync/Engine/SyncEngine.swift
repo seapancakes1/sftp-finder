@@ -136,6 +136,13 @@ public actor SyncEngine {
     /// drops it instead of undoing the change.
     private var mutationsInFlight: [Int64: Int] = [:]
     private var mutationEpoch: [Int64: UInt64] = [:]
+    private var lastKeepAlive: Date?
+    /// The system ends an extension about 5 s after its last request
+    /// (measured on macOS 26), and polling only runs while the process
+    /// does. While a folder is hot or a scan is running, a working-set
+    /// signal this often keeps it alive; otherwise the app's watchdog wakes
+    /// it about once a minute.
+    private let keepAliveInterval: TimeInterval = 3
 
     /// A listing younger than this is served from the store when enumerating.
     private let enumerationFreshness: TimeInterval = 2
@@ -191,6 +198,11 @@ public actor SyncEngine {
         for (serverID, rowIDs) in due where servers[serverID] != nil {
             busyServers.insert(serverID)
             inFlight[serverID] = Task { await self.runScans(serverID: serverID, rowIDs: rowIDs) }
+        }
+        if isConfigured, !busyServers.isEmpty || scheduler.hasHotActivity(at: now),
+           lastKeepAlive.map({ now.timeIntervalSince($0) >= keepAliveInterval }) ?? true {
+            lastKeepAlive = now
+            scheduleSignal()
         }
         if lastCompaction.map({ now.timeIntervalSince($0) > compactionInterval }) ?? true {
             lastCompaction = now

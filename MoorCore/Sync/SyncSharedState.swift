@@ -14,6 +14,7 @@ import Foundation
 public enum SyncSharedState {
     private static let statusPrefix = "moor.sync.status."
     private static let heartbeatPrefix = "moor.sync.heartbeat."
+    private static let configurationRevisionKey = "moor.sync.configuration-revision"
     private static let rescanPrefix = "moor.sync.rescan."
     private static let credentialPrefix = "moor.sync.credentials."
 
@@ -105,6 +106,20 @@ public enum SyncSharedState {
     public static func bumpCredentialRevision(serverID: UUID, defaults: UserDefaults = AppGroup.defaults) {
         let key = credentialPrefix + serverID.uuidString
         defaults.set(defaults.integer(forKey: key) + 1, forKey: key)
+        bumpConfigurationRevision(defaults: defaults)
+    }
+
+    // MARK: Configuration revision
+
+    /// Bumped whenever the saved connections or any credentials change, so
+    /// the extension rereads its configuration only when there's something
+    /// new (it's asked often: every working-set enumeration).
+    public static func bumpConfigurationRevision(defaults: UserDefaults = AppGroup.defaults) {
+        defaults.set(defaults.integer(forKey: configurationRevisionKey) + 1, forKey: configurationRevisionKey)
+    }
+
+    public static func configurationRevision(defaults: UserDefaults = AppGroup.defaults) -> Int {
+        defaults.integer(forKey: configurationRevisionKey)
     }
 
     public static func credentialRevision(serverID: UUID, defaults: UserDefaults = AppGroup.defaults) -> Int {

@@ -733,6 +733,32 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertEqual(changes.updated.map(\.filename), ["late.txt"])
     }
 
+    func test_hotFoldersKeepTheExtensionAwake() async throws {
+        _ = try await engine.enumerateContainer(.server(server.id))
+        await engine.waitForScans()
+        try await Task.sleep(for: .milliseconds(300))
+        let before = signaler.workingSetSignals
+        await engine.tick()
+        await engine.waitForScans()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(signaler.workingSetSignals, before + 1, "a hot folder keeps the extension's requests coming")
+        await engine.tick()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(signaler.workingSetSignals, before + 1, "at most one keep-alive per interval")
+
+        // Once nothing has been touched for the hot window, the app's
+        // watchdog takes over and the engine stays quiet.
+        clock.advance(10 * 60)
+        await engine.tick()
+        await engine.waitForScans()
+        try await Task.sleep(for: .milliseconds(300))
+        let quiet = signaler.workingSetSignals
+        clock.advance(5)
+        await engine.tick()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(signaler.workingSetSignals, quiet)
+    }
+
     func test_rescanRequestForcesScan() async throws {
         _ = try await engine.enumerateContainer(.server(server.id))
         clock.advance(1)

@@ -23,6 +23,8 @@ final class ExtensionHost: @unchecked Sendable {
     private struct State {
         var pools: [UUID: Pool] = [:]
         var lastReload: Date?
+        /// Configuration revision as of the last successful reload.
+        var loadedRevision: Int?
         var handledRescans: [UUID: Date] = [:]
         var readyTask: Task<Void, Never>?
         var retryTask: Task<Void, Never>?
@@ -219,8 +221,14 @@ final class ExtensionHost: @unchecked Sendable {
     @discardableResult
     func reloadConfiguration(force: Bool) async -> Bool {
         let now = Date()
+        let revision = SyncSharedState.configurationRevision()
         let shouldRun = state.withLock { state -> Bool in
-            if !force, let last = state.lastReload, now.timeIntervalSince(last) < 3 { return false }
+            if !force, let last = state.lastReload {
+                if now.timeIntervalSince(last) < 3 { return false }
+                // Nothing saved since the last load: skip the Keychain,
+                // except for a periodic recheck.
+                if state.loadedRevision == revision, now.timeIntervalSince(last) < 60 { return false }
+            }
             state.lastReload = now
             return true
         }
@@ -245,6 +253,7 @@ final class ExtensionHost: @unchecked Sendable {
         var servers: [SyncServer] = []
         var fileSystems: [UUID: any RemoteFileSystem] = [:]
         var retired: [any RemoteFileSystem] = []
+        var allBuilt = true
         for connection in relevant {
             let fingerprint = Self.fingerprint(of: connection)
             let existing = state.withLock { $0.pools[connection.id] }
@@ -256,13 +265,14 @@ final class ExtensionHost: @unchecked Sendable {
                 // A build that failed (e.g. the Keychain wasn't readable yet)
                 // gets no fingerprint, so the next reload tries again.
                 let recorded = built ? fingerprint : ""
+                if !built { allBuilt = false }
                 state.withLock { $0.pools[connection.id] = Pool(fingerprint: recorded, fileSystem: fileSystem) }
                 if let existing { retired.append(existing.fileSystem) }
             }
             servers.append(SyncServer(
                 id: connection.id,
                 displayName: connection.nickname,
-                rootPath: connection.defaultRemotePath.map(RemotePath.normalize) ?? RemotePath.rootPath,
+                rootPath: connection.defaultRemotePath.map(RemotePath.normalizeUserInput) ?? RemotePath.rootPath,
                 settingsFingerprint: fingerprint
             ))
         }
@@ -278,12 +288,17 @@ final class ExtensionHost: @unchecked Sendable {
             MoorLog.fileProvider.info("Configured \(servers.count, privacy: .public) server(s) for \(self.domain.identifier.rawValue, privacy: .public)")
         } catch {
             MoorLog.fileProvider.error("configure failed: \(String(describing: error), privacy: .public)")
+            state.withLock { $0.loadedRevision = nil }
             for fileSystem in retired { await Self.retire(fileSystem) }
             return false
         }
         for fileSystem in retired {
             await Self.retire(fileSystem)
         }
+        // A server whose credentials couldn't be read keeps the revision
+        // unset, so the next request tries again instead of waiting a minute.
+        let loaded: Int? = allBuilt ? revision : nil
+        state.withLock { $0.loadedRevision = loaded }
         return true
     }
 

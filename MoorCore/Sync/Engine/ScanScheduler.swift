@@ -149,6 +149,14 @@ public struct ScanScheduler: Sendable {
 
     public func isOffline(_ serverID: UUID) -> Bool { offline[serverID] != nil }
 
+    /// Whether any folder saw activity within the hot window, or has a
+    /// forced scan waiting.
+    public func hasHotActivity(at now: Date) -> Bool {
+        entries.values.contains { entry in
+            entry.forced || entry.lastActivity.map { now.timeIntervalSince($0) < policy.hotWindow } ?? false
+        }
+    }
+
     // MARK: - Planning
 
     func interval(for entry: Entry, at now: Date) -> TimeInterval {
