@@ -48,7 +48,7 @@ public actor FTPClientCurl: RemoteFileClient {
         self.tlsMode = tlsMode
         switch credentials {
         case .password(let pw): self.password = pw
-        case .privateKey:
+        case .privateKey, .privateKeyMaterial:
             // RemoteFileClientFactory should never route private-key creds to
             // FTP; the form gates this. If we ever get here, empty-password
             // will deterministically fail auth at the server with a clean

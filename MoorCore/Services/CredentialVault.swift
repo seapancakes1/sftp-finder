@@ -30,12 +30,36 @@ public struct CredentialVault: Sendable {
         }
     }
 
+    /// Stores the private key itself (OpenSSH or PEM text). The sandboxed
+    /// File Provider extension can't read a key file by path, so key-based
+    /// connections must keep the key material in the shared Keychain.
+    public func setPrivateKey(pem: String, for connectionID: UUID) throws {
+        try keychain.set(pem, for: Self.privateKeyAccount(id: connectionID))
+    }
+
+    /// The stored key material, or nil when none has been stored.
+    public func privateKeyMaterial(for connectionID: UUID) throws -> String? {
+        do {
+            return try keychain.string(for: Self.privateKeyAccount(id: connectionID))
+        } catch KeychainError.itemNotFound {
+            return nil
+        }
+    }
+
+    public func removePrivateKey(for connectionID: UUID) throws {
+        try keychain.remove(account: Self.privateKeyAccount(id: connectionID))
+    }
+
     public func removeAll(for connectionID: UUID) throws {
         try keychain.remove(account: Self.passwordAccount(id: connectionID))
         try keychain.remove(account: Self.passphraseAccount(id: connectionID))
+        try keychain.remove(account: Self.privateKeyAccount(id: connectionID))
     }
 
     /// Resolves the materialized credentials for a live connect attempt.
+    /// For key-based connections, key material stored with
+    /// `setPrivateKey(pem:for:)` wins; the key path is the fallback for
+    /// connections saved before key material was kept in the Keychain.
     public func resolve(for connection: ServerConnection) throws -> ResolvedCredentials {
         switch connection.authentication {
         case .password:
@@ -48,6 +72,11 @@ public struct CredentialVault: Sendable {
             } else {
                 passphrase = nil
             }
+            // A Keychain read failure falls back to the path too, so legacy
+            // (app-side) callers behave exactly as before.
+            if let pem = (try? privateKeyMaterial(for: connection.id)) ?? nil {
+                return .privateKeyMaterial(pem: pem, passphrase: passphrase)
+            }
             return .privateKey(keyPath: keyURL, passphrase: passphrase)
         }
     }
@@ -58,5 +87,9 @@ public struct CredentialVault: Sendable {
 
     private static func passphraseAccount(id: UUID) -> String {
         "connection.\(id.uuidString).passphrase"
+    }
+
+    private static func privateKeyAccount(id: UUID) -> String {
+        "connection.\(id.uuidString).privatekey"
     }
 }
