@@ -68,4 +68,27 @@ final class KnownHostStoreTests: XCTestCase {
         XCTAssertEqual(store.host(for: a)?.fingerprintSHA256, "fa")
         XCTAssertEqual(store.host(for: b)?.fingerprintSHA256, "fb")
     }
+
+    /// A session pool connects several sessions at once, and each trusts a
+    /// new host. Unserialized, those read-modify-writes dropped entries and
+    /// could deadlock inside the legacy keychain.
+    func testConcurrentTrustsKeepEveryEntry() async throws {
+        let store = makeStore()
+        let service = service ?? ""
+        addTeardownBlock {
+            try? KeychainStore(service: service, accessGroup: nil).remove(account: "moor.knownhosts.v1")
+        }
+        let ids = (0..<12).map { _ in UUID() }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for (index, id) in ids.enumerated() {
+                group.addTask {
+                    try store.trust(KnownHost(connectionID: id, fingerprintSHA256: "f\(index)",
+                                              algorithm: "ssh-ed25519", host: "h\(index)", port: 22))
+                    _ = store.host(for: id)
+                }
+            }
+            try await group.waitForAll()
+        }
+        XCTAssertEqual(Set(store.all().map(\.connectionID)), Set(ids))
+    }
 }
