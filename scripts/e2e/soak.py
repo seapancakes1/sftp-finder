@@ -209,7 +209,8 @@ class Soak:
                 last = describe_diff(local, remote)
             except (OSError, RuntimeError, json.JSONDecodeError) as error:
                 last = f"error: {error}"
-            time.sleep(2 if direction == "finder->server" else 0.5)
+            # Each server check is a fresh login (`Moor --cli ls`).
+            time.sleep(self.args.poll_seconds if direction == "finder->server" else 0.5)
         self.failures.append(f"{what}: no agreement after {CONVERGE_TIMEOUT}s ({last})")
         log(f"FAIL {what}: {last}")
         return None
@@ -280,6 +281,9 @@ def main():
     parser.add_argument("--root", default="/moor-test")
     parser.add_argument("--watch", help="server path of a file the server keeps writing, followed read-only")
     parser.add_argument("--keep", action="store_true")
+    parser.add_argument("--poll-seconds", type=float, default=2,
+                        help="wait between server checks, each a new login; managed hosts throttle "
+                             "frequent logins (one rejected them after ~25 min at 2 s), so use 6+ there")
     parser.add_argument("--idle-every", type=int, default=4, help="pause before every Nth server change (0: never)")
     # Past the engine's 120 s hot window, after which its keep-alive stops
     # and the system ends the extension within seconds.
