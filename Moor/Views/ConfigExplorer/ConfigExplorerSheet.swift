@@ -462,11 +462,23 @@ struct ConfigExplorerSheet: View {
     private var footer: some View {
         HStack(spacing: 12) {
             if let summary = model.lastSaveSummary {
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                    Text("Saved \(summary.fileCount) file\(summary.fileCount == 1 ? "" : "s")")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    if summary.fileCount > 0 {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                            Text("Saved \(summary.fileCount) file\(summary.fileCount == 1 ? "" : "s")")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    ForEach(summary.failures) { failure in
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                            Text("Not saved: \((failure.path as NSString).lastPathComponent). \(failure.reason)")
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    }
                 }
             }
             Spacer()

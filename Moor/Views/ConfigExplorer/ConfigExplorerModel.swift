@@ -174,8 +174,13 @@ final class ConfigExplorerModel: ObservableObject {
                     return
                 }
             }
-            let text = String(data: accumulated, encoding: .utf8) ?? ""
-            let parsed = parse(path: ref.path, text: text, format: ref.format)
+            // A non-UTF-8 file must never be treated as empty: a later
+            // save would overwrite it with text built from nothing.
+            guard let text = String(data: accumulated, encoding: .utf8) else {
+                phase = .loadFailed(message: "This file isn't valid UTF-8 text, so Moor won't edit it. Open it in Finder instead.")
+                return
+            }
+            let parsed = ConfigEditor.parse(path: ref.path, text: text, format: ref.format)
             self.openFile = parsed
             // If this is a Minecraft user-list file, also decode it as
             // a PlayerListFile so the sheet can render the specialized
@@ -192,23 +197,20 @@ final class ConfigExplorerModel: ObservableObject {
         }
     }
 
-    private func parse(path: String, text: String, format: ConfigFormat) -> ConfigFile {
-        switch format {
-        case .javaProperties: return JavaPropertiesParser.parse(path: path, text: text)
-        case .toml: return TOMLParser.parse(path: path, text: text)
-        case .yaml: return YAMLParser.parse(path: path, text: text)
-        case .json, .json5: return JSONParser.parse(path: path, text: text, format: format)
-        case .unknown:
-            return ConfigFile(path: path, format: .unknown, entries: [], rawText: text)
-        }
-    }
-
     // MARK: - Edits
 
     /// Records a pending edit for a specific key in the currently-open
     /// file. The UI observes `pendingEdits[path]` to surface "unsaved
     /// changes" + power the Save button's enabled state.
     func stageEdit(filePath: String, displayKey: String, value: ConfigValue) {
+        // Read-only entries (inline lists, block scalars, duplicate keys,
+        // ...) never accept a staged edit; raw-text saves use the pseudo-key.
+        if displayKey != Self.rawTextPseudoKey,
+           let file = openFile, file.path == filePath,
+           let entry = file.entry(forDisplayKey: displayKey),
+           !entry.isEditable {
+            return
+        }
         var forFile = pendingEdits[filePath] ?? [:]
         forFile[displayKey] = value
         pendingEdits[filePath] = forFile
@@ -326,6 +328,7 @@ final class ConfigExplorerModel: ObservableObject {
             // Upload each edited file's new bytes.
             phase = .saving(step: .uploading)
             var failures: [SaveSummary.Failure] = []
+            var savedPaths = Set<String>()
             let fm = FileManager.default
             let tmpRoot = fm.temporaryDirectory.appendingPathComponent(
                 "moor-configsave-\(UUID().uuidString)",
@@ -347,12 +350,21 @@ final class ConfigExplorerModel: ObservableObject {
                         // not a cached `openFile.rawText` that might be
                         // stale relative to the server.
                         let current = try await fetchText(at: path, client: client)
-                        let parsed = parse(path: path, text: current, format: format)
-                        newText = serialize(file: parsed, updatedValues: edits)
+                        let parsed = ConfigEditor.parse(path: path, text: current, format: format)
+                        // Throws when an edit can't be applied or the
+                        // result wouldn't round-trip; nothing is uploaded.
+                        newText = try ConfigEditor.apply(
+                            file: parsed,
+                            updatedValues: Self.structuredEdits(edits)
+                        )
+                    }
+                    guard let newData = newText.data(using: .utf8) else {
+                        throw ConfigEditError.sourceUnreadable("The edited text couldn't be encoded as UTF-8.")
                     }
                     let localURL = tmpRoot.appendingPathComponent(UUID().uuidString)
-                    try newText.data(using: .utf8)?.write(to: localURL)
+                    try newData.write(to: localURL)
                     try await client.uploadFile(at: localURL, to: path)
+                    savedPaths.insert(path)
                 } catch {
                     failures.append(SaveSummary.Failure(
                         path: path,
@@ -382,11 +394,13 @@ final class ConfigExplorerModel: ObservableObject {
             )
 
             lastSaveSummary = SaveSummary(
-                fileCount: editsSnapshot.count - failures.count,
+                fileCount: savedPaths.count,
                 backupPath: backupPath,
                 failures: failures
             )
-            pendingEdits.removeAll()
+            // Only edits that actually reached the server are dropped;
+            // failed files keep their staged edits so nothing is lost.
+            for path in savedPaths { pendingEdits.removeValue(forKey: path) }
             openFile = nil
             phase = .browsing
             // Re-walk the tree — sizes / timestamps changed.
@@ -398,22 +412,11 @@ final class ConfigExplorerModel: ObservableObject {
         }
     }
 
-    private func serialize(file: ConfigFile, updatedValues: [String: ConfigValue]) -> String {
-        // Strip the raw-text pseudo-key; serializers don't need it.
-        var filtered = updatedValues
-        filtered.removeValue(forKey: Self.rawTextPseudoKey)
-        switch file.format {
-        case .javaProperties:
-            return JavaPropertiesParser.serialize(original: file, updatedValues: filtered)
-        case .toml:
-            return TOMLParser.serialize(original: file, updatedValues: filtered)
-        case .yaml:
-            return YAMLParser.serialize(original: file, updatedValues: filtered)
-        case .json, .json5:
-            return JSONParser.serialize(original: file, updatedValues: filtered)
-        case .unknown:
-            return file.rawText
-        }
+    /// Drops the raw-text pseudo-key; serializers only take real keys.
+    private static func structuredEdits(_ edits: [String: ConfigValue]) -> [String: ConfigValue] {
+        var filtered = edits
+        filtered.removeValue(forKey: rawTextPseudoKey)
+        return filtered
     }
 
     private func fetchText(at path: String, client: any RemoteFileClient) async throws -> String {
@@ -421,9 +424,14 @@ final class ConfigExplorerModel: ObservableObject {
         let stream = client.readChunks(at: path, chunkSize: 64 * 1024)
         for try await chunk in stream {
             buf.append(chunk)
-            if buf.count > 1_048_576 { break }
+            if buf.count > 1_048_576 {
+                throw ConfigEditError.sourceUnreadable("The file on the server is larger than 1 MB, so Moor won't rewrite it.")
+            }
         }
-        return String(data: buf, encoding: .utf8) ?? ""
+        guard let text = String(data: buf, encoding: .utf8) else {
+            throw ConfigEditError.sourceUnreadable("The file on the server isn't valid UTF-8 text, so Moor won't rewrite it.")
+        }
+        return text
     }
 
     // MARK: - Utility

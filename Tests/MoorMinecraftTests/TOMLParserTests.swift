@@ -74,7 +74,7 @@ final class TOMLParserTests: XCTestCase {
         XCTAssertEqual(file.entries.first?.value, .string("C:\\Users\\mc"))
     }
 
-    func test_commentsAndBlanksPreservedAcrossRoundTrip() {
+    func test_commentsAndBlanksPreservedAcrossRoundTrip() throws {
         let source = """
         # Top-level comment
         enabled = true
@@ -84,18 +84,18 @@ final class TOMLParserTests: XCTestCase {
         radius = 8
         """
         let file = TOMLParser.parse(path: "c.toml", text: source)
-        let out = TOMLParser.serialize(original: file, updatedValues: [:])
+        let out = try TOMLParser.serialize(original: file, updatedValues: [:])
         XCTAssertEqual(out, source)
     }
 
-    func test_editSingleKeyChangesOnlyThatLine() {
+    func test_editSingleKeyChangesOnlyThatLine() throws {
         let source = """
         # A comment
         enabled = true
         radius = 8
         """
         let file = TOMLParser.parse(path: "c.toml", text: source)
-        let out = TOMLParser.serialize(
+        let out = try TOMLParser.serialize(
             original: file,
             updatedValues: ["enabled": .bool(false)]
         )
@@ -106,14 +106,14 @@ final class TOMLParserTests: XCTestCase {
         """)
     }
 
-    func test_editInSectionPreservesHeader() {
+    func test_editInSectionPreservesHeader() throws {
         let source = """
         [graphics]
         fancy = true
         fps = 120
         """
         let file = TOMLParser.parse(path: "c.toml", text: source)
-        let out = TOMLParser.serialize(
+        let out = try TOMLParser.serialize(
             original: file,
             updatedValues: ["graphics.fps": .int(144)]
         )
@@ -122,10 +122,10 @@ final class TOMLParserTests: XCTestCase {
         XCTAssertTrue(out.contains("fancy = true"))
     }
 
-    func test_preservesTrailingComment() {
+    func test_preservesTrailingComment() throws {
         let source = "radius = 8  # in chunks\n"
         let file = TOMLParser.parse(path: "c.toml", text: source)
-        let out = TOMLParser.serialize(
+        let out = try TOMLParser.serialize(
             original: file,
             updatedValues: ["radius": .int(16)]
         )
@@ -168,15 +168,11 @@ final class TOMLParserTests: XCTestCase {
         XCTAssertEqual(file.format, .unknown)
     }
 
-    func test_newKeyAppendedAtEnd() {
-        let source = "enabled = true\n"
-        let file = TOMLParser.parse(path: "c.toml", text: source)
-        let out = TOMLParser.serialize(
-            original: file,
-            updatedValues: ["new_key": .int(42)]
-        )
-        XCTAssertTrue(out.contains("enabled = true"))
-        XCTAssertTrue(out.contains("new_key = 42"))
+    func test_unknownKeyThrowsInsteadOfSilentlyAppending() {
+        let file = TOMLParser.parse(path: "c.toml", text: "enabled = true\n")
+        XCTAssertThrowsError(try TOMLParser.serialize(original: file, updatedValues: ["new_key": .int(42)])) {
+            XCTAssertEqual($0 as? ConfigEditError, .keyNotFound("new_key"))
+        }
     }
 
     func test_hashInsideStringNotTreatedAsComment() {

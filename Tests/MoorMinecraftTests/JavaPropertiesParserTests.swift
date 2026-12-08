@@ -17,7 +17,7 @@ final class JavaPropertiesParserTests: XCTestCase {
         XCTAssertEqual(file.entries[2].value, .int(20))
     }
 
-    func test_preservesBlanksAndCommentsAcrossRoundTrip() {
+    func test_preservesBlanksAndCommentsAcrossRoundTrip() throws {
         let source = """
         # Minecraft server properties
         # This is a comment
@@ -28,23 +28,23 @@ final class JavaPropertiesParserTests: XCTestCase {
         """
         let file = JavaPropertiesParser.parse(path: "server.properties", text: source)
         // No edits → byte-identical round-trip.
-        let out = JavaPropertiesParser.serialize(original: file, updatedValues: [:])
+        let out = try JavaPropertiesParser.serialize(original: file, updatedValues: [:])
         XCTAssertEqual(out, source)
     }
 
-    func test_editingSingleKeyChangesOnlyThatLine() {
+    func test_editingSingleKeyChangesOnlyThatLine() throws {
         let source = "difficulty=easy\npvp=true\nmax-players=20\n"
         let file = JavaPropertiesParser.parse(path: "server.properties", text: source)
-        let out = JavaPropertiesParser.serialize(
+        let out = try JavaPropertiesParser.serialize(
             original: file,
             updatedValues: ["difficulty": .string("hard")]
         )
         XCTAssertEqual(out, "difficulty=hard\npvp=true\nmax-players=20\n")
     }
 
-    func test_editingBoolReEmitsAsToken() {
+    func test_editingBoolReEmitsAsToken() throws {
         let file = JavaPropertiesParser.parse(path: "s.properties", text: "pvp=true\n")
-        let out = JavaPropertiesParser.serialize(
+        let out = try JavaPropertiesParser.serialize(
             original: file,
             updatedValues: ["pvp": .bool(false)]
         )
@@ -88,10 +88,10 @@ final class JavaPropertiesParserTests: XCTestCase {
         XCTAssertEqual(file.entries[0].displayKey, "foo")
     }
 
-    func test_preservesTrailingCommentAcrossRoundTrip() {
+    func test_preservesTrailingCommentAcrossRoundTrip() throws {
         let source = "pvp=true # friendly server\n"
         let file = JavaPropertiesParser.parse(path: "x.properties", text: source)
-        let out = JavaPropertiesParser.serialize(original: file, updatedValues: [:])
+        let out = try JavaPropertiesParser.serialize(original: file, updatedValues: [:])
         XCTAssertEqual(out, source)
     }
 
@@ -104,14 +104,14 @@ final class JavaPropertiesParserTests: XCTestCase {
         XCTAssertNil(file.entries.first?.trailingComment)
     }
 
-    func test_appendsUnknownKeysAtEnd() {
-        let source = "existing=1\n"
-        let file = JavaPropertiesParser.parse(path: "x.properties", text: source)
-        let out = JavaPropertiesParser.serialize(
+    func test_unknownKeyThrowsInsteadOfSilentlyAppending() {
+        let file = JavaPropertiesParser.parse(path: "x.properties", text: "existing=1\n")
+        XCTAssertThrowsError(try JavaPropertiesParser.serialize(
             original: file,
             updatedValues: ["existing": .int(2), "new-key": .string("added")]
-        )
-        XCTAssertEqual(out, "existing=2\nnew-key=added\n")
+        )) {
+            XCTAssertEqual($0 as? ConfigEditError, .keyNotFound("new-key"))
+        }
     }
 
     func test_crlfPreservationOnUnchanged() {
