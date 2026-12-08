@@ -419,10 +419,22 @@ final class RemoteSessionPoolTests: XCTestCase {
         for proto in [NetworkProtocol.ftp, .ftps] {
             let connection = ServerConnection(nickname: "f", networkProtocol: proto, host: "h", username: "u",
                                               authentication: .password(keychainReference: "r"))
-            XCTAssertThrowsError(try RemoteFileSystems.makePool(connection: connection, credentials: { .password("x") })) {
-                XCTAssertEqual($0 as? RemoteError, .other("FTP support arrives in a later phase"))
-            }
+            XCTAssertThrowsError(try RemoteFileSystems.makePool(connection: connection, credentials: { .password("x") }))
         }
+    }
+
+    func testMakeRoutesEachProtocol() throws {
+        func connection(_ proto: NetworkProtocol, port: Int? = nil) -> ServerConnection {
+            ServerConnection(nickname: "c", networkProtocol: proto, host: "h", port: port, username: "u",
+                             authentication: .password(keychainReference: "r"))
+        }
+        XCTAssertTrue(try RemoteFileSystems.make(connection: connection(.sftp), credentials: { .password("x") }) is RemoteSessionPool)
+        XCTAssertTrue(try RemoteFileSystems.make(connection: connection(.ftp), credentials: { .password("x") }) is FTPFileSystem)
+        XCTAssertTrue(try RemoteFileSystems.make(connection: connection(.ftps, port: 990), credentials: { .password("x") }) is FTPFileSystem)
+        // FTP needs a password; a key can't sign in.
+        XCTAssertThrowsError(try RemoteFileSystems.make(
+            connection: connection(.ftp),
+            credentials: { .privateKeyMaterial(pem: "k", passphrase: nil) }))
     }
 
     // MARK: - Helpers

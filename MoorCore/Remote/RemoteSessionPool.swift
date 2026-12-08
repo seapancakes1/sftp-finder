@@ -516,7 +516,39 @@ public enum RemoteFileSystems {
                 onHealthChange: onHealthChange
             )
         case .ftp, .ftps:
-            throw RemoteError.other("FTP support arrives in a later phase")
+            throw RemoteError.other("FTP connections don't use a session pool; use RemoteFileSystems.make.")
         }
     }
+
+    /// The file system for any saved connection: a session pool for SFTP,
+    /// an `FTPFileSystem` (fresh login per operation) for FTP and FTPS.
+    /// FTP reads `credentials` once, here; SFTP calls it on every connect.
+    /// Close the result with `shutdown()` when it's no longer needed.
+    public static func make(
+        connection: ServerConnection,
+        credentials: @escaping @Sendable () throws -> ResolvedCredentials,
+        knownHosts: KnownHostStore = KnownHostStore(),
+        onHealthChange: RemoteSessionPool.HealthHandler? = nil
+    ) throws -> any ClosableRemoteFileSystem {
+        switch connection.networkProtocol {
+        case .sftp:
+            return try makePool(connection: connection, credentials: credentials, knownHosts: knownHosts,
+                                onHealthChange: onHealthChange)
+        case .ftp, .ftps:
+            return try FTPFileSystem(connection: connection, credentials: credentials())
+        }
+    }
+}
+
+/// A remote file system that may hold connections open.
+public protocol ClosableRemoteFileSystem: RemoteFileSystem {
+    /// Closes open connections; later calls may fail with `.cancelled`.
+    func shutdown() async
+}
+
+extension RemoteSessionPool: ClosableRemoteFileSystem {}
+
+extension FTPFileSystem: ClosableRemoteFileSystem {
+    /// Every operation logs in and out on its own; nothing stays open.
+    public func shutdown() async {}
 }

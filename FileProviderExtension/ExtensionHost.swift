@@ -32,10 +32,10 @@ final class ExtensionHost: @unchecked Sendable {
     private let startedAt = Date()
 
     /// Builds the remote file system for a connection.
-    /// TODO(R1 merge): replace the placeholder with
-    /// `RemoteFileSystems.makePool(connection:credentials:knownHosts:)`.
-    static var makeFileSystem: @Sendable (ServerConnection, ResolvedCredentials) throws -> any RemoteFileSystem = { _, _ in
-        UnavailableFileSystem(error: .other("The v2 remote layer isn't linked yet."))
+    static var makeFileSystem: @Sendable (
+        ServerConnection, @escaping @Sendable () throws -> ResolvedCredentials
+    ) throws -> any RemoteFileSystem = { connection, credentials in
+        try RemoteFileSystems.make(connection: connection, credentials: credentials)
     }
 
     init(domain: NSFileProviderDomain) {
@@ -160,9 +160,12 @@ final class ExtensionHost: @unchecked Sendable {
             if let existing, existing.fingerprint == fingerprint {
                 fileSystems[connection.id] = existing.fileSystem
             } else {
-                let fileSystem = buildFileSystem(for: connection)
+                let (fileSystem, built) = buildFileSystem(for: connection)
                 fileSystems[connection.id] = fileSystem
-                state.withLock { $0.pools[connection.id] = Pool(fingerprint: fingerprint, fileSystem: fileSystem) }
+                // A build that failed (e.g. the Keychain wasn't readable yet)
+                // gets no fingerprint, so the next reload tries again.
+                let recorded = built ? fingerprint : ""
+                state.withLock { $0.pools[connection.id] = Pool(fingerprint: recorded, fileSystem: fileSystem) }
                 if let existing { retired.append(existing.fileSystem) }
             }
             servers.append(SyncServer(
@@ -190,15 +193,18 @@ final class ExtensionHost: @unchecked Sendable {
         }
     }
 
-    private func buildFileSystem(for connection: ServerConnection) -> any RemoteFileSystem {
+    /// Credentials are read on every connect (SFTP), so a Keychain that's
+    /// still locked at launch only delays the first connect.
+    private func buildFileSystem(for connection: ServerConnection) -> (any RemoteFileSystem, built: Bool) {
+        let vault = self.vault
         do {
-            let credentials = try vault.resolve(for: connection)
-            return try Self.makeFileSystem(connection, credentials)
+            let fileSystem = try Self.makeFileSystem(connection) { try vault.resolve(for: connection) }
+            return (fileSystem, true)
         } catch let error as RemoteError {
-            return UnavailableFileSystem(error: error)
+            return (UnavailableFileSystem(error: error), false)
         } catch {
             MoorLog.fileProvider.error("Couldn't build sessions for \(connection.id, privacy: .public): \(String(describing: error), privacy: .public)")
-            return UnavailableFileSystem(error: .authenticationFailed("Moor couldn't read this server's saved credentials."))
+            return (UnavailableFileSystem(error: .authenticationFailed("Moor couldn't read this server's saved credentials.")), false)
         }
     }
 
@@ -217,7 +223,7 @@ final class ExtensionHost: @unchecked Sendable {
     }
 
     private static func retire(_ fileSystem: any RemoteFileSystem) async {
-        if let closable = fileSystem as? ShutdownCapable {
+        if let closable = fileSystem as? any ClosableRemoteFileSystem {
             await closable.shutdown()
         }
     }
@@ -290,11 +296,6 @@ static func openDeleteRequest(serverID: UUID, path: String) {
         guard let url = components.url else { return }
         NSWorkspace.shared.open(url)
     }
-}
-
-/// Pools that hold sessions implement this so the host can close them.
-protocol ShutdownCapable {
-    func shutdown() async
 }
 
 /// `SyncSignaling` backed by `NSFileProviderManager`.

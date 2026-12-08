@@ -2,7 +2,7 @@ import XCTest
 @testable import MoorCore
 
 final class RemoteFileClientFactoryTests: XCTestCase {
-    func testSFTPReturnsSFTPClient() throws {
+    func testSFTPRunsOnSessionPool() throws {
         let conn = ServerConnection(
             nickname: "test",
             networkProtocol: .sftp,
@@ -15,10 +15,11 @@ final class RemoteFileClientFactoryTests: XCTestCase {
             connection: conn,
             credentials: .password("p")
         )
-        XCTAssertTrue(client is SFTPClientCitadel)
+        let adapter = try XCTUnwrap(client as? RemoteFileSystemClient)
+        XCTAssertTrue(adapter.fileSystem is RemoteSessionPool)
     }
 
-    func testFTPReturnsCurlClientWithNoTLS() throws {
+    func testFTPRunsOnFTPFileSystemWithNoTLS() throws {
         let conn = ServerConnection(
             nickname: "test",
             networkProtocol: .ftp,
@@ -31,7 +32,8 @@ final class RemoteFileClientFactoryTests: XCTestCase {
             connection: conn,
             credentials: .password("p")
         )
-        XCTAssertTrue(client is FTPClientCurl)
+        let adapter = try XCTUnwrap(client as? RemoteFileSystemClient)
+        XCTAssertTrue(adapter.fileSystem is FTPFileSystem)
         XCTAssertEqual(RemoteFileClientFactory.tlsMode(for: conn), .none)
     }
 

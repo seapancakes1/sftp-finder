@@ -215,13 +215,7 @@ final class RecordingSignaler: SyncSignaling, @unchecked Sendable {
     func signalErrorsResolved() async { lock.withLock { _resolved += 1 } }
 }
 
-/// A settable clock for scheduler-driven tests.
-final class TestClock: @unchecked Sendable {
-    private let lock = NSLock()
-    private var _now = Date(timeIntervalSince1970: 1_800_000_000)
-    var now: Date { lock.withLock { _now } }
-    func advance(_ seconds: TimeInterval) { lock.withLock { _now = _now.addingTimeInterval(seconds) } }
-}
+// `TestClock` (settable clock) lives in Remote/FakeRemoteSession.swift.
 
 extension SyncServer {
     static func test(_ name: String, id: UUID = UUID(), root: String = "/") -> SyncServer {

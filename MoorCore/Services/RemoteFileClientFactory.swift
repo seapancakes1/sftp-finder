@@ -1,9 +1,7 @@
 import Foundation
 
-/// Single dispatch point from `NetworkProtocol` to a concrete `RemoteFileClient`.
-/// Everything that connects to a server — the main app's Test Connection flow,
-/// the File Provider extension's pooled clients — goes through here so the
-/// protocol switch lives in one place.
+/// Builds the clients the app's features use, and runs Test Connection.
+/// The File Provider extension uses `RemoteFileSystems.make` directly.
 public enum RemoteFileClientFactory {
     public enum Error: LocalizedError, Equatable {
         case notYetImplemented(protocolName: String)
@@ -16,31 +14,21 @@ public enum RemoteFileClientFactory {
         }
     }
 
+    /// A client for one feature run (a scan, an install, the config
+    /// editor). It runs on the v2 remote layer — a session pool for SFTP,
+    /// `FTPFileSystem` for FTP — so it gets deadlines, reconnects, atomic
+    /// uploads and bounded concurrency. `disconnect()` closes its sessions.
     public static func make(
         connection: ServerConnection,
         credentials: ResolvedCredentials,
         knownHosts: KnownHostStore = KnownHostStore()
     ) throws -> any RemoteFileClient {
-        switch connection.networkProtocol {
-        case .sftp:
-            return SFTPClientCitadel(
-                connectionID: connection.id,
-                host: connection.host,
-                port: connection.port,
-                username: connection.username,
-                credentials: credentials,
-                knownHosts: knownHosts
-            )
-        case .ftp, .ftps:
-            return FTPClientCurl(
-                connectionID: connection.id,
-                host: connection.host,
-                port: connection.port,
-                username: connection.username,
-                credentials: credentials,
-                tlsMode: tlsMode(for: connection)
-            )
-        }
+        let fileSystem = try RemoteFileSystems.make(
+            connection: connection,
+            credentials: { credentials },
+            knownHosts: knownHosts
+        )
+        return RemoteFileSystemClient(fileSystem: fileSystem, onDisconnect: { await fileSystem.shutdown() })
     }
 
     public static func testConnection(
