@@ -85,7 +85,7 @@ enum MoorCLI {
       migrate
       ls [--recursive] --id UUID --path SERVERPATH
       hash|rm|mkdir --id UUID --path SERVERPATH
-      put --id UUID --path SERVERPATH --from LOCALFILE
+      put --id UUID --path SERVERPATH --from LOCALFILE|-   (- reads stdin)
     """
 
     // MARK: - Commands
@@ -305,8 +305,19 @@ enum MoorCLI {
                 _ = try await fileSystem.download(path, to: local, progress: nil)
                 print(try sha256Hex(of: local))
             case "put":
-                let from = URL(fileURLWithPath: try options.required("from"))
-                _ = try await fileSystem.upload(from: from, to: path, progress: nil)
+                let source = try options.required("from")
+                if source == "-" {
+                    // The CLI is sandboxed like the app, so it can't open
+                    // most paths a script passes; stdin always works.
+                    let staged = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("moor-put-\(UUID().uuidString)")
+                    let data = try FileHandle.standardInput.readToEnd() ?? Data()
+                    try data.write(to: staged)
+                    defer { try? FileManager.default.removeItem(at: staged) }
+                    _ = try await fileSystem.upload(from: staged, to: path, progress: nil)
+                } else {
+                    _ = try await fileSystem.upload(from: URL(fileURLWithPath: source), to: path, progress: nil)
+                }
             case "rm":
                 if try await fileSystem.stat(path).kind == .directory {
                     try await fileSystem.removeRecursively(path)

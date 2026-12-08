@@ -20,6 +20,11 @@ connection's Finder folder, read-only, and reports how far Finder lags.
 Usage:
   python3 -I scripts/e2e/soak.py --source-id UUID [--minutes 30]
       [--root /moor-test] [--watch /logs/latest.log] [--keep]
+      [--idle-every 4] [--idle-seconds 90]
+
+Every --idle-every cycles it waits --idle-seconds before the server change,
+so the system ends the idle extension and the change has to arrive through
+the app's watchdog; those latencies are reported separately.
 """
 
 import argparse
@@ -29,7 +34,6 @@ import random
 import statistics
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 
@@ -41,8 +45,11 @@ def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
-def cli(*args, check=True):
-    proc = subprocess.run([MOOR, "--cli", *args], capture_output=True, text=True, timeout=180)
+def cli(*args, check=True, stdin=None):
+    """stdin, if given, is bytes; output is decoded either way."""
+    proc = subprocess.run([MOOR, "--cli", *args], capture_output=True, timeout=180,
+                          input=stdin if stdin is not None else b"")
+    proc.stdout, proc.stderr = proc.stdout.decode(errors="replace"), proc.stderr.decode(errors="replace")
     if check and proc.returncode != 0:
         raise RuntimeError(f"moor --cli {args[0]} failed ({proc.returncode}): {proc.stderr.strip()}")
     return proc.stdout.strip()
@@ -91,10 +98,9 @@ class Soak:
         self.remote_root = f"{root}/soak-{self.run}"
         self.server_id = None
         self.local = None
-        self.latencies = {"finder->server": [], "server->finder": []}
+        self.latencies = {"finder->server": [], "server->finder": [], "server->finder after idle": []}
         self.failures = []
         self.ops = 0
-        self.tmp = tempfile.mkdtemp(prefix="moor-soak-")
 
     # ------------------------------------------------------------------ setup
 
@@ -172,13 +178,12 @@ class Soak:
             cli("rm", "--id", self.server_id, "--path", f"{self.remote_root}/{random.choice(files)}")
             return "server delete"
         target = f"s-{uuid.uuid4().hex[:6]}.bin" if choice == "create" else random.choice(files)
-        staging = os.path.join(self.tmp, "upload")
-        with open(staging, "wb") as handle:
-            handle.write(self.random_bytes())
-        cli("put", "--id", self.server_id, "--path", f"{self.remote_root}/{target}", "--from", staging)
+        # Through stdin: the CLI is sandboxed and can't open our temp files.
+        cli("put", "--id", self.server_id, "--path", f"{self.remote_root}/{target}", "--from", "-",
+            stdin=self.random_bytes())
         return f"server {choice}"
 
-    def wait_converged(self, direction, what):
+    def wait_converged(self, direction, what, record_as=None):
         """Waits until Finder's folder and the server list the same tree.
 
         Only the side that's catching up is polled: after a Finder change
@@ -199,7 +204,7 @@ class Soak:
                     local, remote = local_tree(self.local), stable
                 if local == remote:
                     elapsed = time.time() - started
-                    self.latencies[direction].append(elapsed)
+                    self.latencies[record_as or direction].append(elapsed)
                     return elapsed
                 last = describe_diff(local, remote)
             except (OSError, RuntimeError, json.JSONDecodeError) as error:
@@ -238,11 +243,19 @@ class Soak:
             took = self.wait_converged("finder->server", what)
             if took is not None:
                 log(f"{what}: agreed in {took:.1f}s")
+            idle = self.args.idle_every and cycle % self.args.idle_every == 0
+            if idle:
+                # Long enough for the system to end the idle extension: the
+                # next server change then only shows up if the app's
+                # watchdog wakes it.
+                log(f"idle for {self.args.idle_seconds}s")
+                time.sleep(self.args.idle_seconds)
             what = self.remote_op()
             self.ops += 1
-            took = self.wait_converged("server->finder", what)
+            took = self.wait_converged("server->finder", what,
+                                       record_as="server->finder after idle" if idle else None)
             if took is not None:
-                log(f"{what}: agreed in {took:.1f}s")
+                log(f"{what}{' (after idle)' if idle else ''}: agreed in {took:.1f}s")
             if cycle % 5 == 0:
                 self.check_status()
                 self.watch_check()
@@ -267,6 +280,8 @@ def main():
     parser.add_argument("--root", default="/moor-test")
     parser.add_argument("--watch", help="server path of a file the server keeps writing, followed read-only")
     parser.add_argument("--keep", action="store_true")
+    parser.add_argument("--idle-every", type=int, default=4, help="pause before every Nth server change (0: never)")
+    parser.add_argument("--idle-seconds", type=float, default=90)
     args = parser.parse_args()
     soak = Soak(args)
     try:
