@@ -131,6 +131,7 @@ final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
                 await host.prepareForWorkingSet()
                 let engine = await host.ready()
                 let changes = try await engine.changes(since: anchor.rawValue, limit: limit)
+                MoorLog.sync.debug("working set changes: \(changes.updated.count, privacy: .public) updated, \(changes.deleted.count, privacy: .public) deleted")
                 if !changes.deleted.isEmpty {
                     observer.didDeleteItems(withIdentifiers: changes.deleted.map(FileProviderItem.identifier(for:)))
                 }

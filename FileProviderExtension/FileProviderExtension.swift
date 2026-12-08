@@ -111,11 +111,14 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 if let size = try? await engine.item(for: id).size, size > 0 {
                     progress.totalUnitCount = size
                 }
+                MoorLog.sync.debug("fetch \(id.rawValue, privacy: .public)")
                 let (url, item) = try await engine.fetchContents(id, into: directory) { bytes in
                     progress.completedUnitCount = min(bytes, progress.totalUnitCount)
                 }
+                MoorLog.sync.debug("fetched \(id.rawValue, privacy: .public): \(item.size ?? -1, privacy: .public) bytes")
                 once.call { $0(url, FileProviderItem(item), nil) }
             } catch {
+                MoorLog.fileProvider.error("fetchContents \(id.rawValue, privacy: .public) failed: \(String(describing: error), privacy: .public)")
                 once.call { $0(nil, nil, ErrorMapping.nsError(error)) }
             }
         }
@@ -213,6 +216,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 let result = try await engine.modifyItem(modifyRequest) { bytes in
                     progress.completedUnitCount = min(bytes, progress.totalUnitCount)
                 }
+                MoorLog.sync.debug("modified \(id.rawValue, privacy: .public): fields \(changedFields.rawValue, privacy: .public), contents \(modifyRequest.contents != nil, privacy: .public), fetch after \(result.shouldFetchContent, privacy: .public)")
                 // Fields Moor doesn't store (dates, tags, xattrs) are
                 // accepted and dropped rather than left pending forever.
                 once.call { $0(FileProviderItem(result.item), [], result.shouldFetchContent, nil) }

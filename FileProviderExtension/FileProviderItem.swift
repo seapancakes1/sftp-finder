@@ -49,6 +49,17 @@ final class FileProviderItem: NSObject, NSFileProviderItem, NSFileProviderItemDe
         return result
     }
 
+    /// Files are evicted when a newer server version arrives. With the
+    /// macOS default (`downloadLazily`) the system replaces a downloaded
+    /// file's contents itself, but only about a minute later, and until
+    /// then Finder shows and apps open the old version. An evicted file
+    /// shows the new size and date at once and downloads the server's
+    /// version when next opened. Files with unsynced local edits are never
+    /// evicted (NSFileProviderItem.h). Folders inherit.
+    var contentPolicy: NSFileProviderContentPolicy {
+        item.kind == .file ? .downloadLazilyAndEvictOnRemoteUpdate : .inherited
+    }
+
     var itemVersion: NSFileProviderItemVersion {
         NSFileProviderItemVersion(contentVersion: item.contentVersion, metadataVersion: item.metadataVersion)
     }
