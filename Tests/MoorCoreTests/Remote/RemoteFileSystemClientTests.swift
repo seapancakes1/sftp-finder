@@ -50,6 +50,17 @@ final class RemoteFileSystemClientTests: XCTestCase {
         XCTAssertTrue(fs.exists("/srv/world/level.dat"))
     }
 
+    func test_removeRecursivelyDeletesAFolderWithContents() async throws {
+        fs.mkdir("/srv/world")
+        fs.mkdir("/srv/world/region")
+        fs.write("/srv/world/level.dat", "x")
+        fs.write("/srv/world/region/r.0.0.mca", "y")
+        try await client.removeRecursively(at: "/srv/world")
+        XCTAssertFalse(fs.exists("/srv/world"))
+        XCTAssertFalse(fs.exists("/srv/world/region/r.0.0.mca"))
+        XCTAssertTrue(fs.exists("/srv/mods/a.jar"))
+    }
+
     func test_createDirectoryFailsWhenItExists() async throws {
         try await client.createDirectory(at: "/srv/backups")
         XCTAssertTrue(fs.exists("/srv/backups"))

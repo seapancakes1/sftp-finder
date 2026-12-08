@@ -145,7 +145,7 @@ final class DeleteRemoteFolderModel: ObservableObject {
             }
 
             phase = .working(StepProgress(description: "Deleting \(humanName) on server…", fraction: nil))
-            try await client.remove(at: path)
+            try await client.removeRecursively(at: path)
             await client.disconnect()
 
             // Finder cache needs nudging — the file was just removed.

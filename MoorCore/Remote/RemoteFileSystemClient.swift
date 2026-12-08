@@ -55,6 +55,10 @@ public final class RemoteFileSystemClient: RemoteFileClient {
         }
     }
 
+    public func removeRecursively(at path: String) async throws {
+        try await fileSystem.removeRecursively(path)
+    }
+
     public func rename(from oldPath: String, to newPath: String) async throws {
         try await fileSystem.rename(oldPath, to: newPath)
     }
