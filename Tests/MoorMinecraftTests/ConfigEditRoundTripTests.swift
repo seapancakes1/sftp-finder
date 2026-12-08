@@ -347,4 +347,11 @@ final class ConfigEditRoundTripTests: XCTestCase {
         XCTAssertEqual(file.format, .unknown)
         XCTAssertThrowsError(try ConfigEditor.apply(file: file, updatedValues: ["a": .int(1)]))
     }
+
+    func test_toml_arrayCommentsAndEscapedQuotes() {
+        let text = "tags = [\n  \"a\\\"b\", # quote inside\n  'c#d', # hash inside a literal\n  \"e\"\n]\nnext = 2\n"
+        let file = TOMLParser.parse(path: "x.toml", text: text)
+        XCTAssertEqual(value(file, "tags"), .array([.string("a\"b"), .string("c#d"), .string("e")]))
+        XCTAssertEqual(value(file, "next"), .int(2))
+    }
 }

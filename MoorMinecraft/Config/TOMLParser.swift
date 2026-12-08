@@ -313,11 +313,28 @@ public enum TOMLParser {
         var current = ""
         var depth = 0
         var inString = false
+        var inComment = false
+        var escaped = false
         var quote: Character = "\""
         for ch in inner {
+            if inComment {
+                // Comments run to the end of the line (multi-line arrays).
+                if ch == "\n" || ch == "\r\n" { inComment = false; current.append("\n") }
+                continue
+            }
             if inString {
                 current.append(ch)
-                if ch == quote { inString = false }
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" && quote == "\"" {
+                    escaped = true
+                } else if ch == quote {
+                    inString = false
+                }
+                continue
+            }
+            if ch == "#" {
+                inComment = true
                 continue
             }
             if ch == "\"" || ch == "'" {
