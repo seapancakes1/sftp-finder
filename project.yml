@@ -55,6 +55,14 @@ targets:
         excludes:
           - "Info.plist"
           - "Moor.entitlements"
+          - "LaunchAgents/**"
+      # Background updates (BackgroundUpdates.swift): SMAppService.agent
+      # looks for the plist in Contents/Library/LaunchAgents.
+      - path: Moor/LaunchAgents/io.moor.Moor.watchdog.plist
+        buildPhase:
+          copyFiles:
+            destination: wrapper
+            subpath: Contents/Library/LaunchAgents
     resources:
       - path: Moor/Resources
     info:

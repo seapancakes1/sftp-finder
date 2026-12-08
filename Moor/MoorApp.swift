@@ -4,8 +4,9 @@ import MoorCore
 import MoorMinecraft
 import Sparkle
 
-/// `Moor --cli …` runs a headless command and exits; anything else starts
-/// the app.
+/// `Moor --cli …` runs a headless command and exits; `Moor
+/// --background-watchdog` is the background-updates LaunchAgent (see
+/// BackgroundUpdates); anything else starts the app.
 @main
 enum MoorEntryPoint {
     static func main() {
@@ -15,6 +16,9 @@ enum MoorEntryPoint {
         let arguments = CommandLine.arguments
         if arguments.count > 1, arguments[1] == "--cli" {
             MoorCLI.runAndExit(Array(arguments.dropFirst(2)))
+        }
+        if arguments.count > 1, arguments[1] == BackgroundUpdates.argument {
+            MainActor.assumeIsolated { BackgroundUpdates.runWatchdogForever() }
         }
         MoorApp.main()
     }
@@ -320,6 +324,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         let showDock = UserDefaults.standard.object(forKey: "moor.showDockIcon") as? Bool ?? true
         NSApp.setActivationPolicy(showDock ? .regular : .accessory)
+        BackgroundUpdates.enableOnFirstLaunch()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

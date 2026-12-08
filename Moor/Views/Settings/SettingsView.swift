@@ -9,7 +9,7 @@ struct SettingsView: View {
         TabView {
             GeneralSettingsView()
                 .tabItem { Label("General", systemImage: "gearshape") }
-                .frame(width: 460, height: 420)
+                .frame(width: 460, height: 470)
 
             NotificationSettingsView()
                 .tabItem { Label("Notifications", systemImage: "bell") }
@@ -129,6 +129,7 @@ private struct GeneralSettingsView: View {
             }
 
             Section {
+                BackgroundUpdatesToggle()
                 OpenAtLoginToggle()
             }
 
@@ -272,9 +273,49 @@ private struct TrustedHostsView: View {
     }
 }
 
-/// Registers Moor as a login item. While Moor runs it wakes the Finder
-/// extension if the system ends it, so changes made on servers keep
-/// arriving; at login means that also holds after a restart.
+/// The background-updates LaunchAgent (BackgroundUpdates). On by default.
+private struct BackgroundUpdatesToggle: View {
+    @State private var status = BackgroundUpdates.service.status
+    @State private var errorMessage: String?
+
+    var body: some View {
+        Toggle("Keep Finder up to date in the background", isOn: Binding(
+            get: { status == .enabled || status == .requiresApproval },
+            set: { setEnabled($0) }
+        ))
+        Text("Changes made on your servers keep showing up in Finder when Moor isn't open. Uses almost no memory or power.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        if status == .requiresApproval {
+            HStack {
+                Label("Allow Moor under \u{201C}Allow in the Background\u{201D} in Login Items to finish.", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                Button("Open Login Items") { SMAppService.openSystemSettingsLoginItems() }
+                    .buttonStyle(.link)
+                    .font(.caption)
+            }
+        }
+        if let errorMessage {
+            Text(errorMessage)
+                .font(.caption)
+                .foregroundStyle(.red)
+        }
+    }
+
+    private func setEnabled(_ enabled: Bool) {
+        errorMessage = nil
+        do {
+            try BackgroundUpdates.setEnabled(enabled)
+        } catch {
+            errorMessage = "Couldn't change background updates: \(error.localizedDescription)"
+        }
+        status = BackgroundUpdates.service.status
+    }
+}
+
+/// Registers Moor itself as a login item, so its window and menu bar item
+/// are there after a restart. Background updates don't need it.
 private struct OpenAtLoginToggle: View {
     @State private var status = SMAppService.mainApp.status
     @State private var errorMessage: String?
@@ -284,9 +325,6 @@ private struct OpenAtLoginToggle: View {
             get: { status == .enabled || status == .requiresApproval },
             set: { setEnabled($0) }
         ))
-        Text("Moor keeps Finder up to date with changes made on your servers while it's running, including from the menu bar.")
-            .font(.caption)
-            .foregroundStyle(.secondary)
         if status == .requiresApproval {
             HStack {
                 Label("Allow Moor in Login Items to finish.", systemImage: "exclamationmark.triangle.fill")
