@@ -9,6 +9,12 @@ final class KnownHostStoreTests: XCTestCase {
         service = "io.moor.Moor.tests.\(UUID().uuidString)"
     }
 
+    override func tearDown() {
+        // Each test uses a throwaway Keychain service; don't leave it behind.
+        try? KeychainStore(service: service, accessGroup: nil).removeAllItems()
+        super.tearDown()
+    }
+
     private func makeStore() -> KnownHostStore {
         KnownHostStore(keychain: KeychainStore(service: service, accessGroup: nil))
     }

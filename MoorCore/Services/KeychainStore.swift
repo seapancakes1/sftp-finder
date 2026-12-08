@@ -74,6 +74,20 @@ public struct KeychainStore: Sendable {
         }
     }
 
+    /// Deletes every item under this store's service. Tests use it to
+    /// clean up their throwaway services.
+    public func removeAllItems() throws {
+        var query = baseQuery(account: "")
+        query.removeValue(forKey: kSecAttrAccount as String)
+        // The file-based keychain deletes one match per call, so repeat
+        // until nothing matches (bounded, in case a delete never sticks).
+        for _ in 0..<10_000 {
+            let status = SecItemDelete(query as CFDictionary)
+            if status == errSecItemNotFound { return }
+            guard status == errSecSuccess else { throw KeychainError.unexpectedStatus(status) }
+        }
+    }
+
     // Internal for @testable access — KeychainStoreTests asserts the
     // data-protection flag is set whenever an access group is configured.
     internal func baseQuery(account: String) -> [String: Any] {

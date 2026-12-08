@@ -5,6 +5,25 @@ final class KeychainStoreTests: XCTestCase {
     // Dedicated service namespace so tests never touch real credentials.
     private let testService = "io.moor.Moor.tests.\(UUID().uuidString)"
 
+    override func tearDown() {
+        try? makeStore().removeAllItems()
+        super.tearDown()
+    }
+
+    func testRemoveAllItemsClearsOnlyThisService() throws {
+        let store = makeStore()
+        let other = KeychainStore(service: "io.moor.Moor.tests.\(UUID().uuidString)", accessGroup: nil)
+        defer { try? other.removeAllItems() }
+        try store.set("1", for: "a")
+        try store.set("2", for: "b")
+        try other.set("3", for: "a")
+        try store.removeAllItems()
+        XCTAssertThrowsError(try store.string(for: "a"))
+        XCTAssertThrowsError(try store.string(for: "b"))
+        XCTAssertEqual(try other.string(for: "a"), "3")
+        XCTAssertNoThrow(try store.removeAllItems(), "removing from an empty service is fine")
+    }
+
     func makeStore() -> KeychainStore {
         // accessGroup is nil in tests — the xctest host isn't in the shared keychain group.
         KeychainStore(service: testService, accessGroup: nil)
