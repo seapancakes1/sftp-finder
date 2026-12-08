@@ -416,6 +416,9 @@ public actor RemoteSessionPool: RemoteFileSystem {
     /// another session. A complete temporary file whose target is missing
     /// is the only copy of the new content (the session died mid-replace),
     /// so it stays.
+    /// TODO: when the target was a symlink, SFTPSession wrote the temporary
+    /// file next to the file the link points to, so this looks in the wrong
+    /// folder and that hidden file stays behind.
     private func removeOrphanedTemporary(_ path: String, target: String, completeSize: Int64?) {
         guard !isShutDown else { return }
         Task.detached { [weak self] in

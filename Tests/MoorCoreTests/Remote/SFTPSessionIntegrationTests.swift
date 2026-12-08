@@ -258,6 +258,26 @@ final class SFTPSessionIntegrationTests: XCTestCase {
         XCTAssertEqual(names, ["doc.txt"], "temporary files left behind")
     }
 
+    func testSavingThroughASymlinkChangesTheFileItPointsTo() async throws {
+        let f = try makeFixture()
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: f.path("real"), withIntermediateDirectories: true)
+        let real = f.path("real/server.properties")
+        try Data("motd=old".utf8).write(to: URL(fileURLWithPath: real))
+        let link = f.path("server.properties")
+        try fm.createSymbolicLink(atPath: link, withDestinationPath: "real/server.properties")
+        let session = try await connect(f)
+
+        let replacement = Data("motd=new".utf8)
+        let item = try await session.upload(from: try f.writeLocal(replacement), to: link, progress: nil)
+        XCTAssertEqual(item.path, RemotePath.normalize(link), "the item keeps the path it was saved at")
+        XCTAssertEqual(item.size, Int64(replacement.count))
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: link), "real/server.properties", "the link survives")
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: real)), replacement)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: f.path("real")), ["server.properties"], "temporary files left behind")
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: f.scratch).sorted(), ["real", "server.properties"])
+    }
+
     func testCancellingADownloadIsPromptAndThePoolCarriesOn() async throws {
         let f = try makeFixture()
         let factory = RecordingSFTPFactory(configuration: f.configuration, knownHosts: f.knownHosts.store)

@@ -417,21 +417,24 @@ public final class SFTPSession: RemoteSession, Sendable {
     public func upload(from localURL: URL, to path: String, temporaryName: String, progress: TransferProgress?) async throws -> RemoteItem {
         let target = RemotePath.normalize(path)
         guard target != RemotePath.rootPath else { throw RemoteError.wrongKind(path: target) }
-        let parent = RemotePath.parent(of: target)
-        let tempPath = RemotePath.appending(temporaryName, to: parent)
 
         return try await perform("upload", path: target, .transfer) { watchdog in
             let input = try Self.openForReading(localURL)
             defer { try? input.close() }
 
             var preservedPermissions: UInt32?
+            // Where the bytes go: the target itself, or the file it links to.
+            var destination = target
             if let existing = try await probe(target) {
                 if Self.kind(of: existing, longname: nil) == .directory {
                     throw RemoteError.wrongKind(path: target)
                 }
                 preservedPermissions = existing.permissions.map { $0 & 0o7777 }
+                destination = await linkDestination(of: target)
             }
             watchdog.progressed()
+            let parent = RemotePath.parent(of: destination)
+            let tempPath = RemotePath.appending(temporaryName, to: parent)
 
             var tempExists = false
             var tempComplete = false
@@ -465,7 +468,7 @@ public final class SFTPSession: RemoteSession, Sendable {
                 watchdog.progressed()
 
                 tempComplete = true
-                try await renameReplacing(tempPath, target, watchdog: watchdog)
+                try await renameReplacing(tempPath, destination, watchdog: watchdog)
                 tempExists = false
                 watchdog.progressed()
                 return Self.item(path: target, attributes: try await sftp.getAttributes(at: target), longname: nil)
@@ -475,7 +478,7 @@ public final class SFTPSession: RemoteSession, Sendable {
                     // A complete upload is the only copy of the new content
                     // when the target is gone (a replace that couldn't put
                     // the old file back): keep it then.
-                    let targetPresent = (try? await probe(target)) != nil
+                    let targetPresent = (try? await probe(destination)) != nil
                     if !tempComplete || targetPresent {
                         try? await sftp.remove(at: tempPath)
                     }
@@ -688,10 +691,23 @@ public final class SFTPSession: RemoteSession, Sendable {
         return siblings.contains(where: { $0.name == name })
     }
 
-    // TODO: a target that is a symlink gets replaced by a regular file, so
-    // the link's target never sees the edit. Fix by uploading to
-    // realpath(target) when it differs from realpath(parent)/name (two extra
-    // round trips per overwrite). FTPFileSystem.moveOver has the same gap.
+    /// Saving over a symlink must change the file it points to, not
+    /// replace the link with a regular file. When realpath(target) differs
+    /// from realpath(parent)/name the target is a link: upload to where it
+    /// points. Servers whose realpath doesn't resolve links (it's only
+    /// required to canonicalize) answer the same path both ways, and keep
+    /// the old behaviour. Two extra round trips, only when overwriting.
+    /// TODO: FTPFileSystem.moveOver still replaces a link (FTP has no
+    /// portable way to resolve one).
+    private func linkDestination(of target: String) async -> String {
+        guard let real = try? await sftp.getRealPath(atPath: target),
+              let realParent = try? await sftp.getRealPath(atPath: RemotePath.parent(of: target))
+        else { return target }
+        let direct = RemotePath.appending(RemotePath.filename(of: target), to: RemotePath.normalize(realParent))
+        let resolved = RemotePath.normalize(real)
+        return resolved == direct ? target : resolved
+    }
+
     private func renameReplacing(_ temp: String, _ target: String, watchdog: OperationWatchdog) async throws {
         do {
             try await sftp.rename(at: temp, to: target)
