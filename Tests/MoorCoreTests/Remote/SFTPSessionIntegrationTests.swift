@@ -520,7 +520,7 @@ final class SFTPSessionIntegrationTests: XCTestCase {
             if case .hostKeyMismatch(let expected, let actual) = $0 { return expected == fake && !actual.isEmpty } else { return false }
         }
         await assertThrows(isMismatch) { try await self.connect(f) }
-        XCTAssertEqual(f.knownHosts.store.host(for: f.connectionID)?.fingerprintSHA256, fake, "the trusted key was replaced")
+        XCTAssertEqual(try f.knownHosts.store.host(for: f.connectionID)?.fingerprintSHA256, fake, "the trusted key was replaced")
 
         let factory = RecordingSFTPFactory(configuration: f.configuration, knownHosts: f.knownHosts.store)
         let pool = makePool(f, factory: factory)
@@ -533,11 +533,11 @@ final class SFTPSessionIntegrationTests: XCTestCase {
 
     func testTheFirstConnectTrustsTheHostKeyAndLaterOnesCheckIt() async throws {
         let f = try makeFixture()
-        XCTAssertNil(f.knownHosts.store.host(for: f.connectionID))
+        XCTAssertNil(try f.knownHosts.store.host(for: f.connectionID))
         let first = try await connect(f)
         XCTAssertTrue(first.trustedHostKeyOnFirstUse)
         let fingerprint = try XCTUnwrap(first.hostKeyFingerprint)
-        XCTAssertEqual(f.knownHosts.store.host(for: f.connectionID)?.fingerprintSHA256, fingerprint.sha256)
+        XCTAssertEqual(try f.knownHosts.store.host(for: f.connectionID)?.fingerprintSHA256, fingerprint.sha256)
 
         let second = try await connect(f)
         XCTAssertFalse(second.trustedHostKeyOnFirstUse)

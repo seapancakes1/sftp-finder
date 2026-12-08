@@ -34,7 +34,7 @@ final class KnownHostStoreTests: XCTestCase {
         )
         try store.trust(host)
         XCTAssertEqual(store.all().count, 1)
-        XCTAssertEqual(store.host(for: host.connectionID)?.fingerprintSHA256, "SHA256:abcdef")
+        XCTAssertEqual(try store.host(for: host.connectionID)?.fingerprintSHA256, "SHA256:abcdef")
     }
 
     func testTrustReplacesExistingForSameConnection() throws {
@@ -45,7 +45,7 @@ final class KnownHostStoreTests: XCTestCase {
         try store.trust(KnownHost(connectionID: id, fingerprintSHA256: "SHA256:new",
                                   algorithm: "ssh-ed25519", host: "h", port: 22))
         XCTAssertEqual(store.all().count, 1)
-        XCTAssertEqual(store.host(for: id)?.fingerprintSHA256, "SHA256:new")
+        XCTAssertEqual(try store.host(for: id)?.fingerprintSHA256, "SHA256:new")
     }
 
     func testForget() throws {
@@ -54,7 +54,7 @@ final class KnownHostStoreTests: XCTestCase {
         try store.trust(KnownHost(connectionID: id, fingerprintSHA256: "f",
                                   algorithm: "ssh-ed25519", host: "h", port: 22))
         try store.forget(connectionID: id)
-        XCTAssertNil(store.host(for: id))
+        XCTAssertNil(try store.host(for: id))
     }
 
     func testMultipleConnectionsCoexist() throws {
@@ -65,8 +65,8 @@ final class KnownHostStoreTests: XCTestCase {
         try store.trust(KnownHost(connectionID: b, fingerprintSHA256: "fb",
                                   algorithm: "ssh-rsa", host: "b.example.com", port: 2222))
         XCTAssertEqual(store.all().count, 2)
-        XCTAssertEqual(store.host(for: a)?.fingerprintSHA256, "fa")
-        XCTAssertEqual(store.host(for: b)?.fingerprintSHA256, "fb")
+        XCTAssertEqual(try store.host(for: a)?.fingerprintSHA256, "fa")
+        XCTAssertEqual(try store.host(for: b)?.fingerprintSHA256, "fb")
     }
 
     /// A session pool connects several sessions at once, and each trusts a
@@ -84,11 +84,23 @@ final class KnownHostStoreTests: XCTestCase {
                 group.addTask {
                     try store.trust(KnownHost(connectionID: id, fingerprintSHA256: "f\(index)",
                                               algorithm: "ssh-ed25519", host: "h\(index)", port: 22))
-                    _ = store.host(for: id)
+                    _ = try? store.host(for: id)
                 }
             }
             try await group.waitForAll()
         }
         XCTAssertEqual(Set(store.all().map(\.connectionID)), Set(ids))
+    }
+
+    func testUnreadableListThrowsInsteadOfLookingEmpty() throws {
+        // A damaged list stands in for one the Keychain refuses to return.
+        let keychain = KeychainStore(service: service, accessGroup: nil)
+        try keychain.set("not json", for: "moor.knownhosts.v1")
+        let store = KnownHostStore(keychain: keychain)
+        XCTAssertThrowsError(try store.host(for: UUID()), "an unreadable list must not look like an unknown host")
+        let host = KnownHost(connectionID: UUID(), fingerprintSHA256: "f", algorithm: "ssh-ed25519", host: "h", port: 22)
+        XCTAssertThrowsError(try store.trust(host), "trusting must not replace a list it couldn't read")
+        XCTAssertEqual(try keychain.string(for: "moor.knownhosts.v1"), "not json")
+        XCTAssertEqual(store.all(), [], "display falls back to empty")
     }
 }

@@ -1,5 +1,14 @@
 import Foundation
 
+/// The trusted-host list exists but can't be read right now (for example,
+/// an item from an older version while the Mac is locked).
+public struct KnownHostStoreUnreadable: LocalizedError, Equatable {
+    public let detail: String
+    public var errorDescription: String? {
+        "Moor couldn't read the server identities it trusts (\(detail)). If this Mac is locked, unlock it."
+    }
+}
+
 /// Persists a trust decision per connection in the shared Keychain. Both the
 /// main app and the File Provider extension read from the same store, so a
 /// host approved from the main app's Test Connection flow is trusted by the
@@ -19,17 +28,21 @@ public struct KnownHostStore: Sendable {
         self.keychain = keychain
     }
 
+    /// For display: an unreadable list shows as empty.
     public func all() -> [KnownHost] {
-        Self.lock.withLock { load() }
+        Self.lock.withLock { (try? load()) ?? [] }
     }
 
-    public func host(for connectionID: UUID) -> KnownHost? {
-        all().first(where: { $0.connectionID == connectionID })
+    /// The trusted identity for a connection, or nil if none was saved.
+    /// Throws when the list can't be read: treating that as "unknown host"
+    /// would let trust-on-first-use accept any key.
+    public func host(for connectionID: UUID) throws -> KnownHost? {
+        try Self.lock.withLock { try load() }.first(where: { $0.connectionID == connectionID })
     }
 
     public func trust(_ host: KnownHost) throws {
         try Self.lock.withLock {
-            var hosts = load()
+            var hosts = try load()
             hosts.removeAll(where: { $0.connectionID == host.connectionID })
             hosts.append(host)
             try save(hosts)
@@ -38,7 +51,7 @@ public struct KnownHostStore: Sendable {
 
     public func forget(connectionID: UUID) throws {
         try Self.lock.withLock {
-            var hosts = load()
+            var hosts = try load()
             hosts.removeAll(where: { $0.connectionID == connectionID })
             try save(hosts)
         }
@@ -50,13 +63,23 @@ public struct KnownHostStore: Sendable {
         try? trust(updated)
     }
 
-    private func load() -> [KnownHost] {
-        guard let json = try? keychain.string(for: Self.account),
-              let data = json.data(using: .utf8),
-              let hosts = try? JSONDecoder().decode([KnownHost].self, from: data) else {
+    /// Nothing saved yet is an empty list; anything else unreadable throws,
+    /// so a read-modify-write never replaces the list with a partial one.
+    private func load() throws -> [KnownHost] {
+        let json: String
+        do {
+            json = try keychain.string(for: Self.account)
+        } catch KeychainError.itemNotFound {
             return []
+        } catch {
+            throw KnownHostStoreUnreadable(detail: String(describing: error))
         }
-        return hosts
+        guard let data = json.data(using: .utf8) else { throw KnownHostStoreUnreadable(detail: "not text") }
+        do {
+            return try JSONDecoder().decode([KnownHost].self, from: data)
+        } catch {
+            throw KnownHostStoreUnreadable(detail: "damaged: \(error)")
+        }
     }
 
     private func save(_ hosts: [KnownHost]) throws {
