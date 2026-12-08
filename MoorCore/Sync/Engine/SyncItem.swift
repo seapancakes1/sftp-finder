@@ -14,10 +14,9 @@ public struct SyncItem: Hashable, Sendable {
         case brokenLink
     }
 
-    /// Server health as shown on server folders in Finder. Only server
-    /// folders (and a `single` domain's root) carry one.
+    /// The badge Finder shows on a server folder. A server that works
+    /// shows none, so a problem stands out.
     public enum Decoration: String, Hashable, Sendable {
-        case connected
         case offline
         case signInProblem
     }
@@ -43,11 +42,22 @@ public struct SyncItem: Hashable, Sendable {
     public let modifiedAt: Date?
     public let permissions: UInt16?
     public let capabilities: Capabilities
-    public let decoration: Decoration?
+    /// Set on server folders (and a `single` domain's root) only. Finder
+    /// shows it as a badge, and the extension passes it down to everything
+    /// in the server for context-menu actions and alerts.
+    public let serverHealth: ServerSyncStatus.Health?
     /// Changes iff the bytes of the file changed on the server.
     public let contentVersion: Data
     /// Changes iff anything Finder displays about the item changed.
     public let metadataVersion: Data
+
+    public var decoration: Decoration? {
+        switch serverHealth {
+        case .offline: return .offline
+        case .signInProblem: return .signInProblem
+        case .connected, .unknown, nil: return nil
+        }
+    }
 
     public var isContainer: Bool {
         switch kind {
@@ -79,9 +89,9 @@ extension SyncItem {
         parentID: SyncItemID,
         kind: Kind,
         permissions: UInt16?,
-        decoration: Decoration?
+        serverHealth: ServerSyncStatus.Health?
     ) -> Data {
         let perms = permissions.map { String($0, radix: 8) } ?? "-"
-        return Data("\(filename)\u{1F}\(parentID.rawValue)\u{1F}\(kind)\u{1F}\(perms)\u{1F}\(decoration?.rawValue ?? "-")".utf8)
+        return Data("\(filename)\u{1F}\(parentID.rawValue)\u{1F}\(kind)\u{1F}\(perms)\u{1F}\(serverHealth?.rawValue ?? "-")".utf8)
     }
 }

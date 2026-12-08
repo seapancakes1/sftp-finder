@@ -309,6 +309,23 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 }
             }
 
+        case "io.moor.Moor.reconnect":
+            let host = self.host
+            return run(progress, once, cancel: { $0(Self.cancelledError) }) { engine in
+                var serverIDs: [UUID] = []
+                for id in ids {
+                    if let found = await engine.serverID(for: id), !serverIDs.contains(found) { serverIDs.append(found) }
+                }
+                await host.resetConnectionBackoff(serverIDs: serverIDs)
+                do {
+                    // Listing the selection is the reconnect attempt.
+                    try await engine.refresh(ids.isEmpty ? [.root] : ids)
+                    once.call { $0(nil) }
+                } catch {
+                    once.call { $0(ErrorMapping.nsError(error)) }
+                }
+            }
+
         case "io.moor.Moor.showInApp":
             return run(progress, once, cancel: { $0(Self.cancelledError) }) { engine in
                 var serverID: UUID?
@@ -353,5 +370,28 @@ final class Once<Handler>: @unchecked Sendable {
             return handler
         }
         if let taken { body(taken) }
+    }
+}
+
+// MARK: - "Don't show again" for the alerts in Info.plist
+
+extension FileProviderExtension: NSFileProviderUserInteractionSuppressing {
+    /// Shared by every domain: turning an alert off in one server's folder
+    /// turns it off everywhere, which is what "don't show again" suggests.
+    private static let suppressedKey = "moor.suppressedInteractions"
+
+    func setInteractionSuppressed(_ suppression: Bool, forIdentifier suppressionIdentifier: String) {
+        let defaults = AppGroup.defaults
+        var suppressed = Set(defaults.stringArray(forKey: Self.suppressedKey) ?? [])
+        if suppression {
+            suppressed.insert(suppressionIdentifier)
+        } else {
+            suppressed.remove(suppressionIdentifier)
+        }
+        defaults.set(suppressed.sorted(), forKey: Self.suppressedKey)
+    }
+
+    func isInteractionSuppressed(forIdentifier suppressionIdentifier: String) -> Bool {
+        AppGroup.defaults.stringArray(forKey: Self.suppressedKey)?.contains(suppressionIdentifier) ?? false
     }
 }

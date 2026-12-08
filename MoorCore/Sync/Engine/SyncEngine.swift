@@ -321,7 +321,7 @@ public actor SyncEngine {
                     )
                     if !rootMoved {
                         // Known from a previous run: the system may still hold
-                        // a stale decoration, so re-report it.
+                        // a stale health (badge, menus), so re-report it.
                         try store.touch(rowID: root.rowID)
                         changed = true
                     }
@@ -456,7 +456,8 @@ public actor SyncEngine {
         hooks.statusChanged(entry.config.id, status(for: entry))
     }
 
-    /// Re-reports the server folder so its decoration updates.
+    /// Re-reports the server folder so its badge and the health its
+    /// contents inherit update.
     private func touchServerRoot(_ entry: ServerEntry) {
         guard case .umbrella = domain else { return }
         do {
@@ -525,9 +526,9 @@ public actor SyncEngine {
             id: .root, parentID: .root, filename: "Moor", kind: kind,
             size: nil, modifiedAt: nil, permissions: nil,
             capabilities: [.read, .enumerate],
-            decoration: nil,
+            serverHealth: nil,
             contentVersion: SyncItem.contentVersion(kind: kind, size: nil, modifiedAt: nil),
-            metadataVersion: SyncItem.metadataVersion(filename: "Moor", parentID: .root, kind: kind, permissions: nil, decoration: nil)
+            metadataVersion: SyncItem.metadataVersion(filename: "Moor", parentID: .root, kind: kind, permissions: nil, serverHealth: nil)
         )
     }
 
@@ -535,15 +536,15 @@ public actor SyncEngine {
         switch domain {
         case .umbrella:
             let kind = SyncItem.Kind.serverFolder
-            let decoration = Self.decoration(for: entry.status.health)
+            let health = entry.status.health
             return SyncItem(
                 id: .server(entry.config.id), parentID: .root, filename: entry.folderName, kind: kind,
                 size: nil, modifiedAt: nil, permissions: nil,
                 capabilities: [.read, .enumerate, .addSubItems],
-                decoration: decoration,
+                serverHealth: health,
                 contentVersion: SyncItem.contentVersion(kind: kind, size: nil, modifiedAt: nil),
                 metadataVersion: SyncItem.metadataVersion(filename: entry.folderName, parentID: .root, kind: kind,
-                                                          permissions: nil, decoration: decoration)
+                                                          permissions: nil, serverHealth: health)
             )
         case .single:
             let kind = SyncItem.Kind.root
@@ -551,20 +552,13 @@ public actor SyncEngine {
                 id: .root, parentID: .root, filename: entry.folderName, kind: kind,
                 size: nil, modifiedAt: nil, permissions: nil,
                 capabilities: [.read, .enumerate, .addSubItems],
-                decoration: nil,
+                // TODO: the root container isn't re-reported when health
+                // changes, so a `single` domain's actions see a stale value.
+                serverHealth: entry.status.health,
                 contentVersion: SyncItem.contentVersion(kind: kind, size: nil, modifiedAt: nil),
                 metadataVersion: SyncItem.metadataVersion(filename: entry.folderName, parentID: .root, kind: kind,
-                                                          permissions: nil, decoration: nil)
+                                                          permissions: nil, serverHealth: entry.status.health)
             )
-        }
-    }
-
-    static func decoration(for health: ServerSyncStatus.Health) -> SyncItem.Decoration? {
-        switch health {
-        case .unknown: return nil
-        case .connected: return .connected
-        case .offline: return .offline
-        case .signInProblem: return .signInProblem
         }
     }
 
@@ -588,10 +582,10 @@ public actor SyncEngine {
         return SyncItem(
             id: .row(row.rowID), parentID: parentID, filename: row.name, kind: kind,
             size: size, modifiedAt: row.modifiedAt, permissions: row.permissions,
-            capabilities: capabilities, decoration: nil,
+            capabilities: capabilities, serverHealth: nil,
             contentVersion: SyncItem.contentVersion(kind: kind, size: size, modifiedAt: row.modifiedAt),
             metadataVersion: SyncItem.metadataVersion(filename: row.name, parentID: parentID, kind: kind,
-                                                      permissions: row.permissions, decoration: nil)
+                                                      permissions: row.permissions, serverHealth: nil)
         )
     }
 
@@ -1008,6 +1002,15 @@ public actor SyncEngine {
                 try? store.delete(rowID: row.rowID)
                 scheduleSignal()
                 throw SyncError.noSuchItem
+            } catch let error as RemoteError where error.isTransient {
+                // Finder shows this when opening the file fails.
+                throw SyncError.serverUnreachable(
+                    "“\(row.name)” isn't on this Mac yet, and \(entry.folderName) can't be reached right now. "
+                        + "Files you've opened before still open while it's offline.")
+            } catch RemoteError.authenticationFailed, RemoteError.hostKeyMismatch {
+                throw SyncError.notAuthenticated(
+                    "Moor can't sign in to \(entry.folderName), so “\(row.name)” can't be downloaded. "
+                        + "Control-click the server's folder and choose Sign In.")
             }
             // Record what was downloaded, if the row still names that path.
             var result = row

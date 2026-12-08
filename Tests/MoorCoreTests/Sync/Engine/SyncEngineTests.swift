@@ -569,13 +569,27 @@ final class SyncEngineTests: XCTestCase {
         }
     }
 
+    func test_fetchWhileOfflineExplainsInPlainWords() async throws {
+        let rootItems = try await engine.enumerateContainer(.server(server.id))
+        let props = try child("server.properties", in: rootItems)
+        fs.mode = .offline
+        do {
+            _ = try await engine.fetchContents(props.id, into: FileManager.default.temporaryDirectory, progress: nil)
+            XCTFail("expected unreachable")
+        } catch SyncError.serverUnreachable(let message) {
+            XCTAssertTrue(message.contains("“server.properties” isn't on this Mac yet"), message)
+            XCTAssertTrue(message.contains("Survival can't be reached"), message)
+        }
+    }
+
     // MARK: - Health
 
     func test_offlineServesCacheThenRecovers() async throws {
         let rootItems = try await engine.enumerateContainer(.server(server.id))
         let mods = try child("mods", in: rootItems)
         let initialFolder = try await engine.item(for: .server(server.id))
-        XCTAssertEqual(initialFolder.decoration, .connected)
+        XCTAssertEqual(initialFolder.serverHealth, .connected)
+        XCTAssertNil(initialFolder.decoration, "a working server shows no badge")
 
         fs.mode = .offline
         clock.advance(10)
@@ -606,7 +620,8 @@ final class SyncEngineTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(signaler.errorResolvedSignals, 2, "one from the first configure, one from recovering")
         let folder = try await engine.item(for: .server(server.id))
-        XCTAssertEqual(folder.decoration, .connected)
+        XCTAssertEqual(folder.serverHealth, .connected)
+        XCTAssertNil(folder.decoration)
     }
 
     func test_authFailureDecoratesSignInProblem() async throws {

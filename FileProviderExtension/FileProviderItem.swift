@@ -6,7 +6,6 @@ import MoorCore
 /// both version blobs, come from the engine, so this class adds no state.
 final class FileProviderItem: NSObject, NSFileProviderItem, NSFileProviderItemDecorating {
     /// Declared under `NSExtension.NSFileProviderDecorations` in Info.plist.
-    static let connectedDecoration = NSFileProviderItemDecorationIdentifier("io.moor.Moor.decoration.server.connected")
     static let offlineDecoration = NSFileProviderItemDecorationIdentifier("io.moor.Moor.decoration.server.failed")
     static let signInDecoration = NSFileProviderItemDecorationIdentifier("io.moor.Moor.decoration.server.signin")
 
@@ -66,11 +65,20 @@ final class FileProviderItem: NSObject, NSFileProviderItem, NSFileProviderItemDe
 
     @objc var decorations: [NSFileProviderItemDecorationIdentifier]? {
         switch item.decoration {
-        case .connected: return [Self.connectedDecoration]
         case .offline: return [Self.offlineDecoration]
         case .signInProblem: return [Self.signInDecoration]
         case nil: return nil
         }
+    }
+
+    /// The server's health under a key ending in ".inherited", so every item
+    /// in the server sees it too (NSFileProviderItem.h). The Finder actions
+    /// and alerts in Info.plist test it. Their predicates match on
+    /// `@allValues`: subscripting a dictionary inside SUBQUERY throws.
+    static let healthKey = "moorServer.inherited"
+
+    var userInfo: [AnyHashable: Any]? {
+        item.serverHealth.map { [Self.healthKey: $0.rawValue] }
     }
 
     // MARK: Identifier mapping

@@ -131,6 +131,9 @@ targets:
       - target: FileProviderExtension
         embed: true
         codeSign: true
+      - target: FileProviderUIExtension
+        embed: true
+        codeSign: true
       - package: Sparkle
         product: Sparkle
 
@@ -168,29 +171,67 @@ targets:
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).FileProviderExtension
           NSExtensionFileProviderSupportsEnumeration: YES
           NSExtensionFileProviderDocumentGroup: 3VB6MP29FK.io.moor.Moor
+          # Finder's context menu ("Sign In…" and "Server Status…", which
+          # show a window, are FileProviderUIExtension's). Rules test the server health that
+          # server folders pass down to their contents (FileProviderItem
+          # .userInfo, key moorServer.inherited); `@allValues` because
+          # subscripting a dictionary inside SUBQUERY throws.
           NSExtensionFileProviderActions:
-            - NSExtensionFileProviderActionIdentifier: io.moor.Moor.showInApp
-              NSExtensionFileProviderActionName: Open Moor
-              NSExtensionFileProviderActionActivationRule: TRUEPREDICATE
+            - NSExtensionFileProviderActionIdentifier: io.moor.Moor.reconnect
+              NSExtensionFileProviderActionName: Try Connecting Now
+              NSExtensionFileProviderActionActivationRule: 'SUBQUERY(fileproviderItems, $i, ANY $i.userInfo.@allValues == "offline" OR ANY $i.inheritedUserInfo.@allValues == "offline").@count > 0'
             - NSExtensionFileProviderActionIdentifier: io.moor.Moor.refresh
               NSExtensionFileProviderActionName: ↻ Refresh from Server
-              NSExtensionFileProviderActionActivationRule: TRUEPREDICATE
-          # Corner badges on server folders, driven by the sync engine's
-          # observed server health (FileProviderItem.decorations). Unknown
-          # health shows no badge. Apple's built-in glyphs are used because
+              NSExtensionFileProviderActionActivationRule: 'SUBQUERY(fileproviderItems, $i, ANY $i.userInfo.@allValues == "offline" OR ANY $i.inheritedUserInfo.@allValues == "offline" OR ANY $i.userInfo.@allValues == "signInProblem" OR ANY $i.inheritedUserInfo.@allValues == "signInProblem").@count == 0'
+            - NSExtensionFileProviderActionIdentifier: io.moor.Moor.showInApp
+              NSExtensionFileProviderActionName: Open Moor
+              # Inside a server, "Server Status…" (FileProviderUIExtension)
+              # takes its place.
+              NSExtensionFileProviderActionActivationRule: 'SUBQUERY(fileproviderItems, $i, ANY $i.userInfo.@allKeys == "moorServer.inherited" OR ANY $i.inheritedUserInfo.@allKeys == "moorServer.inherited").@count == 0'
+          # Alerts before an action whose result can't reach the server yet.
+          # "Don't show again" is stored by FileProviderExtension
+          # (NSFileProviderUserInteractionSuppressing). The header spells
+          # the key both "SupressionIdentifier" (its key list) and
+          # "SuppressionIdentifier" (its prose), so both are given.
+          NSFileProviderUserInteractions:
+            - ActivationRule: '(action == "MoveIn" OR action == "CopyIn" OR action == "Move" OR action == "Copy") AND ANY destinationItem.resolvedUserInfo.@allValues == "offline"'
+              SuppressionIdentifier: io.moor.Moor.interaction.addWhileOffline
+              SupressionIdentifier: io.moor.Moor.interaction.addWhileOffline
+              Alert:
+                LocalizedTitle:
+                  NSStringFormat: 'This server is offline'
+                LocalizedSubTitle:
+                  NSStringFormat: 'Moor will upload these items when it can reach the server again. Until then they''re only on this Mac.'
+                LocalizedRecoveryOptions:
+                  Continue: 'Continue'
+            - ActivationRule: '(action == "MoveIn" OR action == "CopyIn" OR action == "Move" OR action == "Copy") AND ANY destinationItem.resolvedUserInfo.@allValues == "signInProblem"'
+              SuppressionIdentifier: io.moor.Moor.interaction.addWhileSignedOut
+              SupressionIdentifier: io.moor.Moor.interaction.addWhileSignedOut
+              Alert:
+                LocalizedTitle:
+                  NSStringFormat: 'Moor can''t sign in to this server'
+                LocalizedSubTitle:
+                  NSStringFormat: 'These items stay on this Mac until you sign in again: Control-click the server''s folder and choose Sign In.'
+                LocalizedRecoveryOptions:
+                  Continue: 'Continue'
+            - ActivationRule: '(action == "Trash" OR action == "Delete") AND ANY sourceItem.resolvedUserInfo.@allValues == "offline"'
+              SuppressionIdentifier: io.moor.Moor.interaction.removeWhileOffline
+              SupressionIdentifier: io.moor.Moor.interaction.removeWhileOffline
+              Alert:
+                LocalizedTitle:
+                  NSStringFormat: 'This server is offline'
+                LocalizedSubTitle:
+                  NSStringFormat: 'These items will be removed from the server when Moor can reach it again.'
+                LocalizedRecoveryOptions:
+                  Continue: 'Continue'
+          # Corner badges on server folders, from the sync engine's observed
+          # server health (FileProviderItem.decorations). Only problems get
+          # one, so they stand out. Apple's built-in glyphs are used because
           # custom UTTypeGlyphName assets don't resolve reliably on current
           # macOS.
           NSFileProviderDecorations:
-            - Identifier: io.moor.Moor.decoration.server.connected
-              Label: Server connected
-              Category: Badge
-              BadgeImageType: com.apple.icon-decoration.badge.checkmark
-            - Identifier: io.moor.Moor.decoration.server.syncing
-              Label: Server connecting
-              Category: Badge
-              BadgeImageType: com.apple.icon-decoration.badge.syncing
             - Identifier: io.moor.Moor.decoration.server.failed
-              Label: Server unreachable
+              Label: Server offline
               Category: Badge
               BadgeImageType: com.apple.icon-decoration.badge.warning
             - Identifier: io.moor.Moor.decoration.server.signin
@@ -213,6 +254,55 @@ targets:
         INFOPLIST_FILE: FileProviderExtension/Info.plist
         SKIP_INSTALL: YES
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/../../../../Frameworks"
+    dependencies:
+      - target: MoorCore
+        embed: false
+
+  # Windows inside Finder: "Sign In…", "Server Status…", and the sign-in
+  # sheet the system opens when browsing fails with notAuthenticated.
+  FileProviderUIExtension:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: FileProviderUIExtension
+        excludes:
+          - "Info.plist"
+          - "FileProviderUIExtension.entitlements"
+    info:
+      path: FileProviderUIExtension/Info.plist
+      properties:
+        CFBundleDisplayName: Moor
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.fileprovider-actionsui
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ActionViewController
+          # Same rule vocabulary as FileProviderExtension's actions.
+          NSExtensionFileProviderActions:
+            - NSExtensionFileProviderActionIdentifier: io.moor.Moor.signIn
+              NSExtensionFileProviderActionName: Sign In…
+              NSExtensionFileProviderActionActivationRule: 'SUBQUERY(fileproviderItems, $i, ANY $i.userInfo.@allValues == "signInProblem" OR ANY $i.inheritedUserInfo.@allValues == "signInProblem").@count > 0'
+            - NSExtensionFileProviderActionIdentifier: io.moor.Moor.status
+              NSExtensionFileProviderActionName: Server Status…
+              NSExtensionFileProviderActionActivationRule: 'fileproviderItems.@count == 1 AND SUBQUERY(fileproviderItems, $i, ANY $i.userInfo.@allKeys == "moorServer.inherited" OR ANY $i.inheritedUserInfo.@allKeys == "moorServer.inherited").@count == 1'
+    entitlements:
+      path: FileProviderUIExtension/FileProviderUIExtension.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.network.client: true
+        com.apple.security.application-groups:
+          - 3VB6MP29FK.io.moor.Moor
+        keychain-access-groups:
+          - 3VB6MP29FK.io.moor.Moor.shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.moor.Moor.FileProviderUI
+        CODE_SIGN_ENTITLEMENTS: FileProviderUIExtension/FileProviderUIExtension.entitlements
+        INFOPLIST_FILE: FileProviderUIExtension/Info.plist
+        SKIP_INSTALL: YES
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/../../../../Frameworks"
@@ -300,6 +390,7 @@ schemes:
       targets:
         Moor: all
         FileProviderExtension: all
+        FileProviderUIExtension: all
         MoorCore: all
         MoorMinecraft: all
     run:

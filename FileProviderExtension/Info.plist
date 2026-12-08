@@ -40,19 +40,27 @@
 		<array>
 			<dict>
 				<key>NSExtensionFileProviderActionActivationRule</key>
-				<string>TRUEPREDICATE</string>
+				<string>SUBQUERY(fileproviderItems, $i, ANY $i.userInfo.@allValues == "offline" OR ANY $i.inheritedUserInfo.@allValues == "offline").@count &gt; 0</string>
 				<key>NSExtensionFileProviderActionIdentifier</key>
-				<string>io.moor.Moor.showInApp</string>
+				<string>io.moor.Moor.reconnect</string>
 				<key>NSExtensionFileProviderActionName</key>
-				<string>Open Moor</string>
+				<string>Try Connecting Now</string>
 			</dict>
 			<dict>
 				<key>NSExtensionFileProviderActionActivationRule</key>
-				<string>TRUEPREDICATE</string>
+				<string>SUBQUERY(fileproviderItems, $i, ANY $i.userInfo.@allValues == "offline" OR ANY $i.inheritedUserInfo.@allValues == "offline" OR ANY $i.userInfo.@allValues == "signInProblem" OR ANY $i.inheritedUserInfo.@allValues == "signInProblem").@count == 0</string>
 				<key>NSExtensionFileProviderActionIdentifier</key>
 				<string>io.moor.Moor.refresh</string>
 				<key>NSExtensionFileProviderActionName</key>
 				<string>↻ Refresh from Server</string>
+			</dict>
+			<dict>
+				<key>NSExtensionFileProviderActionActivationRule</key>
+				<string>SUBQUERY(fileproviderItems, $i, ANY $i.userInfo.@allKeys == "moorServer.inherited" OR ANY $i.inheritedUserInfo.@allKeys == "moorServer.inherited").@count == 0</string>
+				<key>NSExtensionFileProviderActionIdentifier</key>
+				<string>io.moor.Moor.showInApp</string>
+				<key>NSExtensionFileProviderActionName</key>
+				<string>Open Moor</string>
 			</dict>
 		</array>
 		<key>NSExtensionFileProviderDocumentGroup</key>
@@ -67,33 +75,13 @@
 		<array>
 			<dict>
 				<key>BadgeImageType</key>
-				<string>com.apple.icon-decoration.badge.checkmark</string>
-				<key>Category</key>
-				<string>Badge</string>
-				<key>Identifier</key>
-				<string>io.moor.Moor.decoration.server.connected</string>
-				<key>Label</key>
-				<string>Server connected</string>
-			</dict>
-			<dict>
-				<key>BadgeImageType</key>
-				<string>com.apple.icon-decoration.badge.syncing</string>
-				<key>Category</key>
-				<string>Badge</string>
-				<key>Identifier</key>
-				<string>io.moor.Moor.decoration.server.syncing</string>
-				<key>Label</key>
-				<string>Server connecting</string>
-			</dict>
-			<dict>
-				<key>BadgeImageType</key>
 				<string>com.apple.icon-decoration.badge.warning</string>
 				<key>Category</key>
 				<string>Badge</string>
 				<key>Identifier</key>
 				<string>io.moor.Moor.decoration.server.failed</string>
 				<key>Label</key>
-				<string>Server unreachable</string>
+				<string>Server offline</string>
 			</dict>
 			<dict>
 				<key>BadgeImageType</key>
@@ -104,6 +92,87 @@
 				<string>io.moor.Moor.decoration.server.signin</string>
 				<key>Label</key>
 				<string>Sign-in needed</string>
+			</dict>
+		</array>
+		<key>NSFileProviderUserInteractions</key>
+		<array>
+			<dict>
+				<key>ActivationRule</key>
+				<string>(action == "MoveIn" OR action == "CopyIn" OR action == "Move" OR action == "Copy") AND ANY destinationItem.resolvedUserInfo.@allValues == "offline"</string>
+				<key>Alert</key>
+				<dict>
+					<key>LocalizedRecoveryOptions</key>
+					<dict>
+						<key>Continue</key>
+						<string>Continue</string>
+					</dict>
+					<key>LocalizedSubTitle</key>
+					<dict>
+						<key>NSStringFormat</key>
+						<string>Moor will upload these items when it can reach the server again. Until then they're only on this Mac.</string>
+					</dict>
+					<key>LocalizedTitle</key>
+					<dict>
+						<key>NSStringFormat</key>
+						<string>This server is offline</string>
+					</dict>
+				</dict>
+				<key>SuppressionIdentifier</key>
+				<string>io.moor.Moor.interaction.addWhileOffline</string>
+				<key>SupressionIdentifier</key>
+				<string>io.moor.Moor.interaction.addWhileOffline</string>
+			</dict>
+			<dict>
+				<key>ActivationRule</key>
+				<string>(action == "MoveIn" OR action == "CopyIn" OR action == "Move" OR action == "Copy") AND ANY destinationItem.resolvedUserInfo.@allValues == "signInProblem"</string>
+				<key>Alert</key>
+				<dict>
+					<key>LocalizedRecoveryOptions</key>
+					<dict>
+						<key>Continue</key>
+						<string>Continue</string>
+					</dict>
+					<key>LocalizedSubTitle</key>
+					<dict>
+						<key>NSStringFormat</key>
+						<string>These items stay on this Mac until you sign in again: Control-click the server's folder and choose Sign In.</string>
+					</dict>
+					<key>LocalizedTitle</key>
+					<dict>
+						<key>NSStringFormat</key>
+						<string>Moor can't sign in to this server</string>
+					</dict>
+				</dict>
+				<key>SuppressionIdentifier</key>
+				<string>io.moor.Moor.interaction.addWhileSignedOut</string>
+				<key>SupressionIdentifier</key>
+				<string>io.moor.Moor.interaction.addWhileSignedOut</string>
+			</dict>
+			<dict>
+				<key>ActivationRule</key>
+				<string>(action == "Trash" OR action == "Delete") AND ANY sourceItem.resolvedUserInfo.@allValues == "offline"</string>
+				<key>Alert</key>
+				<dict>
+					<key>LocalizedRecoveryOptions</key>
+					<dict>
+						<key>Continue</key>
+						<string>Continue</string>
+					</dict>
+					<key>LocalizedSubTitle</key>
+					<dict>
+						<key>NSStringFormat</key>
+						<string>These items will be removed from the server when Moor can reach it again.</string>
+					</dict>
+					<key>LocalizedTitle</key>
+					<dict>
+						<key>NSStringFormat</key>
+						<string>This server is offline</string>
+					</dict>
+				</dict>
+				<key>SuppressionIdentifier</key>
+				<string>io.moor.Moor.interaction.removeWhileOffline</string>
+				<key>SupressionIdentifier</key>
+				<string>io.moor.Moor.interaction.removeWhileOffline</string>
 			</dict>
 		</array>
 	</dict>

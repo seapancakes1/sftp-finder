@@ -362,6 +362,16 @@ final class ExtensionHost: @unchecked Sendable {
         }
     }
 
+    /// For "Try Connecting Now": forgets connect backoff so the next call
+    /// dials at once. Sign-in cooldowns are cleared too, but the action is
+    /// only offered while a server is offline, not when sign-in failed.
+    func resetConnectionBackoff(serverIDs: [UUID]) async {
+        let fileSystems = state.withLock { state in serverIDs.compactMap { state.pools[$0]?.fileSystem } }
+        for fileSystem in fileSystems {
+            if let pool = fileSystem as? RemoteSessionPool { await pool.resetFailures() }
+        }
+    }
+
     // MARK: - Rescan requests
 
     private func consumeRescanRequests() async {
@@ -375,6 +385,12 @@ final class ExtensionHost: @unchecked Sendable {
             guard request.requestedAt > handledUpTo else { continue }
             state.withLock { $0.handledRescans[id] = request.requestedAt }
             any = true
+            // Someone asked (the app's Refresh, or "Try Now" in Finder):
+            // don't make them wait out connect backoff. A server that
+            // refused the sign-in keeps its cooldown.
+            if await engine.status(of: id)?.health == .offline {
+                await resetConnectionBackoff(serverIDs: [id])
+            }
             if request.paths.isEmpty {
                 await engine.requestRescan(serverID: id, path: nil)
             } else {
