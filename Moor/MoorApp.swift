@@ -4,7 +4,19 @@ import MoorCore
 import MoorMinecraft
 import Sparkle
 
+/// `Moor --cli …` runs a headless command and exits; anything else starts
+/// the app.
 @main
+enum MoorEntryPoint {
+    static func main() {
+        let arguments = CommandLine.arguments
+        if arguments.count > 1, arguments[1] == "--cli" {
+            MoorCLI.runAndExit(Array(arguments.dropFirst(2)))
+        }
+        MoorApp.main()
+    }
+}
+
 struct MoorApp: App {
     @StateObject private var list = ConnectionListViewModel()
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate

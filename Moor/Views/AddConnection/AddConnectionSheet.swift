@@ -142,13 +142,8 @@ struct AddConnectionSheet: View {
             do {
                 let connection = form.buildConnection()
                 let password: String? = form.authKind == .password ? form.password : nil
-                let passphrase: String? = {
-                    if form.authKind == .privateKey && !form.passphrase.isEmpty && form.passphrase != "••••••" {
-                        return form.passphrase
-                    }
-                    return nil
-                }()
-                try await list.add(connection, password: password, passphrase: passphrase)
+                try await list.add(connection, password: password, passphrase: form.newPassphrase,
+                                   privateKeyPEM: form.authKind == .privateKey ? form.privateKeyPEM : nil)
                 list.pendingSelection = connection.id
                 dismiss()
             } catch {

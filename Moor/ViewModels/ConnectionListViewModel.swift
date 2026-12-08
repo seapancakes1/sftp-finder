@@ -556,13 +556,8 @@ final class ConnectionListViewModel: ObservableObject {
         inFlightStatusChecks.remove(connection.id)
     }
 
-    func add(_ connection: ServerConnection, password: String?, passphrase: String?) async throws {
-        if let password, case .password = connection.authentication {
-            try vault.setPassword(password, for: connection.id)
-        }
-        if let passphrase, case .privateKey = connection.authentication {
-            try vault.setPassphrase(passphrase, for: connection.id)
-        }
+    func add(_ connection: ServerConnection, password: String?, passphrase: String?, privateKeyPEM: String? = nil) async throws {
+        try storeSecrets(for: connection, password: password, passphrase: passphrase, privateKeyPEM: privateKeyPEM)
         try await manager.add(connection)
         SyncSharedState.bumpCredentialRevision(serverID: connection.id)
         // refresh() registers any own-location domain and signals every
@@ -577,15 +572,14 @@ final class ConnectionListViewModel: ObservableObject {
         }
     }
 
-    func update(_ connection: ServerConnection, password: String?, passphrase: String?) async throws {
-        if let password, case .password = connection.authentication {
-            try vault.setPassword(password, for: connection.id)
-        }
-        if let passphrase, case .privateKey = connection.authentication {
-            try vault.setPassphrase(passphrase, for: connection.id)
+    func update(_ connection: ServerConnection, password: String?, passphrase: String?, privateKeyPEM: String? = nil) async throws {
+        let previous = connections.first { $0.id == connection.id }
+        try storeSecrets(for: connection, password: password, passphrase: passphrase, privateKeyPEM: privateKeyPEM)
+        if case .password = connection.authentication, case .privateKey? = previous?.authentication {
+            try? vault.removePrivateKey(for: connection.id)
         }
         try await manager.update(connection)
-        if password != nil || passphrase != nil {
+        if password != nil || passphrase != nil || privateKeyPEM != nil || previous?.authentication != connection.authentication {
             // Credentials live in the Keychain, outside the connection
             // record; this tells the extension to rebuild its sessions.
             SyncSharedState.bumpCredentialRevision(serverID: connection.id)
@@ -595,6 +589,23 @@ final class ConnectionListViewModel: ObservableObject {
         // (nickname, root path, credentials).
         await refresh()
         await domains.signalServerRefresh(for: connection.id)
+    }
+
+    private func storeSecrets(for connection: ServerConnection, password: String?, passphrase: String?, privateKeyPEM: String?) throws {
+        switch connection.authentication {
+        case .password:
+            if let password { try vault.setPassword(password, for: connection.id) }
+        case .privateKey:
+            if let privateKeyPEM { try vault.setPrivateKey(pem: privateKeyPEM, for: connection.id) }
+            if let passphrase { try vault.setPassphrase(passphrase, for: connection.id) }
+        }
+    }
+
+    /// Key-based connections saved before keys were kept in the Keychain
+    /// can't sign in from Finder until the key is chosen again.
+    func needsKeyReimport(_ connection: ServerConnection) -> Bool {
+        guard case .privateKey = connection.authentication else { return false }
+        return ((try? vault.privateKeyMaterial(for: connection.id)) ?? nil) == nil
     }
 
     func remove(id: UUID) async throws {
@@ -901,9 +912,10 @@ final class ConnectionListViewModel: ObservableObject {
 
     func handleDrop(_ fileURLs: [URL], onto connection: ServerConnection) {
         guard !fileURLs.isEmpty else { return }
-        Task.detached { [weak self] in
-            let sandboxed = Self.copyIntoSandbox(fileURLs)
-            await MainActor.run {
+        Task { [weak self] in
+            // Copying can take a while for big drops; keep it off the main actor.
+            let sandboxed = await Task.detached { Self.copyIntoSandbox(fileURLs) }.value
+            do {
                 guard let self else { return }
                 guard !sandboxed.isEmpty else {
                     MoorLog.plugin.error("Drop file copy failed; nothing to hand to plugins")

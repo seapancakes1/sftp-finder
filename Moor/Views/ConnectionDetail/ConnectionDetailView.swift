@@ -48,6 +48,10 @@ struct ConnectionDetailView: View {
                     }
                 }
 
+                if list.needsKeyReimport(connection) {
+                    keyReimportBanner
+                }
+
                 syncIssuesSection
 
                 ConnectionDetailPluginSections(connection: connection)
@@ -221,6 +225,25 @@ struct ConnectionDetailView: View {
     /// failed uploads/modifications/deletes for this connection. Tinted
     /// orange so it draws the eye; rows show a Dismiss button so the
     /// user can clear individual entries after acknowledging them.
+    /// Connections saved before Moor kept SSH keys in the Keychain.
+    private var keyReimportBanner: some View {
+        GroupBox {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "key.fill").foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Choose your SSH key again").font(.headline)
+                    Text("Finder can't open key files on disk, so Moor keeps a copy of the key in your Keychain. Choose the key once in Edit to let Finder sign in.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Button("Edit…") { list.editingConnection = connection }
+                    .controlSize(.small)
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
     @ViewBuilder
     private var syncIssuesSection: some View {
         let _ = list.syncFailureVersion
