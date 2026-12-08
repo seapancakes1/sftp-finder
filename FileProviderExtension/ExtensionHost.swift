@@ -113,32 +113,32 @@ final class ExtensionHost: @unchecked Sendable {
     // MARK: - Store
 
     private static func openStore(for domain: NSFileProviderDomain) -> MetadataStore {
-        if let manager = NSFileProviderManager(for: domain) {
+        for directory in storeDirectories(for: domain) {
             do {
-                let directory = try manager.stateDirectoryURL()
-                // SQLite won't create missing parents; a new domain's state
-                // directory may not exist yet.
-                try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                let url = directory.appendingPathComponent("metadata-v2.sqlite")
+                // SQLite won't create missing parents.
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            } catch {
+                MoorLog.fileProvider.error("Can't create \(directory.path, privacy: .public): \(String(describing: error), privacy: .public)")
+                continue
+            }
+            let url = directory.appendingPathComponent("metadata-v2.sqlite")
+            do {
+                return try MetadataStore(url: url)
+            } catch {
+                // A damaged index is only a cache of the server. Start over;
+                // the new epoch makes the system re-enumerate.
+                MoorLog.fileProvider.error("Metadata store at \(url.path, privacy: .public) unusable, recreating: \(String(describing: error), privacy: .public)")
+                for suffix in ["", "-wal", "-shm"] {
+                    try? FileManager.default.removeItem(at: URL(fileURLWithPath: url.path + suffix))
+                }
                 do {
                     return try MetadataStore(url: url)
                 } catch {
-                    // A damaged index is only a cache of the server. Start over;
-                    // the new epoch makes the system re-enumerate.
-                    MoorLog.fileProvider.error("Metadata store at \(url.path, privacy: .public) unusable, recreating: \(String(describing: error), privacy: .public)")
-                    for suffix in ["", "-wal", "-shm"] {
-                        try? FileManager.default.removeItem(at: URL(fileURLWithPath: url.path + suffix))
-                    }
-                    do {
-                        return try MetadataStore(url: url)
-                    } catch {
-                        MoorLog.fileProvider.error("Metadata store still unusable, keeping it in memory: \(String(describing: error), privacy: .public)")
-                    }
+                    MoorLog.fileProvider.error("Metadata store at \(url.path, privacy: .public) still unusable: \(String(describing: error), privacy: .public)")
                 }
-            } catch {
-                MoorLog.fileProvider.error("No state directory: \(String(describing: error), privacy: .public)")
             }
         }
+        MoorLog.fileProvider.error("No usable location for the metadata store; keeping it in memory")
         do {
             return try MetadataStore(url: nil)
         } catch {
@@ -146,6 +146,24 @@ final class ExtensionHost: @unchecked Sendable {
             // is out of memory; nothing sensible remains to do.
             fatalError("Couldn't open an in-memory metadata store: \(error)")
         }
+    }
+
+    /// The system's per-domain state directory first (removed with the
+    /// domain), then the extension's own container as a fallback.
+    private static func storeDirectories(for domain: NSFileProviderDomain) -> [URL] {
+        var directories: [URL] = []
+        if let manager = NSFileProviderManager(for: domain) {
+            do {
+                directories.append(try manager.stateDirectoryURL())
+            } catch {
+                MoorLog.fileProvider.error("No state directory: \(String(describing: error), privacy: .public)")
+            }
+        }
+        if let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            let safeName = domain.identifier.rawValue.replacingOccurrences(of: "/", with: "_")
+            directories.append(support.appendingPathComponent("Moor/Index/\(safeName)", isDirectory: true))
+        }
+        return directories
     }
 
     // MARK: - Configuration

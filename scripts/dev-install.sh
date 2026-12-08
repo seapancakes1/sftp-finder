@@ -20,7 +20,9 @@ cd "$REPO_ROOT"
 LAUNCH=1
 [[ "${1:-}" == "--no-launch" ]] && LAUNCH=0
 
-DEV_DIR="build/dev"
+# Outside the repo: ~/Documents may be synced by iCloud Drive, which tags
+# fresh build output with Finder info and breaks strict signature checks.
+DEV_DIR="${MOOR_DEV_BUILD_DIR:-$HOME/Library/Caches/moor-dev}"
 ARCHIVE_PATH="$DEV_DIR/Moor.xcarchive"
 EXPORT_PATH="$DEV_DIR/export"
 INSTALLED="/Applications/Moor.app"
