@@ -152,9 +152,7 @@ final class ConnectionListViewModel: ObservableObject {
     let vault: CredentialVault
     let domains: DomainManager
     let notifications = NotificationService()
-    private let statusStore = ConnectionStatusStore()
     private let syncFailureStore = SyncFailureStore()
-    private let enumerationStore = EnumerationTimestampStore()
     private var freshnessTimer: AnyCancellable?
 
     /// Bumped whenever a sync-failure URL lands or the freshness ticker
@@ -600,9 +598,7 @@ final class ConnectionListViewModel: ObservableObject {
         // so stale detection blobs don't linger after the connection is gone.
         PluginStateStore().clearAll(connectionID: id)
         ProtectedPathRegistry().clear(connectionID: id)
-        statusStore.clear(connectionID: id)
         syncFailureStore.clearAll(connectionID: id)
-        enumerationStore.clear(connectionID: id)
         try? vault.removeAll(for: id)
         // The extension drops the server's items when it reloads its
         // settings; refresh() also removes an own-location domain.

@@ -1,27 +1,8 @@
 import Foundation
-import FileProvider
 
-/// Pure-function helpers that translate between remote POSIX paths and
-/// `NSFileProviderItemIdentifier`. Path-based identifiers are the simplest scheme
-/// for an SFTP-backed provider; rename/move returns a new identifier rather than
-/// maintaining a UUID map.
+/// Pure helpers for remote POSIX paths.
 public enum RemotePath {
     public static let rootPath = "/"
-
-    public static func identifier(for path: String) -> NSFileProviderItemIdentifier {
-        let normalized = normalize(path)
-        if normalized == rootPath {
-            return .rootContainer
-        }
-        return NSFileProviderItemIdentifier(rawValue: normalized)
-    }
-
-    public static func path(from identifier: NSFileProviderItemIdentifier, rootPath: String) -> String {
-        if identifier == .rootContainer || identifier == .workingSet {
-            return normalize(rootPath)
-        }
-        return identifier.rawValue
-    }
 
     public static func parent(of path: String) -> String {
         let normalized = normalize(path)

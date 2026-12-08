@@ -1,5 +1,4 @@
 import XCTest
-import FileProvider
 @testable import MoorCore
 
 final class RemotePathTests: XCTestCase {
@@ -9,11 +8,6 @@ final class RemotePathTests: XCTestCase {
         XCTAssertEqual(RemotePath.normalize("srv/www"), "/srv/www")
         XCTAssertEqual(RemotePath.normalize("/srv/www/"), "/srv/www")
         XCTAssertEqual(RemotePath.normalize("//srv//www///"), "/srv/www")
-    }
-
-    func testIdentifierRoundTrip() {
-        XCTAssertEqual(RemotePath.identifier(for: "/"), .rootContainer)
-        XCTAssertEqual(RemotePath.identifier(for: "/srv/www").rawValue, "/srv/www")
     }
 
     func testParentAndFilename() {
@@ -28,12 +22,5 @@ final class RemotePathTests: XCTestCase {
         XCTAssertEqual(RemotePath.appending("foo", to: "/"), "/foo")
         XCTAssertEqual(RemotePath.appending("foo.txt", to: "/srv/www"), "/srv/www/foo.txt")
         XCTAssertEqual(RemotePath.appending("/bar", to: "/srv"), "/srv/bar")
-    }
-
-    func testPathFromRootIdentifierUsesConfiguredRoot() {
-        XCTAssertEqual(RemotePath.path(from: .rootContainer, rootPath: "/var/www"), "/var/www")
-        XCTAssertEqual(RemotePath.path(from: .workingSet, rootPath: "/srv"), "/srv")
-        let custom = NSFileProviderItemIdentifier(rawValue: "/srv/www/foo.txt")
-        XCTAssertEqual(RemotePath.path(from: custom, rootPath: "/"), "/srv/www/foo.txt")
     }
 }
