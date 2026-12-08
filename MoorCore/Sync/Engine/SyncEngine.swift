@@ -897,6 +897,7 @@ public actor SyncEngine {
     }
 
     public func createItem(_ request: CreateRequest, progress: TransferProgress?) async throws -> SyncItem {
+        var target: IssueTarget?
         do {
             if Self.isExcludedName(request.filename) { throw SyncError.excludedFromSync }
             if case (.root, .umbrella) = (request.parentID, domain) {
@@ -910,6 +911,7 @@ public actor SyncEngine {
             let (entry, parent) = try resolveDirectory(request.parentID)
             scheduler.noteActivity(rowID: parent.rowID, serverID: entry.config.id, at: clock())
             let path = RemotePath.appending(request.filename, to: parent.path)
+            target = IssueTarget(serverID: entry.config.id, path: path)
 
             let created: RemoteItem
             if request.kind == .directory {
@@ -935,10 +937,33 @@ public actor SyncEngine {
                 throw SyncError.noSuchItem
             }
             let row = try store.upsert(parentRowID: parentNow.rowID, item: created)
+            reportResolved(target)
             return makeItem(row, try requireEntry(row.serverID))
         } catch {
-            throw SyncError.from(error)
+            throw reportFailure(error, kind: .upload, target: target)
         }
+    }
+
+    // MARK: - Sync issues
+
+    private struct IssueTarget {
+        var serverID: UUID
+        var path: String
+    }
+
+    /// Normalizes `error` and tells the host about it if the user should
+    /// see it in Sync Issues.
+    private func reportFailure(_ error: Error, kind: SyncIssue.Kind, target: IssueTarget?) -> SyncError {
+        let sync = SyncError.from(error)
+        if sync.isUserVisibleIssue, let target {
+            hooks.issue(SyncIssue(serverID: target.serverID, path: target.path, kind: kind, reason: sync.description))
+        }
+        return sync
+    }
+
+    private func reportResolved(_ target: IssueTarget?) {
+        guard let target else { return }
+        hooks.issueResolved(target.serverID, target.path)
     }
 
     private func statIfExists(_ entry: ServerEntry, _ path: String) async throws -> RemoteItem? {
@@ -960,6 +985,8 @@ public actor SyncEngine {
     // MARK: - Modify
 
     public func modifyItem(_ request: ModifyRequest, progress: TransferProgress?) async throws -> ModifyResult {
+        var target: IssueTarget?
+        var issueKind = SyncIssue.Kind.update
         do {
             guard case .row(let rowID) = request.id else {
                 // Roots and server folders can't be renamed or moved.
@@ -972,22 +999,29 @@ public actor SyncEngine {
                 return ModifyResult(item: makeItem(row, entry), shouldFetchContent: false)
             }
             scheduler.noteActivity(rowID: parentRowID, serverID: entry.config.id, at: clock())
+            target = IssueTarget(serverID: entry.config.id, path: row.path)
 
             // 1. Rename / move.
             if request.newParentID != nil || request.newFilename != nil {
+                issueKind = .rename
                 row = try await move(row, entry: entry, to: request.newParentID, name: request.newFilename)
+                reportResolved(target)
+                target = IssueTarget(serverID: entry.config.id, path: row.path)
             }
 
             // 2. Content.
             var shouldFetch = false
             if let contents = request.contents, row.kind == .file {
+                issueKind = .update
                 (row, shouldFetch) = try await upload(contents, over: row, entry: entry,
                                                       baseContentVersion: request.baseContentVersion,
                                                       progress: progress)
             }
+            // A conflict (shouldFetch) left an issue about this path; keep it.
+            if !shouldFetch { reportResolved(target) }
             return ModifyResult(item: makeItem(row, try requireEntry(row.serverID)), shouldFetchContent: shouldFetch)
         } catch {
-            throw SyncError.from(error)
+            throw reportFailure(error, kind: issueKind, target: target)
         }
     }
 
@@ -1046,6 +1080,12 @@ public actor SyncEngine {
             _ = try store.upsert(parentRowID: parent.rowID, item: uploaded)
             let refreshed = try store.upsert(parentRowID: parent.rowID, item: current)
             scheduleSignal()
+            hooks.issue(SyncIssue(
+                serverID: entry.config.id,
+                path: row.path,
+                kind: .conflict,
+                reason: "Changed on the server while you were editing it. Your version was saved as “\(conflictName)”."
+            ))
             return (refreshed, true)
         }
 
@@ -1072,6 +1112,7 @@ public actor SyncEngine {
     // MARK: - Delete
 
     public func deleteItem(_ id: SyncItemID, baseContentVersion: Data?, recursive: Bool) async throws {
+        var target: IssueTarget?
         do {
             switch id {
             case .root, .workingSet:
@@ -1089,6 +1130,7 @@ public actor SyncEngine {
                 if let parent = row.parentRowID {
                     scheduler.noteActivity(rowID: parent, serverID: entry.config.id, at: clock())
                 }
+                target = IssueTarget(serverID: entry.config.id, path: row.path)
                 do {
                     try await removeRemote(row, entry: entry, baseContentVersion: baseContentVersion, recursive: recursive)
                 } catch RemoteError.notFound {
@@ -1098,9 +1140,10 @@ public actor SyncEngine {
                 if try store.item(rowID: row.rowID) != nil {
                     try store.delete(rowID: row.rowID)
                 }
+                reportResolved(target)
             }
         } catch {
-            throw SyncError.from(error)
+            throw reportFailure(error, kind: .delete, target: target)
         }
     }
 

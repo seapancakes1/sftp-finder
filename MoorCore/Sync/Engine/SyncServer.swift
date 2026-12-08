@@ -67,6 +67,32 @@ public protocol SyncSignaling: Sendable {
 }
 
 /// Optional policy callbacks.
+/// A local change that could not be applied to the server as-is, for the
+/// app's Sync Issues list.
+public struct SyncIssue: Sendable, Equatable {
+    public enum Kind: Sendable, Equatable {
+        case upload, update, rename, delete
+        /// The server copy changed while the file was being edited; the
+        /// edit was kept as a separate conflict copy.
+        case conflict
+    }
+
+    public var serverID: UUID
+    /// Server path of the item the issue is about.
+    public var path: String
+    public var kind: Kind
+    public var reason: String
+
+    public init(serverID: UUID, path: String, kind: Kind, reason: String) {
+        self.serverID = serverID
+        self.path = path
+        self.kind = kind
+        self.reason = reason
+    }
+
+    public var filename: String { RemotePath.filename(of: path) }
+}
+
 public struct SyncEngineHooks: Sendable {
     /// Returns a user-facing reason if deleting `path` on `serverID` must be
     /// refused (e.g. a Minecraft world folder), or nil to allow it.
@@ -76,14 +102,23 @@ public struct SyncEngineHooks: Sendable {
     public var protectedDeleteAttempted: @Sendable (_ serverID: UUID, _ path: String, _ reason: String) -> Void
     /// Called when a server's published status changes.
     public var statusChanged: @Sendable (_ serverID: UUID, _ status: ServerSyncStatus) -> Void
+    /// Called when a local change hit a problem the user should know about.
+    public var issue: @Sendable (_ issue: SyncIssue) -> Void
+    /// Called when a change to `path` later went through, so earlier issues
+    /// about it can be dropped.
+    public var issueResolved: @Sendable (_ serverID: UUID, _ path: String) -> Void
 
     public init(
         protectionReason: @escaping @Sendable (UUID, String) -> String? = { _, _ in nil },
         protectedDeleteAttempted: @escaping @Sendable (UUID, String, String) -> Void = { _, _, _ in },
-        statusChanged: @escaping @Sendable (UUID, ServerSyncStatus) -> Void = { _, _ in }
+        statusChanged: @escaping @Sendable (UUID, ServerSyncStatus) -> Void = { _, _ in },
+        issue: @escaping @Sendable (SyncIssue) -> Void = { _ in },
+        issueResolved: @escaping @Sendable (UUID, String) -> Void = { _, _ in }
     ) {
         self.protectionReason = protectionReason
         self.protectedDeleteAttempted = protectedDeleteAttempted
         self.statusChanged = statusChanged
+        self.issue = issue
+        self.issueResolved = issueResolved
     }
 }

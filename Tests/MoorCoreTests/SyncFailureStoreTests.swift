@@ -98,4 +98,25 @@ final class SyncFailureStoreTests: XCTestCase {
         XCTAssertEqual(SyncFailure.Kind.rename.verb, "Rename")
         XCTAssertEqual(SyncFailure.Kind.delete.verb, "Delete")
     }
+
+    func testRecordReplacesSamePathAndKind() {
+        let store = SyncFailureStore(defaults: defaults)
+        let connection = UUID()
+        store.record(SyncFailure(kind: .create, path: "/a.txt", filename: "a.txt", reason: "one"), connectionID: connection)
+        store.record(SyncFailure(kind: .create, path: "/a.txt", filename: "a.txt", reason: "two"), connectionID: connection)
+        store.record(SyncFailure(kind: .delete, path: "/a.txt", filename: "a.txt", reason: "three"), connectionID: connection)
+        XCTAssertEqual(store.failures(connectionID: connection).map(\.reason), ["two", "three"])
+    }
+
+    func testClearPathKeepsConflictNotices() {
+        let store = SyncFailureStore(defaults: defaults)
+        let connection = UUID()
+        store.record(SyncFailure(kind: .modify, path: "/a.txt", filename: "a.txt", reason: "denied"), connectionID: connection)
+        store.record(SyncFailure(kind: .conflict, path: "/a.txt", filename: "a.txt", reason: "both"), connectionID: connection)
+        store.record(SyncFailure(kind: .create, path: "/b.txt", filename: "b.txt", reason: "denied"), connectionID: connection)
+        store.clear(path: "/a.txt", connectionID: connection)
+        XCTAssertEqual(store.failures(connectionID: connection).map(\.kind), [.conflict, .create])
+        store.clear(path: "/b.txt", connectionID: connection)
+        XCTAssertEqual(store.failures(connectionID: connection).map(\.kind), [.conflict])
+    }
 }

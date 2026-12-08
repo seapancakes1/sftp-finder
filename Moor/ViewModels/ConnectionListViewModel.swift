@@ -187,7 +187,12 @@ final class ConnectionListViewModel: ObservableObject {
             .sink { [weak self] _ in
                 self?.freshnessTick &+= 1
                 self?.syncFailureVersion &+= 1
+                self?.notifyNewSyncIssues()
             }
+        // `Moor --cli add/remove` edits the saved list from another process.
+        ConnectionChangeNotifier.observe { [weak self] in
+            Task { @MainActor in await self?.refresh() }
+        }
     }
 
     convenience init() {
@@ -693,6 +698,26 @@ final class ConnectionListViewModel: ObservableObject {
     /// authorization context) — routing through the main app is simpler.
     func notifyUploadFailed(_ failure: SyncFailure) async {
         await notifications.post(.uploadFailed(filename: failure.filename, reason: failure.reason))
+    }
+
+    /// Sync issue IDs already seen; nil until the first pass, which only
+    /// records what's there so a relaunch doesn't re-announce old issues.
+    private var seenSyncIssueIDs: Set<UUID>?
+
+    /// The extension records issues straight into the App Group store; this
+    /// posts a notification for each new one (at most three per pass).
+    private func notifyNewSyncIssues() {
+        var current: [SyncFailure] = []
+        for connection in connections {
+            current += syncFailureStore.failures(connectionID: connection.id)
+        }
+        let ids = Set(current.map(\.id))
+        defer { seenSyncIssueIDs = ids }
+        guard let seen = seenSyncIssueIDs else { return }
+        let fresh = current.filter { !seen.contains($0.id) }.sorted { $0.at < $1.at }
+        for failure in fresh.suffix(3) {
+            Task { await notifyUploadFailed(failure) }
+        }
     }
 
     /// Last successful Finder enumeration for a connection. Written by the

@@ -238,7 +238,7 @@ struct ConnectionDetailView: View {
                         }
                         .controlSize(.small)
                     }
-                    Text("Some files didn't reach the server. Your local copy is fine, but the server didn't receive them — try again or check your connection.")
+                    Text("Some changes in Finder couldn't be applied to the server as-is. Nothing was deleted: your copies are still on this Mac or saved beside the original.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Divider()
@@ -258,7 +258,7 @@ struct ConnectionDetailView: View {
     @ViewBuilder
     private func syncIssueRow(_ failure: SyncFailure) -> some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "doc.fill")
+            Image(systemName: failure.kind == .conflict ? "doc.on.doc.fill" : "doc.fill")
                 .foregroundStyle(.orange)
                 .font(.callout)
                 .padding(.top, 2)
@@ -270,7 +270,7 @@ struct ConnectionDetailView: View {
                         .truncationMode(.middle)
                     Text("·")
                         .foregroundStyle(.secondary)
-                    Text("\(failure.kind.verb) failed")
+                    Text(failure.kind == .conflict ? "Edited in two places" : "\(failure.kind.verb) failed")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Text("·")

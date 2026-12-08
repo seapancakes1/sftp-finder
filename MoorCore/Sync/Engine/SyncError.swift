@@ -81,6 +81,19 @@ public enum SyncError: Error, Equatable, Sendable, CustomStringConvertible {
         }
     }
 
+    /// Whether the user should hear about this failure as a sync issue.
+    /// Offline and sign-in problems show as server health instead, and the
+    /// system retries them; the rest are internal or self-healing.
+    var isUserVisibleIssue: Bool {
+        switch self {
+        case .filenameCollision, .permissionDenied, .noSpace, .unsupported, .other:
+            return true
+        case .noSuchItem, .directoryNotEmpty, .deletionRejected, .excludedFromSync,
+             .serverUnreachable, .notAuthenticated, .syncAnchorExpired, .cancelled:
+            return false
+        }
+    }
+
     public var description: String {
         switch self {
         case .noSuchItem: return "No such item"

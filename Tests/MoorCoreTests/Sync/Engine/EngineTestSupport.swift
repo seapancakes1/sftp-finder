@@ -12,7 +12,9 @@ final class FakeRemoteFS: RemoteFileSystem, @unchecked Sendable {
         var permissions: UInt16
     }
 
-    enum Mode { case online, offline, authFailure }
+    /// `readOnly` refuses writes (upload, mkdir, rename, remove) with
+    /// `permissionDenied` but still allows listing and downloads.
+    enum Mode { case online, offline, authFailure, readOnly }
 
     private let lock = NSLock()
     private var nodes: [String: Node]
@@ -92,6 +94,9 @@ final class FakeRemoteFS: RemoteFileSystem, @unchecked Sendable {
         case .online: return
         case .offline: throw RemoteError.unreachable("fake offline")
         case .authFailure: throw RemoteError.authenticationFailed("fake auth")
+        case .readOnly:
+            if ["list", "stat", "download"].contains(op) { return }
+            throw RemoteError.permissionDenied(path: path)
         }
     }
 

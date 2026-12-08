@@ -296,6 +296,93 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertEqual(fs.text("/srv/" + conflictName), "motd=from-mac")
     }
 
+    // MARK: - Sync issues
+
+    private struct IssueLog {
+        var issues: [SyncIssue] = []
+        var resolved: [String] = []
+    }
+
+    private func engineRecordingIssues() async throws -> LockedBox<IssueLog> {
+        let log = LockedBox(IssueLog())
+        let hooks = SyncEngineHooks(
+            issue: { issue in log.mutate { $0.issues.append(issue) } },
+            issueResolved: { _, path in log.mutate { $0.resolved.append(path) } })
+        engine = try makeEngine(domain: .umbrella, hooks: hooks)
+        try await engine.configure(servers: [server], fileSystems: [server.id: fs])
+        return log
+    }
+
+    private func tempFile(_ text: String) throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data(text.utf8).write(to: url)
+        return url
+    }
+
+    func test_conflictCopyIsReportedAsIssue() async throws {
+        let log = try await engineRecordingIssues()
+        let props = try child("server.properties", in: try await engine.enumerateContainer(.server(server.id)))
+        fs.write("/srv/server.properties", "motd=from-server")
+        _ = try await engine.modifyItem(
+            .init(id: props.id, baseContentVersion: props.contentVersion, newParentID: nil, newFilename: nil,
+                  contents: try tempFile("motd=from-mac")),
+            progress: nil)
+        XCTAssertEqual(log.value.issues.map(\.kind), [.conflict])
+        XCTAssertEqual(log.value.issues.first?.path, "/srv/server.properties")
+        XCTAssertTrue(log.value.issues.first?.reason.contains("(conflict ") ?? false)
+        XCTAssertEqual(log.value.resolved, [], "a conflict must not clear its own issue")
+    }
+
+    func test_permissionDeniedUploadIsReportedThenResolvedOnRetry() async throws {
+        let log = try await engineRecordingIssues()
+        _ = try await engine.enumerateContainer(.server(server.id))
+        fs.mode = .readOnly
+        let request = SyncEngine.CreateRequest(parentID: .server(server.id), filename: "new.txt", kind: .file,
+                                               contents: try tempFile("x"), mayAlreadyExist: false)
+        do {
+            _ = try await engine.createItem(request, progress: nil)
+            XCTFail("expected permissionDenied")
+        } catch let error as SyncError {
+            guard case .permissionDenied = error else { return XCTFail("\(error)") }
+        }
+        XCTAssertEqual(log.value.issues.map(\.kind), [.upload])
+        XCTAssertEqual(log.value.issues.first?.path, "/srv/new.txt")
+        XCTAssertEqual(log.value.issues.first?.filename, "new.txt")
+
+        fs.mode = .online
+        _ = try await engine.createItem(request, progress: nil)
+        XCTAssertEqual(log.value.resolved, ["/srv/new.txt"])
+    }
+
+    func test_offlineFailuresAreNotIssues() async throws {
+        let log = try await engineRecordingIssues()
+        _ = try await engine.enumerateContainer(.server(server.id))
+        fs.mode = .offline
+        let request = SyncEngine.CreateRequest(parentID: .server(server.id), filename: "later.txt", kind: .file,
+                                               contents: try tempFile("x"), mayAlreadyExist: false)
+        do {
+            _ = try await engine.createItem(request, progress: nil)
+            XCTFail("expected serverUnreachable")
+        } catch let error as SyncError {
+            guard case .serverUnreachable = error else { return XCTFail("\(error)") }
+        }
+        XCTAssertEqual(log.value.issues, [], "offline shows as server health; the system retries")
+    }
+
+    func test_renameFailureIsReportedAgainstOldPath() async throws {
+        let log = try await engineRecordingIssues()
+        let props = try child("server.properties", in: try await engine.enumerateContainer(.server(server.id)))
+        fs.mode = .readOnly
+        do {
+            _ = try await engine.modifyItem(
+                .init(id: props.id, baseContentVersion: nil, newParentID: nil, newFilename: "renamed.properties", contents: nil),
+                progress: nil)
+            XCTFail("expected permissionDenied")
+        } catch is SyncError {}
+        XCTAssertEqual(log.value.issues.map(\.kind), [.rename])
+        XCTAssertEqual(log.value.issues.first?.path, "/srv/server.properties")
+    }
+
     // MARK: - Delete
 
     func test_deleteSemantics() async throws {

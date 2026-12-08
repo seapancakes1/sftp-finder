@@ -46,7 +46,9 @@ final class ExtensionHost: @unchecked Sendable {
         let hooks = SyncEngineHooks(
             protectionReason: { serverID, path in Self.protectionReason(serverID: serverID, path: path) },
             protectedDeleteAttempted: { serverID, path, _ in Self.openDeleteRequest(serverID: serverID, path: path) },
-            statusChanged: { serverID, status in SyncSharedState.publish(status, for: serverID) }
+            statusChanged: { serverID, status in SyncSharedState.publish(status, for: serverID) },
+            issue: { issue in Self.recordIssue(issue) },
+            issueResolved: { serverID, path in SyncFailureStore().clear(path: path, connectionID: serverID) }
         )
         self.engine = SyncEngine(domain: kind, store: store, signaler: signaler, hooks: hooks)
     }
@@ -258,7 +260,23 @@ final class ExtensionHost: @unchecked Sendable {
     /// Hands a refused delete to the app's guided flow (backup, then delete).
     /// The user just tried to delete something, so bringing Moor forward is
     /// expected here.
-    private static func openDeleteRequest(serverID: UUID, path: String) {
+    private     /// Puts a sync problem in the app's Sync Issues list.
+    static func recordIssue(_ issue: SyncIssue) {
+        let kind: SyncFailure.Kind
+        switch issue.kind {
+        case .upload: kind = .create
+        case .update: kind = .modify
+        case .rename: kind = .rename
+        case .delete: kind = .delete
+        case .conflict: kind = .conflict
+        }
+        SyncFailureStore().record(
+            SyncFailure(kind: kind, path: issue.path, filename: issue.filename, reason: issue.reason),
+            connectionID: issue.serverID
+        )
+    }
+
+static func openDeleteRequest(serverID: UUID, path: String) {
         let registry = ProtectedPathRegistry()
         let match = ProtectedPathMatcher.match(deletePath: path, against: registry.protectedPaths(connectionID: serverID))
         var components = URLComponents()

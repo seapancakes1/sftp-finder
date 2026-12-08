@@ -18,34 +18,56 @@ public actor PersistentConnectionManager: ConnectionManager {
         self.knownHosts = knownHosts
     }
 
+    /// Re-reads the store so changes from other processes (the `--cli`
+    /// mode) show up; keeps the last good list if the Keychain read fails.
     public func list() async -> [ServerConnection] {
-        ensureLoaded()
+        if let fresh = try? store.load() {
+            cache = Self.sorted(fresh)
+            loaded = true
+        } else {
+            ensureLoaded()
+        }
         return cache
     }
 
+    // Mutations read the store fresh and throw if it can't be read: saving
+    // a list built from a failed read would wipe every other connection,
+    // and another process may have changed the list since our last read.
+
     public func add(_ connection: ServerConnection) async throws {
-        ensureLoaded()
-        cache.append(connection)
-        cache.sort { $0.nickname.localizedCaseInsensitiveCompare($1.nickname) == .orderedAscending }
+        var all = try store.load()
+        all.removeAll { $0.id == connection.id }
+        all.append(connection)
+        all = Self.sorted(all)
+        try store.save(all)
+        cache = all
+        loaded = true
         statuses[connection.id] = .disconnected
-        try store.save(cache)
     }
 
     public func update(_ connection: ServerConnection) async throws {
-        ensureLoaded()
-        guard let idx = cache.firstIndex(where: { $0.id == connection.id }) else { return }
-        cache[idx] = connection
-        cache.sort { $0.nickname.localizedCaseInsensitiveCompare($1.nickname) == .orderedAscending }
-        try store.save(cache)
+        var all = try store.load()
+        guard let idx = all.firstIndex(where: { $0.id == connection.id }) else { return }
+        all[idx] = connection
+        all = Self.sorted(all)
+        try store.save(all)
+        cache = all
+        loaded = true
     }
 
     public func remove(id: UUID) async throws {
-        ensureLoaded()
-        cache.removeAll { $0.id == id }
+        var all = try store.load()
+        all.removeAll { $0.id == id }
+        try store.save(all)
+        cache = all
+        loaded = true
         statuses.removeValue(forKey: id)
         try? vault.removeAll(for: id)
         try? knownHosts.forget(connectionID: id)
-        try store.save(cache)
+    }
+
+    private static func sorted(_ connections: [ServerConnection]) -> [ServerConnection] {
+        connections.sorted { $0.nickname.localizedCaseInsensitiveCompare($1.nickname) == .orderedAscending }
     }
 
     public func status(for id: UUID) async -> ConnectionStatus {
