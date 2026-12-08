@@ -331,6 +331,7 @@ public actor SyncEngine {
                     // every folder we have a listing of fresh.
                     for dir in try store.listedDirectories(serverID: config.id) {
                         scheduler.track(rowID: dir.rowID, serverID: config.id, scannedAt: dir.listedAt ?? .distantPast)
+                        scheduler.setParent(dir.parentRowID, of: dir.rowID)
                     }
                 }
             }
@@ -725,6 +726,7 @@ public actor SyncEngine {
         let now = clock()
         MoorLog.sync.debug("scan \(rowID, privacy: .public): \(visible.count, privacy: .public) entries, \(changes.isEmpty ? "unchanged" : "changed", privacy: .public)")
         scheduler.track(rowID: rowID, serverID: entry.config.id)
+        scheduler.setParent(current.parentRowID, of: rowID)
         scheduler.recordScan(rowID: rowID, at: now, changed: !changes.isEmpty)
         if !changes.isEmpty {
             if var updated = servers[entry.config.id] {
@@ -883,9 +885,10 @@ public actor SyncEngine {
         let now = clock()
         scheduler.retain(Set(rows.keys), at: now)
         for (rowID, serverID) in rows {
-            let listedAt = (try? store.item(rowID: rowID))?.listedAt
+            let row = try? store.item(rowID: rowID)
             let activeAt = (try? store.activity(rowID: rowID)) ?? nil
-            scheduler.track(rowID: rowID, serverID: serverID, scannedAt: listedAt, activeAt: activeAt)
+            scheduler.track(rowID: rowID, serverID: serverID, scannedAt: row?.listedAt, activeAt: activeAt)
+            scheduler.setParent(row?.parentRowID, of: rowID)
         }
     }
 

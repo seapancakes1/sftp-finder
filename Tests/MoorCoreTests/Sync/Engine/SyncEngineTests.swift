@@ -780,6 +780,25 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertEqual(next.timeIntervalSince(clock.now), 5 * 60, accuracy: 1)
     }
 
+    func test_subfoldersOfAFolderInUseArePolledAtTheHotRate() async throws {
+        let items = try await engine.enumerateContainer(.server(server.id))
+        let mods = try child("mods", in: items)
+        _ = try await engine.enumerateContainer(mods.id)
+        await engine.setMaterializedContainers([.server(server.id), mods.id])
+        await engine.waitForScans()
+
+        // An hour later the user is back in the server folder, not in mods.
+        clock.advance(3_600)
+        _ = try await engine.enumerateContainer(.server(server.id))
+        await engine.waitForScans()
+        fs.write("/srv/mods/b.jar", "BB")
+        clock.advance(5)
+        fs.resetCalls()
+        await engine.tick()
+        await engine.waitForScans()
+        XCTAssertTrue(fs.calls.contains("list /srv/mods"), "calls: \(fs.calls)")
+    }
+
     func test_hotFoldersKeepTheExtensionAwake() async throws {
         _ = try await engine.enumerateContainer(.server(server.id))
         await engine.waitForScans()

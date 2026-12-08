@@ -11,8 +11,10 @@ import Foundation
 /// explicit refreshes.
 ///
 /// Tiers (all intervals measured from the last scan):
-/// - **hot**: activity within `hotWindow`. Starts at `hotBaseInterval` and
-///   backs off ×1.5 per unchanged scan up to `hotMaxInterval`. Any detected
+/// - **hot**: activity within `hotWindow`, in the folder or its parent (the
+///   user is likely to open a subfolder next, and browsing one in Finder
+///   doesn't reach the extension). Starts at `hotBaseInterval` and backs
+///   off ×1.5 per unchanged scan up to `hotMaxInterval`. Any detected
 ///   change or new activity resets the backoff.
 /// - **warm**: activity within `warmWindow`. Every `warmInterval`.
 /// - **cold**: everything else that's tracked (materialized). Every
@@ -46,6 +48,8 @@ public struct ScanScheduler: Sendable {
         var lastActivity: Date?
         var unchangedStreak: Int = 0
         var forced = false
+        /// The folder's parent, when known: its activity makes this one hot.
+        var parentRowID: Int64?
     }
 
     struct ServerBackoff: Sendable, Equatable {
@@ -93,6 +97,11 @@ public struct ScanScheduler: Sendable {
         if let activeAt, entries[rowID]?.lastActivity.map({ $0 < activeAt }) ?? true {
             entries[rowID]?.lastActivity = activeAt
         }
+    }
+
+    /// Records a tracked folder's parent (see the hot tier).
+    public mutating func setParent(_ parentRowID: Int64?, of rowID: Int64) {
+        entries[rowID]?.parentRowID = parentRowID
     }
 
     public mutating func untrack(rowID: Int64) {
@@ -188,7 +197,8 @@ public struct ScanScheduler: Sendable {
     func interval(for entry: Entry, at now: Date) -> TimeInterval {
         if entry.forced || entry.lastScan == nil { return 0 }
         let age = entry.lastActivity.map { now.timeIntervalSince($0) } ?? .infinity
-        if age < policy.hotWindow {
+        let parentAge = entry.parentRowID.flatMap { entries[$0]?.lastActivity }.map { now.timeIntervalSince($0) } ?? .infinity
+        if age < policy.hotWindow || parentAge < policy.hotWindow {
             let grown = policy.hotBaseInterval * pow(policy.hotBackoffFactor, Double(entry.unchangedStreak))
             return min(grown, policy.hotMaxInterval)
         }

@@ -67,6 +67,21 @@ final class ScanSchedulerTests: XCTestCase {
         XCTAssertTrue(s.hasHotActivity(at: t0.addingTimeInterval(60)))
     }
 
+    func test_aFolderIsHotWhileItsParentIs() {
+        var s = ScanScheduler()
+        // Parent 1 just used; child 2 last used an hour ago; 3 unrelated.
+        s.noteActivity(rowID: 1, serverID: server, at: t0)
+        s.track(rowID: 2, serverID: server, scannedAt: t0, activeAt: t0.addingTimeInterval(-3_600))
+        s.setParent(1, of: 2)
+        s.track(rowID: 3, serverID: server, scannedAt: t0, activeAt: t0.addingTimeInterval(-600))
+        s.recordScan(rowID: 1, at: t0, changed: false)
+        XCTAssertEqual(Set(due(s, at: 6)), [1, 2], "child polled at the hot rate (6 s after one unchanged scan for 1, 4 s base for 2)")
+        // Once the parent cools down, the child goes back to its own tier.
+        s.recordScan(rowID: 2, at: t0.addingTimeInterval(200), changed: false)
+        XCTAssertFalse(due(s, at: 230).contains(2))
+        XCTAssertTrue(due(s, at: 200 + 300).contains(2), "cold again: 5 min")
+    }
+
     func test_nextScanDate() {
         var s = ScanScheduler()
         XCTAssertNil(s.nextScanDate(at: t0))
