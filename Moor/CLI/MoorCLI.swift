@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import MoorCore
 
@@ -7,11 +8,18 @@ import MoorCore
 ///     Moor --cli add --nickname N --host H [--port P] --user U [--path /dir]
 ///                    [--protocol sftp|ftp|ftps] [--own-location]
 ///                    (--key-stdin | --password-stdin)
+///     Moor --cli clone --id UUID [--nickname N] [--path /dir [--create-path]] [--own-location]
 ///     Moor --cli remove --id UUID
 ///     Moor --cli status --id UUID
 ///     Moor --cli rescan --id UUID [--path /dir]
 ///     Moor --cli finder-path --id UUID [--path /dir]
 ///     Moor --cli migrate
+///     Moor --cli ls|hash|rm|mkdir --id UUID --path /file-or-dir
+///     Moor --cli put --id UUID --path /file --from LOCALFILE
+///
+/// `ls`, `hash`, `put`, `rm` and `mkdir` talk to the server directly (their
+/// own sessions, not Finder's), so scripts can check Finder against the
+/// server. `--path` is absolute on the server.
 ///
 /// It runs as the app binary, so it has the app's Keychain group, App
 /// Group and File Provider access. A key passed with `--key-stdin` is
@@ -49,11 +57,13 @@ enum MoorCLI {
         switch command {
         case "list": try list()
         case "add": try await add(options)
+        case "clone": try await clone(options)
         case "remove": try await remove(options)
         case "status": try status(options)
         case "rescan": try await rescan(options)
         case "finder-path": try await finderPath(options)
         case "migrate": try await migrate()
+        case "ls", "hash", "put", "rm", "mkdir": try await serverCommand(command, options)
         case "help", "--help", "-h": print(usage)
         default: throw CLIError.usage("unknown command '\(command)'\n\(usage)")
         }
@@ -64,11 +74,15 @@ enum MoorCLI {
       list
       add --nickname N --host H [--port P] --user U [--path DIR] [--protocol sftp|ftp|ftps]
           [--own-location] (--key-stdin | --password-stdin)
+      clone --id UUID [--nickname N] [--path DIR [--create-path]] [--own-location]
       remove --id UUID
       status --id UUID
       rescan --id UUID [--path DIR]
       finder-path --id UUID [--path DIR]
       migrate
+      ls [--recursive] --id UUID --path SERVERPATH
+      hash|rm|mkdir --id UUID --path SERVERPATH
+      put --id UUID --path SERVERPATH --from LOCALFILE
     """
 
     // MARK: - Commands
@@ -161,6 +175,161 @@ enum MoorCLI {
         try await syncDomains()
         ConnectionChangeNotifier.post()
         print(id.uuidString)
+    }
+
+    /// A copy of a saved connection (new id), with its secrets and trusted
+    /// host key copied inside the app — for a scratch root on a real
+    /// server without retyping or exposing credentials.
+    private static func clone(_ options: Options) async throws {
+        let source = try lookup(options)
+        let id = UUID()
+        let vault = CredentialVault()
+        var authentication = source.authentication
+        switch source.authentication {
+        case .password:
+            try vault.setPassword(try vault.password(for: source.id), for: id)
+            authentication = .password(keychainReference: id.uuidString)
+        case .privateKey(let path, let passphraseRef):
+            guard let pem = try vault.privateKeyMaterial(for: source.id) else {
+                throw CLIError(message: "this connection's key isn't saved in the Keychain yet; choose the key again in Moor first")
+            }
+            try vault.setPrivateKey(pem: pem, for: id)
+            if passphraseRef != nil, let passphrase = try vault.passphrase(for: source.id) {
+                try vault.setPassphrase(passphrase, for: id)
+            }
+            authentication = .privateKey(path: path, passphraseKeychainReference: passphraseRef == nil ? nil : id.uuidString)
+        }
+        let knownHosts = KnownHostStore()
+        if let trusted = try knownHosts.host(for: source.id) {
+            try knownHosts.trust(KnownHost(
+                connectionID: id,
+                fingerprintSHA256: trusted.fingerprintSHA256,
+                algorithm: trusted.algorithm,
+                host: trusted.host,
+                port: trusted.port
+            ))
+        }
+        let copy = ServerConnection(
+            id: id,
+            nickname: options.value("nickname") ?? "\(source.nickname) copy",
+            networkProtocol: source.networkProtocol,
+            host: source.host,
+            port: source.port,
+            username: source.username,
+            authentication: authentication,
+            defaultRemotePath: options.value("path") ?? source.defaultRemotePath,
+            finderPresentation: options.flag("own-location") ? .ownLocation : .umbrella
+        )
+        do {
+            if options.flag("create-path"), let path = copy.defaultRemotePath {
+                try await createDirectory(path, on: copy)
+            }
+            try await PersistentConnectionManager(store: try ConnectionStore(), vault: vault).add(copy)
+        } catch {
+            try? vault.removeAll(for: id)
+            try? knownHosts.forget(connectionID: id)
+            throw error
+        }
+        SyncSharedState.bumpCredentialRevision(serverID: id)
+        try await syncDomains()
+        ConnectionChangeNotifier.post()
+        print(id.uuidString)
+    }
+
+    private static func serverCommand(_ command: String, _ options: Options) async throws {
+        let connection = try lookup(options)
+        let path = RemotePath.normalize(try options.required("path"))
+        let vault = CredentialVault()
+        let fileSystem = try RemoteFileSystems.make(connection: connection, credentials: { try vault.resolve(for: connection) })
+        do {
+            switch command {
+            case "ls":
+                let item = try await fileSystem.stat(path)
+                var rows: [[String: Any]] = []
+                var pending: [(String, String)] = item.kind == .directory ? [(path, "")] : []
+                if item.kind != .directory { rows.append(row(item, relative: item.name)) }
+                while let (directory, prefix) = pending.popLast() {
+                    for child in try await fileSystem.list(directory) {
+                        let relative = prefix.isEmpty ? child.name : "\(prefix)/\(child.name)"
+                        rows.append(row(child, relative: relative))
+                        if options.flag("recursive"), child.kind == .directory {
+                            pending.append((child.path, relative))
+                        }
+                    }
+                }
+                try printJSON(rows.sorted { ($0["path"] as? String ?? "") < ($1["path"] as? String ?? "") })
+            case "hash":
+                let local = FileManager.default.temporaryDirectory.appendingPathComponent("moor-cli-\(UUID().uuidString)")
+                defer { try? FileManager.default.removeItem(at: local) }
+                _ = try await fileSystem.download(path, to: local, progress: nil)
+                print(try sha256Hex(of: local))
+            case "put":
+                let from = URL(fileURLWithPath: try options.required("from"))
+                _ = try await fileSystem.upload(from: from, to: path, progress: nil)
+            case "rm":
+                if try await fileSystem.stat(path).kind == .directory {
+                    try await fileSystem.removeRecursively(path)
+                } else {
+                    try await fileSystem.removeFile(path)
+                }
+            case "mkdir":
+                try await createDirectories(path, in: fileSystem)
+            default:
+                break
+            }
+        } catch {
+            await fileSystem.shutdown()
+            throw error
+        }
+        await fileSystem.shutdown()
+    }
+
+    private static func row(_ item: RemoteItem, relative: String) -> [String: Any] {
+        [
+            "path": relative,
+            "name": item.name,
+            "kind": String(describing: item.kind),
+            "size": item.size,
+            "mtime": item.modifiedAt?.timeIntervalSince1970 ?? 0,
+        ]
+    }
+
+    private static func sha256Hex(of url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// `mkdir -p`: creates each missing folder along `path`.
+    private static func createDirectories(_ path: String, in fileSystem: any RemoteFileSystem) async throws {
+        var current = RemotePath.rootPath
+        for component in path.split(separator: "/") {
+            current = RemotePath.appending(String(component), to: current)
+            do {
+                _ = try await fileSystem.createDirectory(current)
+            } catch RemoteError.alreadyExists {
+                guard try await fileSystem.stat(current).kind == .directory else {
+                    throw CLIError(message: "\(current) exists on the server and isn't a folder")
+                }
+            }
+        }
+    }
+
+    /// Creates `path` and any missing parents on the server.
+    private static func createDirectory(_ path: String, on connection: ServerConnection) async throws {
+        let vault = CredentialVault()
+        let fileSystem = try RemoteFileSystems.make(connection: connection, credentials: { try vault.resolve(for: connection) })
+        do {
+            try await createDirectories(RemotePath.normalize(path), in: fileSystem)
+        } catch {
+            await fileSystem.shutdown()
+            throw error
+        }
+        await fileSystem.shutdown()
     }
 
     private static func remove(_ options: Options) async throws {
@@ -257,7 +426,7 @@ enum MoorCLI {
     struct Options {
         private var values: [String: String] = [:]
         private var flags: Set<String> = []
-        private static let flagNames: Set<String> = ["key-stdin", "password-stdin", "own-location"]
+        private static let flagNames: Set<String> = ["key-stdin", "password-stdin", "own-location", "create-path", "recursive"]
 
         init(_ arguments: [String]) throws {
             var index = 0
