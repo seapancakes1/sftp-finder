@@ -66,7 +66,8 @@ struct TestKnownHosts {
     }
 
     func cleanup() {
-        // KnownHostStore keeps everything under one account.
-        try? keychain.remove(account: "moor.knownhosts.v1")
+        // Everything under the throwaway service, whichever account a
+        // late trust write used.
+        try? keychain.removeAllItems()
     }
 }
