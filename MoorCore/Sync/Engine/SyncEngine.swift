@@ -559,6 +559,18 @@ public actor SyncEngine {
         }
     }
 
+    /// The server an item belongs to, if any.
+    public func serverID(for id: SyncItemID) -> UUID? {
+        switch (id, domain) {
+        case (.server(let serverID), .umbrella), (.root, .single(let serverID)):
+            return serverID
+        case (.row(let rowID), _):
+            return (try? store.item(rowID: rowID))?.serverID
+        default:
+            return nil
+        }
+    }
+
     // MARK: - Enumeration
 
     /// Children of a folder. Re-lists it unless a listing is only seconds

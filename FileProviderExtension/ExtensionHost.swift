@@ -1,0 +1,307 @@
+import AppKit
+import FileProvider
+import os
+import MoorCore
+
+/// Builds and owns the sync engine for one domain, and connects it to the
+/// rest of the system:
+/// - connection records (shared Keychain, via `ConnectionStore`);
+/// - one remote session pool per server;
+/// - working-set signals and `signalErrorResolved` (NSFileProviderManager);
+/// - shared state with the app (App Group): status out, rescan requests in;
+/// - plugin delete protection.
+final class ExtensionHost: @unchecked Sendable {
+    let domain: NSFileProviderDomain
+    let kind: SyncDomainKind
+    let engine: SyncEngine
+
+    private struct Pool {
+        var fingerprint: String
+        var fileSystem: any RemoteFileSystem
+    }
+
+    private struct State {
+        var pools: [UUID: Pool] = [:]
+        var lastReload: Date?
+        var handledRescans: [UUID: Date] = [:]
+        var readyTask: Task<Void, Never>?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let vault = CredentialVault()
+    private let startedAt = Date()
+
+    /// Builds the remote file system for a connection.
+    /// TODO(R1 merge): replace the placeholder with
+    /// `RemoteFileSystems.makePool(connection:credentials:knownHosts:)`.
+    static var makeFileSystem: @Sendable (ServerConnection, ResolvedCredentials) throws -> any RemoteFileSystem = { _, _ in
+        UnavailableFileSystem(error: .other("The v2 remote layer isn't linked yet."))
+    }
+
+    init(domain: NSFileProviderDomain) {
+        self.domain = domain
+        self.kind = SyncDomainKind(domainIdentifier: domain.identifier.rawValue) ?? .umbrella
+        let store = Self.openStore(for: domain)
+        let signaler = ManagerSignaler(domain: domain)
+        let hooks = SyncEngineHooks(
+            protectionReason: { serverID, path in Self.protectionReason(serverID: serverID, path: path) },
+            protectedDeleteAttempted: { serverID, path, _ in Self.openDeleteRequest(serverID: serverID, path: path) },
+            statusChanged: { serverID, status in SyncSharedState.publish(status, for: serverID) }
+        )
+        self.engine = SyncEngine(domain: kind, store: store, signaler: signaler, hooks: hooks)
+    }
+
+    /// Loads the configuration and starts polling. Every File Provider
+    /// callback awaits `ready()` first, so none of them runs against an
+    /// engine that doesn't know its servers yet.
+    func start() {
+        let task = Task { [self] in
+            await reloadConfiguration(force: true)
+            await engine.start()
+            if let manager = NSFileProviderManager(for: domain) {
+                await MaterializedSetReader.refresh(manager: manager, engine: engine)
+            }
+        }
+        state.withLock { $0.readyTask = task }
+    }
+
+    func ready() async -> SyncEngine {
+        let task = state.withLock { $0.readyTask }
+        await task?.value
+        return engine
+    }
+
+    func shutdown() {
+        Task { [engine] in await engine.stop() }
+        let pools = state.withLock { state -> [Pool] in
+            let all = Array(state.pools.values)
+            state.pools.removeAll()
+            return all
+        }
+        Task {
+            for pool in pools { await Self.retire(pool.fileSystem) }
+        }
+    }
+
+    /// Called at the start of every working-set enumeration: the app signals
+    /// the working set after it changes settings or requests a rescan.
+    func prepareForWorkingSet() async {
+        _ = await ready()
+        await reloadConfiguration(force: false)
+        await consumeRescanRequests()
+    }
+
+    // MARK: - Store
+
+    private static func openStore(for domain: NSFileProviderDomain) -> MetadataStore {
+        if let manager = NSFileProviderManager(for: domain) {
+            do {
+                let directory = try manager.stateDirectoryURL()
+                let url = directory.appendingPathComponent("metadata-v2.sqlite")
+                do {
+                    return try MetadataStore(url: url)
+                } catch {
+                    // A damaged index is only a cache of the server. Start over;
+                    // the new epoch makes the system re-enumerate.
+                    MoorLog.fileProvider.error("Metadata store unusable, recreating: \(String(describing: error), privacy: .public)")
+                    for suffix in ["", "-wal", "-shm"] {
+                        try? FileManager.default.removeItem(at: URL(fileURLWithPath: url.path + suffix))
+                    }
+                    if let store = try? MetadataStore(url: url) { return store }
+                }
+            } catch {
+                MoorLog.fileProvider.error("No state directory: \(String(describing: error), privacy: .public)")
+            }
+        }
+        do {
+            return try MetadataStore(url: nil)
+        } catch {
+            // An in-memory SQLite database failing to open means the process
+            // is out of memory; nothing sensible remains to do.
+            fatalError("Couldn't open an in-memory metadata store: \(error)")
+        }
+    }
+
+    // MARK: - Configuration
+
+    func reloadConfiguration(force: Bool) async {
+        let now = Date()
+        let shouldRun = state.withLock { state -> Bool in
+            if !force, let last = state.lastReload, now.timeIntervalSince(last) < 3 { return false }
+            state.lastReload = now
+            return true
+        }
+        guard shouldRun else { return }
+
+        let connections: [ServerConnection]
+        do {
+            connections = try ConnectionStore().load()
+        } catch {
+            // Never treat an unreadable list as an empty one: that would
+            // delete every server folder from Finder.
+            MoorLog.fileProvider.error("Couldn't read connections: \(String(describing: error), privacy: .public)")
+            return
+        }
+        let relevant = connections.filter { connection in
+            switch kind {
+            case .umbrella: return connection.finderPresentation == .umbrella
+            case .single(let id): return connection.id == id
+            }
+        }
+
+        var servers: [SyncServer] = []
+        var fileSystems: [UUID: any RemoteFileSystem] = [:]
+        var retired: [any RemoteFileSystem] = []
+        for connection in relevant {
+            let fingerprint = Self.fingerprint(of: connection)
+            let existing = state.withLock { $0.pools[connection.id] }
+            if let existing, existing.fingerprint == fingerprint {
+                fileSystems[connection.id] = existing.fileSystem
+            } else {
+                let fileSystem = buildFileSystem(for: connection)
+                fileSystems[connection.id] = fileSystem
+                state.withLock { $0.pools[connection.id] = Pool(fingerprint: fingerprint, fileSystem: fileSystem) }
+                if let existing { retired.append(existing.fileSystem) }
+            }
+            servers.append(SyncServer(
+                id: connection.id,
+                displayName: connection.nickname,
+                rootPath: connection.defaultRemotePath.map(RemotePath.normalize) ?? RemotePath.rootPath,
+                settingsFingerprint: fingerprint
+            ))
+        }
+        let keep = Set(relevant.map(\.id))
+        retired += state.withLock { state -> [any RemoteFileSystem] in
+            let gone = state.pools.filter { !keep.contains($0.key) }
+            for id in gone.keys { state.pools.removeValue(forKey: id) }
+            return gone.values.map(\.fileSystem)
+        }
+
+        do {
+            try await engine.configure(servers: servers, fileSystems: fileSystems)
+            MoorLog.fileProvider.info("Configured \(servers.count, privacy: .public) server(s) for \(self.domain.identifier.rawValue, privacy: .public)")
+        } catch {
+            MoorLog.fileProvider.error("configure failed: \(String(describing: error), privacy: .public)")
+        }
+        for fileSystem in retired {
+            await Self.retire(fileSystem)
+        }
+    }
+
+    private func buildFileSystem(for connection: ServerConnection) -> any RemoteFileSystem {
+        do {
+            let credentials = try vault.resolve(for: connection)
+            return try Self.makeFileSystem(connection, credentials)
+        } catch let error as RemoteError {
+            return UnavailableFileSystem(error: error)
+        } catch {
+            MoorLog.fileProvider.error("Couldn't build sessions for \(connection.id, privacy: .public): \(String(describing: error), privacy: .public)")
+            return UnavailableFileSystem(error: .authenticationFailed("Moor couldn't read this server's saved credentials."))
+        }
+    }
+
+    /// Everything that requires new sessions when it changes. Nickname and
+    /// remote path aren't included; the engine handles those changes itself.
+    private static func fingerprint(of connection: ServerConnection) -> String {
+        let revision = SyncSharedState.credentialRevision(serverID: connection.id)
+        return [
+            connection.networkProtocol.rawValue,
+            connection.host,
+            String(connection.port),
+            connection.username,
+            String(describing: connection.authentication),
+            String(revision)
+        ].joined(separator: "|")
+    }
+
+    private static func retire(_ fileSystem: any RemoteFileSystem) async {
+        if let closable = fileSystem as? ShutdownCapable {
+            await closable.shutdown()
+        }
+    }
+
+    // MARK: - Rescan requests
+
+    private func consumeRescanRequests() async {
+        let ids = state.withLock { Array($0.pools.keys) }
+        var any = false
+        for id in ids {
+            guard let request = SyncSharedState.rescanRequest(for: id) else { continue }
+            // A request from before this process started was most likely
+            // what launched it; honour anything from the last minute.
+            let handledUpTo = state.withLock { $0.handledRescans[id] } ?? startedAt.addingTimeInterval(-60)
+            guard request.requestedAt > handledUpTo else { continue }
+            state.withLock { $0.handledRescans[id] = request.requestedAt }
+            any = true
+            if request.paths.isEmpty {
+                await engine.requestRescan(serverID: id, path: nil)
+            } else {
+                for path in request.paths {
+                    await engine.requestRescan(serverID: id, path: path)
+                }
+            }
+        }
+        if any { await engine.tick() }
+    }
+
+    // MARK: - Delete protection
+
+    private static func protectionReason(serverID: UUID, path: String) -> String? {
+        let registry = ProtectedPathRegistry()
+        let enabled = PluginEnabledStore()
+        let active = registry.protectedPaths(connectionID: serverID)
+            .filter { enabled.isEnabled(pluginID: $0.pluginID, default: true) }
+        guard let match = ProtectedPathMatcher.match(deletePath: path, against: active) else { return nil }
+        return "Moor is protecting “\(match.humanName)”. Open Moor to delete it safely."
+    }
+
+    /// Hands a refused delete to the app's guided flow (backup, then delete).
+    /// The user just tried to delete something, so bringing Moor forward is
+    /// expected here.
+    private static func openDeleteRequest(serverID: UUID, path: String) {
+        let registry = ProtectedPathRegistry()
+        let match = ProtectedPathMatcher.match(deletePath: path, against: registry.protectedPaths(connectionID: serverID))
+        var components = URLComponents()
+        components.scheme = "moor"
+        components.host = "delete-request"
+        components.queryItems = [
+            URLQueryItem(name: "server", value: serverID.uuidString),
+            URLQueryItem(name: "path", value: path),
+            URLQueryItem(name: "reason", value: match?.reason ?? "")
+        ]
+        guard let url = components.url else { return }
+        NSWorkspace.shared.open(url)
+    }
+}
+
+/// Pools that hold sessions implement this so the host can close them.
+protocol ShutdownCapable {
+    func shutdown() async
+}
+
+/// `SyncSignaling` backed by `NSFileProviderManager`.
+struct ManagerSignaler: SyncSignaling {
+    let domain: NSFileProviderDomain
+
+    func signalWorkingSet() async {
+        guard let manager = NSFileProviderManager(for: domain) else { return }
+        do {
+            try await manager.signalEnumerator(for: .workingSet)
+        } catch {
+            MoorLog.fileProvider.error("signal(workingSet) failed: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    func signalErrorsResolved() async {
+        guard let manager = NSFileProviderManager(for: domain) else { return }
+        for code in [NSFileProviderError.Code.serverUnreachable, .notAuthenticated, .cannotSynchronize] {
+            do {
+                try await manager.signalErrorResolved(NSFileProviderError(code))
+            } catch {
+                MoorLog.fileProvider.error("signalErrorResolved(\(code.rawValue, privacy: .public)) failed: \(String(describing: error), privacy: .public)")
+            }
+        }
+        await signalWorkingSet()
+    }
+}
+
