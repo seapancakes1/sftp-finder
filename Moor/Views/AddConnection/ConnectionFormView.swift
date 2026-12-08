@@ -63,6 +63,11 @@ struct ConnectionFormView: View {
                 TextField("Default path (optional)", text: $form.defaultRemotePath)
                     .autocorrectionDisabled()
                     .focused($focusedField, equals: .defaultPath)
+                Picker("Show in Finder", selection: $form.finderPresentation) {
+                    Text("Inside the Moor folder").tag(FinderPresentation.umbrella)
+                    Text("As its own location").tag(FinderPresentation.ownLocation)
+                }
+                .help("Its own location puts this server directly in Finder's sidebar, under Locations.")
             }
 
             Section("Authentication") {

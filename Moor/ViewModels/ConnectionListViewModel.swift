@@ -181,11 +181,10 @@ final class ConnectionListViewModel: ObservableObject {
         Task { [weak self] in
             await self?.refresh()
         }
-        // 30s ticker for relative-time labels and to pick up FPE-written
-        // sync failures that didn't trigger a URL open (e.g. failures that
-        // happened just before the user focused the app). Cheap — just
-        // bumps two integers.
-        freshnessTimer = Timer.publish(every: 30, on: .main, in: .common)
+        // Re-reads the sync status the extension publishes to the App Group
+        // (health, last contact) and keeps relative-time labels current.
+        // Cheap: it only bumps two integers; views re-read on change.
+        freshnessTimer = Timer.publish(every: 10, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
                 self?.freshnessTick &+= 1
@@ -200,12 +199,40 @@ final class ConnectionListViewModel: ObservableObject {
         self.init(manager: PersistentConnectionManager(store: store))
     }
 
+    private var refreshTask: Task<Void, Never>?
+
+    /// Reloads the connection list and makes sure the File Provider domains
+    /// match it. Concurrent callers (several fire at launch) share one run.
+    /// It never logs in to servers: the extension owns server health and
+    /// publishes it (`SyncSharedState`), so there's no per-launch login storm.
     func refresh() async {
-        connections = await manager.list()
-        await bootstrapDomainsOnce()
-        refreshAllStatuses()
-        refreshStaleDetectionCaches()
-        scheduleBackgroundUpdateChecks()
+        if let running = refreshTask {
+            await running.value
+            return
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.connections = await self.manager.list()
+            await self.bootstrapDomainsOnce()
+            await self.syncDomains()
+            self.freshnessTick &+= 1
+            self.refreshStaleDetectionCaches()
+            self.scheduleBackgroundUpdateChecks()
+        }
+        refreshTask = task
+        await task.value
+        refreshTask = nil
+    }
+
+    /// Registers or removes per-server Finder locations to match
+    /// `finderPresentation`, then asks every extension to reload settings.
+    private func syncDomains() async {
+        do {
+            try await domains.syncDomains(connections: connections)
+        } catch {
+            MoorLog.app.error("syncDomains failed: \(String(describing: error), privacy: .public)")
+        }
+        await domains.signalMoorRootRefresh()
     }
 
     // MARK: - Background mod update check (M10)
@@ -479,7 +506,11 @@ final class ConnectionListViewModel: ObservableObject {
     /// (or missing). Fire-and-forget — status dots update as each check lands.
     /// Skips connections already being tested, and throttles per-connection so
     /// rapid `.active` scene-phase transitions don't re-hammer servers.
+    /// Re-reads the extension's published status. Logging in to every
+    /// server to check reachability is the extension's job now.
     func refreshAllStatuses(force: Bool = false) {
+        freshnessTick &+= 1
+        guard force else { return }
         let now = Date()
         let targets = connections.filter { conn in
             if inFlightStatusChecks.contains(conn.id) { return false }
@@ -530,14 +561,9 @@ final class ConnectionListViewModel: ObservableObject {
             try vault.setPassphrase(passphrase, for: connection.id)
         }
         try await manager.add(connection)
-        // First-add bootstraps the umbrella domain; subsequent adds are
-        // no-ops. A single root-signal is enough for Finder to re-enumerate
-        // the server list — no domain tear-down, so Finder doesn't flicker
-        // and any materialized/pinned state on other connections survives.
-        // Settings → Reset Finder Registration remains the escape hatch for
-        // genuine cache corruption.
-        try? await domains.ensureMoorDomainRegistered()
-        await domains.signalMoorRootRefresh()
+        SyncSharedState.bumpCredentialRevision(serverID: connection.id)
+        // refresh() registers any own-location domain and signals every
+        // extension to reload its server list.
         await refresh()
         // First-add auto-test: runs Test Connection in the background so
         // plugin ServerTypeDetectors (e.g. Minecraft) fire without the user
@@ -556,12 +582,16 @@ final class ConnectionListViewModel: ObservableObject {
             try vault.setPassphrase(passphrase, for: connection.id)
         }
         try await manager.update(connection)
-        // Nickname changes affect the server folder's display name. Signal
-        // both the root (in case the alphabetical order shifts) and the
-        // server subfolder itself.
-        await domains.signalMoorRootRefresh()
-        await domains.signalServerRefresh(for: connection.id)
+        if password != nil || passphrase != nil {
+            // Credentials live in the Keychain, outside the connection
+            // record; this tells the extension to rebuild its sessions.
+            SyncSharedState.bumpCredentialRevision(serverID: connection.id)
+        }
+        // refresh() moves the server between Finder locations if
+        // `finderPresentation` changed and makes the extension reload
+        // (nickname, root path, credentials).
         await refresh()
+        await domains.signalServerRefresh(for: connection.id)
     }
 
     func remove(id: UUID) async throws {
@@ -573,13 +603,10 @@ final class ConnectionListViewModel: ObservableObject {
         statusStore.clear(connectionID: id)
         syncFailureStore.clearAll(connectionID: id)
         enumerationStore.clear(connectionID: id)
-        // Evict the specific server subtree so fileproviderd drops its
-        // cached children, then re-enumerate the root so the deleted server
-        // disappears from Finder. No full domain reset — materialized state
-        // for other connections survives. Settings → Reset Finder
-        // Registration remains available if a ghost item ever slips through.
+        try? vault.removeAll(for: id)
+        // The extension drops the server's items when it reloads its
+        // settings; refresh() also removes an own-location domain.
         await domains.evictRemovedServer(connectionID: id)
-        await domains.signalMoorRootRefresh()
         await refresh()
     }
 
@@ -608,8 +635,35 @@ final class ConnectionListViewModel: ObservableObject {
         freshnessTick &+= 1
     }
 
+    /// The newer of two signals: the extension's observed sync health
+    /// (published continuously while Finder uses the server) and the app's
+    /// own last Test Connection.
     func status(for connection: ServerConnection) -> ConnectionStatus {
-        statuses[connection.id] ?? .disconnected
+        let _ = freshnessTick
+        let own = statuses[connection.id]
+        if case .connecting = own { return .connecting }
+        guard let sync = SyncSharedState.status(for: connection.id), sync.health != .unknown else {
+            return own ?? .disconnected
+        }
+        if let ownAt = lastStatusCheckAt[connection.id], let own, ownAt > sync.updatedAt {
+            return own
+        }
+        switch sync.health {
+        case .connected:
+            return .connected(since: sync.lastContact ?? sync.updatedAt)
+        case .offline:
+            return .failed(message: sync.message ?? "The server can't be reached.")
+        case .signInProblem:
+            return .failed(message: sync.message ?? "The server rejected Moor's sign-in.")
+        case .unknown:
+            return own ?? .disconnected
+        }
+    }
+
+    /// The extension's sync status for a server, if it has published one.
+    func syncStatus(for connectionID: UUID) -> ServerSyncStatus? {
+        let _ = freshnessTick
+        return SyncSharedState.status(for: connectionID)
     }
 
     // MARK: - Sync failures + last-synced surface
@@ -652,7 +706,7 @@ final class ConnectionListViewModel: ObservableObject {
         // Re-read freshness tick as a hint to the SwiftUI dependency tracker
         // so views observing this method recompute when the ticker fires.
         let _ = freshnessTick
-        return enumerationStore.lastEnumerated(connectionID: connectionID)
+        return SyncSharedState.status(for: connectionID)?.lastContact
     }
 
     /// Single mutation point for connection status so the in-memory view-model
@@ -663,8 +717,8 @@ final class ConnectionListViewModel: ObservableObject {
     /// makes Finder re-read that item immediately.
     private func setStatus(_ status: ConnectionStatus, for connectionID: UUID) {
         statuses[connectionID] = status
-        statusStore.write(status.storeSnapshot, connectionID: connectionID)
-        Task { await domains.signalMoorRootRefresh() }
+        if case .connecting = status { return }
+        lastStatusCheckAt[connectionID] = Date()
     }
 
     /// Attempts a test connection and tracks status transitions so the UI can

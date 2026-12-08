@@ -28,6 +28,7 @@ final class ConnectionFormModel: ObservableObject {
     @Published var portText: String = "22"
     @Published var username: String = ""
     @Published var defaultRemotePath: String = ""
+    @Published var finderPresentation: FinderPresentation = .umbrella
 
     @Published var authKind: AuthKind = .password
     @Published var password: String = ""
@@ -55,6 +56,7 @@ final class ConnectionFormModel: ObservableObject {
         portText = String(existing.port)
         username = existing.username
         defaultRemotePath = existing.defaultRemotePath ?? ""
+        finderPresentation = existing.finderPresentation
         switch existing.authentication {
         case .password:
             authKind = .password
@@ -114,7 +116,8 @@ final class ConnectionFormModel: ObservableObject {
             port: resolvedPort,
             username: username.trimmingCharacters(in: .whitespaces),
             authentication: auth,
-            defaultRemotePath: defaultRemotePath.isEmpty ? nil : defaultRemotePath
+            defaultRemotePath: defaultRemotePath.isEmpty ? nil : defaultRemotePath,
+            finderPresentation: finderPresentation
         )
     }
 

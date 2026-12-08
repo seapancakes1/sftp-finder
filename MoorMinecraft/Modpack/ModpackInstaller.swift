@@ -193,6 +193,10 @@ public actor ModpackInstaller {
     private let downloader: any FileDownloading
     private let reader: MRPackReader
     private let modBackup: ModBackup
+    /// Downloads run in parallel; server writes go one at a time. Several
+    /// concurrent file opens on one SFTP session crash NIOSSH (a known
+    /// Citadel issue), and the client here is a single shared session.
+    private let uploadGate = SerialGate()
 
     public init(
         downloader: any FileDownloading = URLSessionDownloader(),
@@ -533,8 +537,15 @@ public actor ModpackInstaller {
                 )
             }
             let remotePath = Self.joining(file.path, under: rootPath)
-            try await Self.ensureParentDirectories(for: remotePath, client: client)
-            try await client.uploadFile(at: localURL, to: remotePath)
+            await uploadGate.acquire()
+            do {
+                try await Self.ensureParentDirectories(for: remotePath, client: client)
+                try await client.uploadFile(at: localURL, to: remotePath)
+                await uploadGate.release()
+            } catch {
+                await uploadGate.release()
+                throw error
+            }
             let parent = RemotePath.parent(of: remotePath)
 
             switch decision.classification {
@@ -626,6 +637,29 @@ public actor ModpackInstaller {
         }
         for dir in segments.reversed() {
             try? await client.createDirectory(at: dir)
+        }
+    }
+}
+
+
+/// FIFO mutual exclusion for async code.
+actor SerialGate {
+    private var busy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        if !busy {
+            busy = true
+            return
+        }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func release() {
+        if waiters.isEmpty {
+            busy = false
+        } else {
+            waiters.removeFirst().resume()
         }
     }
 }

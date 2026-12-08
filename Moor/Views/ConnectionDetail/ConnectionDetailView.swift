@@ -159,41 +159,62 @@ struct ConnectionDetailView: View {
         return !providers.isEmpty
     }
 
-    /// "Last synced 2m ago" inline label + Refresh button. Reads
-    /// `EnumerationTimestampStore` (FPE-written) via the view-model so
-    /// the user has an objective signal of how stale the Finder view is.
-    /// Re-renders on the VM's 30s ticker via `freshnessTick`.
+    /// Finder freshness: the sync extension's observed health and when it
+    /// last heard from the server. While Finder is showing the server, the
+    /// extension re-checks open folders every few seconds, so "checked 3s
+    /// ago" means the Finder view really is current.
     @ViewBuilder
     private var lastSyncedRow: some View {
-        let _ = list.freshnessTick
-        let last = list.lastEnumerated(for: connection.id)
+        let sync = list.syncStatus(for: connection.id)
         HStack(spacing: 6) {
-            Image(systemName: "clock.arrow.circlepath")
+            Image(systemName: freshnessSymbol(sync))
                 .font(.callout)
-                .foregroundStyle(lastSyncedColor(last))
-            Text(lastSyncedText(last))
+                .foregroundStyle(freshnessColor(sync))
+            Text(freshnessText(sync))
                 .font(.callout)
                 .foregroundStyle(.secondary)
+                .help(sync?.message ?? "")
             Button("Refresh") {
                 Task { await list.refreshFinder(connection) }
             }
             .controlSize(.small)
-            .help("Reload this folder in Finder")
+            .help("Re-check this server's folders in Finder now")
         }
         .padding(.top, 2)
     }
 
-    private func lastSyncedText(_ date: Date?) -> String {
-        guard let date else { return "Never synced" }
-        return "Last synced \(RelativeTime.short(date))"
+    private func freshnessText(_ sync: ServerSyncStatus?) -> String {
+        guard let sync else { return "Not opened in Finder yet" }
+        let contact = sync.lastContact.map { "checked \(RelativeTime.short($0))" }
+        switch sync.health {
+        case .connected:
+            return ["Finder is up to date", contact].compactMap { $0 }.joined(separator: " · ")
+        case .offline:
+            return ["Server unreachable", sync.lastContact.map { "last contact \(RelativeTime.short($0))" }]
+                .compactMap { $0 }.joined(separator: " · ")
+        case .signInProblem:
+            return "Sign-in problem: Finder can't update"
+        case .unknown:
+            return contact.map { "Finder \($0)" } ?? "Waiting for Finder"
+        }
     }
 
-    private func lastSyncedColor(_ date: Date?) -> Color {
-        guard let date else { return .red }
-        let elapsed = Date().timeIntervalSince(date)
-        if elapsed < 5 * 60 { return .green }
-        if elapsed < 30 * 60 { return .yellow }
-        return .secondary
+    private func freshnessSymbol(_ sync: ServerSyncStatus?) -> String {
+        switch sync?.health {
+        case .connected: return "checkmark.circle"
+        case .offline: return "wifi.exclamationmark"
+        case .signInProblem: return "key.slash"
+        case .unknown, nil: return "clock.arrow.circlepath"
+        }
+    }
+
+    private func freshnessColor(_ sync: ServerSyncStatus?) -> Color {
+        switch sync?.health {
+        case .connected: return .green
+        case .offline: return .orange
+        case .signInProblem: return .red
+        case .unknown, nil: return .secondary
+        }
     }
 
     /// "Sync Issues" panel — visible only when the FPE has recorded

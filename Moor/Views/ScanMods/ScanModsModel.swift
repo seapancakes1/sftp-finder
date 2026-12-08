@@ -582,7 +582,8 @@ final class ScanModsModel: ObservableObject {
     ) async -> [RemoteFile] {
         let entries = (try? await client.listDirectory(at: modsPath)) ?? []
         let byName = Dictionary(
-            uniqueKeysWithValues: entries.map { ($0.path, $0) }
+            entries.map { ($0.path, $0) },
+            uniquingKeysWith: { first, _ in first }
         )
         return paths.compactMap { byName[$0] }
     }
@@ -725,6 +726,16 @@ final class ScanModsModel: ObservableObject {
     /// uploaded into the mods folder. Server-side backup renames handle
     /// backup+removal in one shot; local backup zips the old jars to
     /// Downloads, then the installer does explicit removes.
+    /// Applies removals and updates without ever leaving a mod missing or
+    /// doubled up:
+    /// 1. Download and verify every update locally. Nothing on the server
+    ///    has changed yet; a failed download just drops that update.
+    /// 2. Upload each verified jar under a hidden temporary name beside its
+    ///    target. A failed upload drops that update, and its old jar stays.
+    /// 3. Back up, then remove, the old jars: requested removals plus
+    ///    updates that staged. If the backup fails, stop: delete the staged
+    ///    uploads and change nothing else.
+    /// 4. Rename each staged jar to its real name.
     private func applyChanges() async {
         let toRemove = rows.filter { $0.shouldRemove }
         let toUpdate = rows.filter { $0.shouldUpdate && $0.latestVersion != nil }
@@ -746,23 +757,63 @@ final class ScanModsModel: ObservableObject {
             )
             try await client.connect()
 
-            // Both removes and update-targets share the same backup path.
-            // For updates, the "old jar" is what gets backed up; the new
-            // jar is uploaded afterward under its own filename.
-            let allOldTargets: [ModUpdatePlan.BackupTarget] =
-                (toRemove + toUpdate).map {
-                    ModUpdatePlan.BackupTarget(remotePath: $0.remotePath, filename: $0.filename)
-                }
             var failures: [SummaryDisplay.FailureRow] = []
             var backupArchiveURL: URL? = nil
             var serverBackupPath: String? = nil
 
-            if !allOldTargets.isEmpty {
+            // 1–2. Prepare updates: download, verify, stage under a hidden name.
+            struct Staged {
+                let row: Row
+                let tempPath: String
+                let finalPath: String
+            }
+            var staged: [Staged] = []
+            if !toUpdate.isEmpty {
+                let downloader = URLSessionDownloader()
+                phase = .applying(step: .downloadingUpdates, done: 0, total: toUpdate.count)
+                for (idx, row) in toUpdate.enumerated() {
+                    if Task.isCancelled { break }
+                    guard let info = row.latestVersion else { continue }
+                    phase = .applying(step: .downloadingUpdates, done: idx, total: toUpdate.count)
+                    let parent = (row.remotePath as NSString).deletingLastPathComponent
+                    let finalPath = Self.joining(info.filename, under: parent)
+                    let tempPath = Self.joining(RemoteTempNaming.temporaryName(for: info.filename), under: parent)
+                    do {
+                        let localURL = try await downloader.download(info.downloadURL)
+                        defer { try? FileManager.default.removeItem(at: localURL) }
+                        guard try HashVerifier.verifySHA512(of: localURL, matches: info.sha512) else {
+                            failures.append(SummaryDisplay.FailureRow(
+                                path: row.remotePath,
+                                reason: "The download was corrupted, so this mod wasn't updated."
+                            ))
+                            continue
+                        }
+                        phase = .applying(step: .uploadingUpdates, done: idx, total: toUpdate.count)
+                        try await client.uploadFile(at: localURL, to: tempPath)
+                        staged.append(Staged(row: row, tempPath: tempPath, finalPath: finalPath))
+                    } catch {
+                        try? await client.remove(at: tempPath)
+                        failures.append(SummaryDisplay.FailureRow(
+                            path: row.remotePath,
+                            reason: "Update failed, the current version was kept: \(HumanErrorFormatter.describe(error))"
+                        ))
+                    }
+                }
+            }
+
+            // 3. Back up and remove old jars: removals plus staged updates.
+            let oldRows = toRemove + staged.map(\.row)
+            let allOldTargets = oldRows.map {
+                ModUpdatePlan.BackupTarget(remotePath: $0.remotePath, filename: $0.filename)
+            }
+            var oldJarsRemoved = allOldTargets.isEmpty
+            if !allOldTargets.isEmpty && !Task.isCancelled {
+                phase = .applying(step: .backingUp, done: 0, total: allOldTargets.count)
                 if serverSideBackup {
-                    phase = .applying(step: .backingUp, done: 0, total: allOldTargets.count)
                     let backupsRoot = Self.joining("backups", under: resolvedMinecraftRootPath())
                     let subfolder = ModBackup.suggestedServerBackupSubfolder(kind: "scan")
                     do {
+                        // Moves the old jars into the backup folder.
                         let result = try await modBackup.moveToServerBackup(
                             targets: allOldTargets,
                             client: client,
@@ -775,21 +826,15 @@ final class ScanModsModel: ObservableObject {
                             }
                         )
                         serverBackupPath = result.directoryPath
-                        // Keep the N most-recent scan backups, prune the
-                        // rest. Best-effort — failures are logged, never
-                        // fail the apply. Errors are never user-facing.
-                        _ = await BackupRotation().apply(
-                            rootBackupsPath: backupsRoot,
-                            client: client
-                        )
+                        oldJarsRemoved = true
+                        _ = await BackupRotation().apply(rootBackupsPath: backupsRoot, client: client)
                     } catch {
                         failures.append(SummaryDisplay.FailureRow(
                             path: "<backup>",
-                            reason: "Server-side backup failed: \(HumanErrorFormatter.describe(error))"
+                            reason: "Server-side backup failed, so nothing was removed or updated: \(HumanErrorFormatter.describe(error))"
                         ))
                     }
                 } else {
-                    phase = .applying(step: .backingUp, done: 0, total: allOldTargets.count)
                     let localZipURL = Self.backupDestinationURL(nickname: connection.nickname)
                     do {
                         try await modBackup.backup(
@@ -805,7 +850,6 @@ final class ScanModsModel: ObservableObject {
                         backupArchiveURL = localZipURL
                         phase = .applying(step: .removing, done: 0, total: allOldTargets.count)
                         for (idx, target) in allOldTargets.enumerated() {
-                            if Task.isCancelled { break }
                             do {
                                 try await client.remove(at: target.remotePath)
                             } catch {
@@ -816,72 +860,52 @@ final class ScanModsModel: ObservableObject {
                             }
                             phase = .applying(step: .removing, done: idx + 1, total: allOldTargets.count)
                         }
+                        oldJarsRemoved = true
                     } catch {
                         failures.append(SummaryDisplay.FailureRow(
                             path: "<backup>",
-                            reason: "Local backup failed: \(HumanErrorFormatter.describe(error))"
+                            reason: "Local backup failed, so nothing was removed or updated: \(HumanErrorFormatter.describe(error))"
                         ))
                     }
                 }
             }
 
-            // Updates: download the newer Modrinth jar, SHA-512 verify,
-            // upload under the new filename at the same directory.
+            // 4. Put staged jars in place, or discard them if the old ones
+            //    are still there (a doubled-up mod crashes the server).
             var updatedCount = 0
             var successfullyUpdatedPaths: [String] = []
-            if !toUpdate.isEmpty {
-                let downloader = URLSessionDownloader()
-                phase = .applying(step: .downloadingUpdates, done: 0, total: toUpdate.count)
-                for (idx, row) in toUpdate.enumerated() {
-                    if Task.isCancelled { break }
-                    guard let info = row.latestVersion else { continue }
-                    do {
-                        phase = .applying(step: .downloadingUpdates, done: idx, total: toUpdate.count)
-                        let localURL = try await downloader.download(info.downloadURL)
-                        defer { try? FileManager.default.removeItem(at: localURL) }
-                        let ok = try HashVerifier.verifySHA512(of: localURL, matches: info.sha512)
-                        if !ok {
-                            failures.append(SummaryDisplay.FailureRow(
-                                path: row.remotePath,
-                                reason: "Download was corrupted. Skipped."
-                            ))
-                            continue
-                        }
-                        phase = .applying(step: .uploadingUpdates, done: idx, total: toUpdate.count)
-                        let parent = (row.remotePath as NSString).deletingLastPathComponent
-                        let newRemotePath = Self.joining(info.filename, under: parent)
-                        try await client.uploadFile(at: localURL, to: newRemotePath)
-                        updatedCount += 1
-                        successfullyUpdatedPaths.append(row.remotePath)
-                        // Evict the stale cache entry — next scan sees
-                        // the new file bytes under the new filename and
-                        // freshly classifies.
-                        if let scanCache {
-                            let oldKey = ScanResultCache.Key(filename: row.filename, size: row.size)
-                            await scanCache.remove(oldKey)
-                        }
-                    } catch {
-                        failures.append(SummaryDisplay.FailureRow(
-                            path: row.remotePath,
-                            reason: "Update failed: \(HumanErrorFormatter.describe(error))"
-                        ))
+            for item in staged {
+                guard oldJarsRemoved, !failures.contains(where: { $0.path == item.row.remotePath }) else {
+                    try? await client.remove(at: item.tempPath)
+                    continue
+                }
+                do {
+                    try await client.rename(from: item.tempPath, to: item.finalPath)
+                    updatedCount += 1
+                    successfullyUpdatedPaths.append(item.row.remotePath)
+                    if let scanCache {
+                        await scanCache.remove(ScanResultCache.Key(filename: item.row.filename, size: item.row.size))
                     }
-                    phase = .applying(step: .uploadingUpdates, done: idx + 1, total: toUpdate.count)
+                } catch {
+                    try? await client.remove(at: item.tempPath)
+                    failures.append(SummaryDisplay.FailureRow(
+                        path: item.row.remotePath,
+                        reason: "Couldn't put the new version in place; the old one is in the backup. \(HumanErrorFormatter.describe(error))"
+                    ))
                 }
             }
 
             await client.disconnect()
 
-            // Refresh Finder's view of the mods folder so both removed
-            // and updated jars surface without a manual reload.
             phase = .applying(step: .signalling, done: 0, total: 1)
             let modsParent = Self.joining("mods", under: resolvedMinecraftRootPath())
             await domains.signalPathRefresh(connectionID: connection.id, path: modsParent)
 
-            let removedCount = toRemove.count
-                - failures.filter { failure in
+            let removedCount = oldJarsRemoved
+                ? toRemove.count - failures.filter { failure in
                     toRemove.contains(where: { $0.remotePath == failure.path })
                 }.count
+                : 0
             phase = .done(summary: SummaryDisplay(
                 removed: removedCount,
                 updated: updatedCount,
@@ -890,10 +914,6 @@ final class ScanModsModel: ObservableObject {
                 backupArchiveURL: backupArchiveURL,
                 serverBackupPath: serverBackupPath
             ))
-            // Tell the VM which jars successfully updated so it can
-            // prune them from the background snapshot. The update
-            // banner + sidebar badge will reflect the new (smaller or
-            // empty) count without waiting for the next daily check.
             if !successfullyUpdatedPaths.isEmpty {
                 onSuccessfulUpdates?(successfullyUpdatedPaths)
             }

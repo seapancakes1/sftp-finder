@@ -3,8 +3,16 @@ import MoorCore
 import MoorMinecraft
 
 struct ManualMCFolderSheet: View {
-    @ObservedObject var model: ManualMCFolderModel
+    // Owned by the sheet: created once per presentation. With
+    // @ObservedObject and the model built inline in `.sheet`, every parent
+    // re-render made a fresh model and reset the flow mid-way.
+    @StateObject private var model: ManualMCFolderModel
     let onDismiss: () -> Void
+
+    init(model: @autoclosure @escaping () -> ManualMCFolderModel, onDismiss: @escaping () -> Void) {
+        _model = StateObject(wrappedValue: model())
+        self.onDismiss = onDismiss
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
