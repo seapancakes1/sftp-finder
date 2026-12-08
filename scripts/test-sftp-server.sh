@@ -74,7 +74,9 @@ case "${1:-status}" in
     print_env
     ;;
   stop)
-    if is_running; then kill "$(cat "$PIDFILE")"; rm -f "$PIDFILE"; echo "stopped" >&2; else echo "not running" >&2; fi
+    # Open sessions are the listener's children and outlive it; end them
+    # too, so "stopped" means clients really lose the server.
+    if is_running; then pid="$(cat "$PIDFILE")"; pkill -P "$pid" 2>/dev/null || true; kill "$pid"; rm -f "$PIDFILE"; echo "stopped" >&2; else echo "not running" >&2; fi
     ;;
   status)
     if is_running; then echo "running (pid $(cat "$PIDFILE")) on 127.0.0.1:$PORT"; else echo "not running"; fi
