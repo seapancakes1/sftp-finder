@@ -162,6 +162,14 @@ public final class MetadataStore {
         }
         let fresh = UUID()
         try db.run("INSERT INTO meta(key, value) VALUES(?, ?)", [.text(epochKey), .text(fresh.uuidString)])
+        // Item identifiers are row ids. Start each new store at a random
+        // offset so a recreated index never hands out an identifier the
+        // system still holds for some other item.
+        if try db.scalarInt64("SELECT COUNT(*) FROM items") == 0 {
+            let offset = Int64.random(in: (Int64(1) << 32)...(Int64(1) << 52))
+            try db.run("DELETE FROM sqlite_sequence WHERE name = 'items'")
+            try db.run("INSERT INTO sqlite_sequence(name, seq) VALUES('items', ?)", [.int(offset)])
+        }
         return fresh
     }
 

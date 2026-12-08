@@ -21,6 +21,8 @@ final class FakeRemoteFS: RemoteFileSystem, @unchecked Sendable {
     private var tick: TimeInterval = 1_700_000_000
     private var _mode: Mode = .online
     private var _calls: [String] = []
+    private var _beforeList: (@Sendable (String) async -> Void)?
+    private var _afterListSnapshot: (@Sendable (String) async -> Void)?
 
     init() {
         nodes = ["/": Node(isDirectory: true, data: Data(), mtime: Date(timeIntervalSince1970: 1_700_000_000), permissions: 0o755)]
@@ -34,6 +36,20 @@ final class FakeRemoteFS: RemoteFileSystem, @unchecked Sendable {
     }
 
     var calls: [String] { lock.withLock { _calls } }
+
+    /// Runs before a listing is taken, e.g. to make a change the listing
+    /// should already see.
+    var beforeList: (@Sendable (String) async -> Void)? {
+        get { lock.withLock { _beforeList } }
+        set { lock.withLock { _beforeList = newValue } }
+    }
+
+    /// Runs after a listing is taken but before it's returned, e.g. to make
+    /// a change the listing can't contain.
+    var afterListSnapshot: (@Sendable (String) async -> Void)? {
+        get { lock.withLock { _afterListSnapshot } }
+        set { lock.withLock { _afterListSnapshot = newValue } }
+    }
 
     func resetCalls() { lock.withLock { _calls.removeAll() } }
 
@@ -109,12 +125,15 @@ final class FakeRemoteFS: RemoteFileSystem, @unchecked Sendable {
     // MARK: RemoteFileSystem
 
     func list(_ path: String) async throws -> [RemoteItem] {
-        try lock.withLock {
+        if let hook = beforeList { await hook(path) }
+        let listing = try lock.withLock {
             try gate("list", path)
             guard let node = nodes[path] else { throw RemoteError.notFound(path: path) }
             guard node.isDirectory else { throw RemoteError.wrongKind(path: path) }
             return children(of: path).compactMap { child in nodes[child].map { item(child, $0) } }
         }
+        if let hook = afterListSnapshot { await hook(path) }
+        return listing
     }
 
     func stat(_ path: String) async throws -> RemoteItem {

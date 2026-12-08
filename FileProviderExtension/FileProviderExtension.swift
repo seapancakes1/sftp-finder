@@ -145,16 +145,17 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             filename: itemTemplate.filename,
             kind: kind,
             contents: fields.contains(.contents) ? url : nil,
-            mayAlreadyExist: options.contains(.mayAlreadyExist)
+            mayAlreadyExist: options.contains(.mayAlreadyExist),
+            contentModificationDate: itemTemplate.contentModificationDate ?? nil
         )
         if let size = itemTemplate.documentSize??.int64Value, size > 0 { progress.totalUnitCount = size }
         let once = Once(completionHandler)
         return run(progress, once, cancel: { $0(nil, [], false, Self.cancelledError) }) { engine in
             do {
-                let item = try await engine.createItem(createRequest) { bytes in
+                let result = try await engine.createItem(createRequest) { bytes in
                     progress.completedUnitCount = min(bytes, progress.totalUnitCount)
                 }
-                once.call { $0(FileProviderItem(item), [], false, nil) }
+                once.call { $0(FileProviderItem(result.item), [], result.shouldFetchContent, nil) }
             } catch {
                 if case SyncError.excludedFromSync = error {
                     MoorLog.fileProvider.debug("excluded from sync: \(createRequest.filename, privacy: .public)")

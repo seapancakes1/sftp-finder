@@ -296,6 +296,16 @@ class FTPFileSystemIntegrationTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(atPath: local("precious/keep.txt").path), "link targets must survive")
     }
 
+    func testRemoveRecursivelyOnALinkRemovesOnlyTheLink() async throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: local("precious"), withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: local("precious/keep.txt"))
+        try fm.createSymbolicLink(at: local("shortcut"), withDestinationURL: local("precious"))
+        try await fs.removeRecursively(remote("shortcut"))
+        XCTAssertNil(try? fm.destinationOfSymbolicLink(atPath: local("shortcut").path), "the link itself goes")
+        XCTAssertTrue(fm.fileExists(atPath: local("precious/keep.txt").path), "its target's contents must survive")
+    }
+
     func testRemoveRecursivelyRefusesRoot() async {
         await assertThrows(.other("Refusing to remove the server root")) { try await fs.removeRecursively("/") }
     }

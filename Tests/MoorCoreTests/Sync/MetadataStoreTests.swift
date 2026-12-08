@@ -537,4 +537,27 @@ final class MetadataStoreTests: XCTestCase {
         XCTAssertTrue(again.isEmpty)
         XCTAssertLessThan(elapsed2, 3.0)
     }
+
+    // MARK: Identifiers across recreated stores
+
+    func testNewStoresStartRowIDsAtRandomOffsets() throws {
+        let other = try MetadataStore(url: nil)
+        let otherRoot = try other.ensureServerRoot(serverID: server, path: "/srv")
+        XCTAssertGreaterThan(root.rowID, Int64(1) << 32)
+        XCTAssertGreaterThan(otherRoot.rowID, Int64(1) << 32)
+        XCTAssertNotEqual(root.rowID, otherRoot.rowID, "a recreated index must not reuse identifiers")
+        let next = try mkdir("world", in: root)
+        XCTAssertEqual(next.rowID, root.rowID + 1)
+    }
+
+    func testReopenedStoreKeepsItsRowIDs() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("moor-store-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let first = try MetadataStore(url: url)
+        let firstRoot = try first.ensureServerRoot(serverID: server, path: "/srv")
+        let reopened = try MetadataStore(url: url)
+        XCTAssertEqual(try reopened.serverRoot(serverID: server)?.rowID, firstRoot.rowID)
+        let child = try reopened.upsert(parentRowID: firstRoot.rowID, item: dir("mods", "/srv"))
+        XCTAssertEqual(child.rowID, firstRoot.rowID + 1)
+    }
 }

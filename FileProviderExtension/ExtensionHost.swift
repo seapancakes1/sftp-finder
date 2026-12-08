@@ -172,6 +172,10 @@ final class ExtensionHost: @unchecked Sendable {
     /// back under the umbrella, or removed). Only the umbrella host runs it.
     private func pruneOrphanedIndexes() async {
         guard case .umbrella = kind, let root = Self.indexRoot else { return }
+        // Folders first, then domains: a folder that exists by now belongs
+        // to a domain that already exists, so a domain added meanwhile can't
+        // lose its fresh index. Recently touched folders are left alone too.
+        let folders = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
         let domains: [NSFileProviderDomain]
         do {
             domains = try await NSFileProviderManager.domains()
@@ -179,9 +183,12 @@ final class ExtensionHost: @unchecked Sendable {
             return
         }
         let live = Set(domains.map { Self.indexFolderName($0.identifier.rawValue) })
-        let folders = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+        let cutoff = Date().addingTimeInterval(-10 * 60)
         for folder in folders where !live.contains(folder) {
-            try? FileManager.default.removeItem(at: root.appendingPathComponent(folder))
+            let url = root.appendingPathComponent(folder)
+            let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantFuture
+            guard modified < cutoff else { continue }
+            try? FileManager.default.removeItem(at: url)
             MoorLog.fileProvider.info("Removed the index of a domain that no longer exists: \(folder, privacy: .public)")
         }
     }

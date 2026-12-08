@@ -178,23 +178,56 @@ public actor FTPFileSystem: RemoteFileSystem {
         let item: RemoteItem
         do { item = try await stat(p) } catch RemoteError.notFound { return }
 
+        // stat follows links: a link to a folder looks like the folder.
+        // Remove the link itself, never what it points to.
+        let removeAsFile: Bool
         if item.kind != .directory {
+            removeAsFile = true
+        } else {
+            removeAsFile = try await isSymlink(p)
+        }
+        if removeAsFile {
             do { try await removeFile(p) } catch RemoteError.notFound {}
             return
         }
+        try await removeTree(p)
+    }
+
+    private func removeTree(_ p: String) async throws {
         let children: [ListedEntry]
         do { children = try await listEntries(p, resolveLinks: true) } catch RemoteError.notFound { return }
+        let links = await symlinkNamesFromLIST(p) ?? []
         for child in children {
             try Task.checkCancellation()
             let childPath = child.item.path
-            if child.item.kind == .directory && !child.isLink {
-                try await removeRecursively(childPath)
+            if child.item.kind == .directory && !child.isLink && !links.contains(child.item.name) {
+                try await removeTree(childPath)
             } else {
                 // Links are removed, never followed into their target.
                 do { try await removeFile(childPath) } catch RemoteError.notFound {}
             }
         }
         do { try await removeDirectory(p) } catch RemoteError.notFound {}
+    }
+
+    /// Whether `p` itself is a symlink, from its parent's listings.
+    private func isSymlink(_ p: String) async throws -> Bool {
+        let parent = RemotePath.parent(of: p)
+        let name = RemotePath.filename(of: p)
+        if let names = await symlinkNamesFromLIST(parent), names.contains(name) { return true }
+        let siblings = try await listEntries(parent, resolveLinks: false)
+        return siblings.first { $0.item.name == name }?.isLink ?? false
+    }
+
+    /// Names of the symlinks in `p` according to LIST, whose `ls -l` style
+    /// lines start with "l". Some servers give a link its target's type in
+    /// MLSD (ProFTPD without `FactsOptions UseSlink`, as far as we know), so
+    /// recursive deletes ask here too before descending. Nil if LIST fails
+    /// or isn't Unix-style.
+    private func symlinkNamesFromLIST(_ p: String) async -> Set<String>? {
+        guard let out = try? await exec(CurlRequest(url: dirURL(p), body: .collect, deadline: .transfer)) else { return nil }
+        let text = String(decoding: out.body, as: UTF8.self).replacingOccurrences(of: "\r\n", with: "\n")
+        return Set(Self.parseLIST(text, parent: p).filter(\.isLink).map(\.item.name))
     }
 
     public func rename(_ oldPath: String, to newPath: String) async throws {

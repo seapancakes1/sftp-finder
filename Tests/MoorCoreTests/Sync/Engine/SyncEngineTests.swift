@@ -178,7 +178,7 @@ final class SyncEngineTests: XCTestCase {
         try Data("hello".utf8).write(to: local)
         let created = try await engine.createItem(
             .init(parentID: .server(server.id), filename: "notes.txt", kind: .file, contents: local, mayAlreadyExist: false),
-            progress: nil)
+            progress: nil).item
         XCTAssertEqual(fs.text("/srv/notes.txt"), "hello")
         XCTAssertEqual(created.parentID, .server(server.id))
         XCTAssertEqual(created.size, 5)
@@ -196,7 +196,7 @@ final class SyncEngineTests: XCTestCase {
         fs.mkdir("/srv/world")
         let created = try await engine.createItem(
             .init(parentID: .server(server.id), filename: "world", kind: .directory, contents: nil, mayAlreadyExist: false),
-            progress: nil)
+            progress: nil).item
         XCTAssertEqual(created.kind, .directory)
         XCTAssertTrue(fs.exists("/srv/world"))
     }
@@ -216,11 +216,38 @@ final class SyncEngineTests: XCTestCase {
         }
         XCTAssertEqual(fs.text("/srv/clash.txt"), "server copy")
 
+        // A reimport with different bytes and no date to go by: keep both.
         let adopted = try await engine.createItem(
             .init(parentID: .server(server.id), filename: "clash.txt", kind: .file, contents: local, mayAlreadyExist: true),
             progress: nil)
-        XCTAssertEqual(adopted.filename, "clash.txt")
+        XCTAssertEqual(adopted.item.filename, "clash.txt")
+        XCTAssertTrue(adopted.shouldFetchContent, "the local copy must be replaced by the server's")
         XCTAssertEqual(fs.text("/srv/clash.txt"), "server copy", "reimport must not overwrite")
+        let conflicts = fs.childNames("/srv").filter { $0.hasPrefix("clash (conflict ") }
+        XCTAssertEqual(conflicts.count, 1, "\(fs.childNames("/srv"))")
+        XCTAssertEqual(conflicts.first.flatMap { fs.text("/srv/\($0)") }, "local")
+    }
+
+    func test_reimportOfIdenticalFileAdoptsIt() async throws {
+        _ = try await engine.enumerateContainer(.server(server.id))
+        let adopted = try await engine.createItem(
+            .init(parentID: .server(server.id), filename: "server.properties", kind: .file,
+                  contents: try tempFile("motd=hi"), mayAlreadyExist: true),
+            progress: nil)
+        XCTAssertFalse(adopted.shouldFetchContent)
+        XCTAssertEqual(fs.childNames("/srv"), ["mods", "server.properties"])
+    }
+
+    func test_reimportOfOlderLocalCopyRefreshesWithoutConflict() async throws {
+        _ = try await engine.enumerateContainer(.server(server.id))
+        let adopted = try await engine.createItem(
+            .init(parentID: .server(server.id), filename: "server.properties", kind: .file,
+                  contents: try tempFile("motd=old"), mayAlreadyExist: true,
+                  contentModificationDate: Date(timeIntervalSince1970: 1_000)),
+            progress: nil)
+        XCTAssertTrue(adopted.shouldFetchContent)
+        XCTAssertEqual(fs.childNames("/srv"), ["mods", "server.properties"], "a stale copy is not a conflict")
+        XCTAssertEqual(fs.text("/srv/server.properties"), "motd=hi")
     }
 
     func test_finderJunkAndUmbrellaRootAreExcluded() async throws {
@@ -255,6 +282,29 @@ final class SyncEngineTests: XCTestCase {
         try await engine.refresh([.server(server.id), mods.id])
         let changes = try await drain(from: anchor)
         XCTAssertTrue(changes.updated.isEmpty && changes.deleted.isEmpty)
+    }
+
+    func test_moveBetweenServersIsUndoneAndExplained() async throws {
+        let log = LockedBox(IssueLog())
+        let hooks = SyncEngineHooks(
+            issue: { issue in log.mutate { $0.issues.append(issue) } },
+            issueResolved: { _, path in log.mutate { $0.resolved.append(path) } })
+        engine = try makeEngine(domain: .umbrella, hooks: hooks)
+        let otherFS = FakeRemoteFS()
+        let other = SyncServer.test("Creative")
+        try await engine.configure(servers: [server, other], fileSystems: [server.id: fs, other.id: otherFS])
+        let props = try child("server.properties", in: try await engine.enumerateContainer(.server(server.id)))
+        _ = try await engine.enumerateContainer(.server(other.id))
+
+        let result = try await engine.modifyItem(
+            .init(id: props.id, baseContentVersion: props.contentVersion, newParentID: .server(other.id),
+                  newFilename: nil, contents: nil),
+            progress: nil)
+        XCTAssertEqual(result.item.parentID, .server(server.id), "returning the old parent makes the system undo the move")
+        XCTAssertTrue(fs.exists("/srv/server.properties"))
+        XCTAssertEqual(otherFS.childNames("/"), [])
+        XCTAssertEqual(log.value.issues.map(\.kind), [.rename])
+        XCTAssertEqual(log.value.resolved, [], "the explanation must stay visible")
     }
 
     func test_renameOntoExistingNameIsCollision() async throws {
@@ -592,6 +642,70 @@ final class SyncEngineTests: XCTestCase {
         let changes = try await drain(from: anchor)
         XCTAssertEqual(changes.updated.map(\.filename), ["Creative"])
         XCTAssertEqual(changes.updated.first?.id, .server(server.id))
+    }
+
+    func test_scanDuringFolderRenameDoesNotDeleteIt() async throws {
+        let rootItems = try await engine.enumerateContainer(.server(server.id))
+        let mods = try child("mods", in: rootItems)
+        _ = try await engine.enumerateContainer(mods.id)
+        let anchor = try await engine.currentAnchor()
+        guard case .row(let modsRow) = mods.id else { return XCTFail() }
+
+        // The rename lands on the server after the scan was started but
+        // before its listing is taken, so the listing fails with notFound.
+        let engine = self.engine!
+        let fired = LockedBox(false)
+        fs.beforeList = { path in
+            guard path == "/srv/mods", !fired.value else { return }
+            fired.mutate { $0 = true }
+            _ = try? await engine.modifyItem(
+                .init(id: mods.id, baseContentVersion: nil, newParentID: nil, newFilename: "plugins", contents: nil),
+                progress: nil)
+        }
+        try await engine.scanDirectory(modsRow)
+        fs.beforeList = nil
+
+        let changes = try await drain(from: anchor)
+        XCTAssertFalse(changes.deleted.contains(mods.id), "the renamed folder must survive")
+        let renamed = try await engine.item(for: mods.id)
+        XCTAssertEqual(renamed.filename, "plugins")
+        let jars = try await engine.enumerateContainer(mods.id)
+        XCTAssertEqual(jars.map(\.filename), ["a.jar"])
+    }
+
+    func test_listingTakenBeforeLocalCreateDoesNotUndoIt() async throws {
+        _ = try await engine.enumerateContainer(.server(server.id))
+        let anchor = try await engine.currentAnchor()
+        let engine = self.engine!
+        let source = try tempFile("fresh")
+        let created = LockedBox<SyncItem?>(nil)
+        fs.afterListSnapshot = { path in
+            guard path == "/srv", created.value == nil else { return }
+            let result = try? await engine.createItem(
+                .init(parentID: .server(self.server.id), filename: "new.txt", kind: .file, contents: source, mayAlreadyExist: false),
+                progress: nil)
+            created.mutate { $0 = result?.item }
+        }
+        clock.advance(5)
+        let items = try await engine.enumerateContainer(.server(server.id))
+        fs.afterListSnapshot = nil
+
+        let newItem = try XCTUnwrap(created.value)
+        XCTAssertTrue(items.contains { $0.id == newItem.id }, "\(items.map(\.filename))")
+        let changes = try await drain(from: anchor)
+        XCTAssertFalse(changes.deleted.contains(newItem.id), "a stale listing must not delete a just-created file")
+        _ = try await engine.item(for: newItem.id)
+    }
+
+    func test_settingsChangeLiftsBackoff() async throws {
+        let before = signaler.errorResolvedSignals
+        let changed = SyncServer(id: server.id, displayName: server.displayName, rootPath: server.rootPath,
+                                 settingsFingerprint: "v2")
+        try await engine.configure(servers: [changed], fileSystems: [server.id: fs])
+        for _ in 0..<100 where signaler.errorResolvedSignals == before {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(signaler.errorResolvedSignals, before + 1)
     }
 
     func test_vanishedDirectoryIsRemovedOnScan() async throws {

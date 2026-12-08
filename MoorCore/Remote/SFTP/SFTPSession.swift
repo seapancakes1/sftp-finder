@@ -667,6 +667,10 @@ public final class SFTPSession: RemoteSession, Sendable {
         return siblings.contains(where: { $0.name == name })
     }
 
+    // TODO: a target that is a symlink gets replaced by a regular file, so
+    // the link's target never sees the edit. Fix by uploading to
+    // realpath(target) when it differs from realpath(parent)/name (two extra
+    // round trips per overwrite). FTPFileSystem.moveOver has the same gap.
     private func renameReplacing(_ temp: String, _ target: String, watchdog: OperationWatchdog) async throws {
         do {
             try await sftp.rename(at: temp, to: target)

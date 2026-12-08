@@ -31,14 +31,33 @@ public actor SyncEngine {
         /// `NSFileProviderCreateItemMayAlreadyExist`: a reimport, so adopt
         /// a matching remote item rather than reporting a collision.
         public var mayAlreadyExist: Bool
+        /// The local file's modification date, when known. On a reimport it
+        /// tells a stale local copy (older than the server's) from local
+        /// edits that never reached the server.
+        public var contentModificationDate: Date?
 
-        public init(parentID: SyncItemID, filename: String, kind: Kind, contents: URL?, mayAlreadyExist: Bool) {
+        public init(
+            parentID: SyncItemID,
+            filename: String,
+            kind: Kind,
+            contents: URL?,
+            mayAlreadyExist: Bool,
+            contentModificationDate: Date? = nil
+        ) {
             self.parentID = parentID
             self.filename = filename
             self.kind = kind
             self.contents = contents
             self.mayAlreadyExist = mayAlreadyExist
+            self.contentModificationDate = contentModificationDate
         }
+    }
+
+    public struct CreateResult: Sendable {
+        public var item: SyncItem
+        /// True when a reimported file differed from the server copy that
+        /// was adopted: the system should download the server version.
+        public var shouldFetchContent: Bool
     }
 
     public struct ModifyRequest: Sendable {
@@ -111,6 +130,12 @@ public actor SyncEngine {
     private var signalTask: Task<Void, Never>?
     private var lastCompaction: Date?
     private var lastContactPublished: [UUID: Date] = [:]
+    /// Folders with a local change (create, upload, move, delete) of a
+    /// child in flight, and a counter bumped whenever one starts or ends.
+    /// A listing taken while either moved may predate the change, so a scan
+    /// drops it instead of undoing the change.
+    private var mutationsInFlight: [Int64: Int] = [:]
+    private var mutationEpoch: [Int64: UInt64] = [:]
 
     /// A listing younger than this is served from the store when enumerating.
     private let enumerationFreshness: TimeInterval = 2
@@ -257,6 +282,11 @@ public actor SyncEngine {
                     if newSettings {
                         entry.status = ServerSyncStatus(updatedAt: clock())
                         scheduler.recordServerOnline(config.id)
+                        // New credentials or address: whatever the system is
+                        // backing off from may work now. If not, it fails
+                        // again and backs off again.
+                        let signaler = self.signaler
+                        Task { await signaler.signalErrorsResolved() }
                     }
                     servers[config.id] = entry
                     if renamed || newSettings {
@@ -642,6 +672,7 @@ public actor SyncEngine {
             scheduler.untrack(rowID: rowID)
             return false
         }
+        let epochBefore = mutationEpoch[rowID, default: 0]
         let entries: [RemoteItem]
         do {
             entries = try await remote(entry) { try await $0.list(dir.path) }
@@ -649,15 +680,19 @@ public actor SyncEngine {
             scheduler.recordFailedScan(rowID: rowID, at: clock())
             switch error {
             case .notFound, .wrongKind:
-                try handleVanishedDirectory(dir, entry: entry, error: error)
-                return true
+                return try await handleVanishedDirectory(dir, entry: entry, epochBefore: epochBefore)
             default:
                 throw SyncError(error)
             }
         }
         // Awaiting let other calls run on the actor: re-check that the row
-        // still names the folder that was listed before writing anything.
+        // still names the folder that was listed, and that no local change
+        // in it started or finished meanwhile, before writing anything.
         guard let current = try store.item(rowID: rowID), current.path == dir.path, current.kind == .directory else {
+            return false
+        }
+        guard !listingMayBeStale(rowID, epochBefore: epochBefore) else {
+            scheduler.recordFailedScan(rowID: rowID, at: clock())
             return false
         }
         let visible = entries.filter { $0.kind != .other }
@@ -680,28 +715,52 @@ public actor SyncEngine {
         return !changes.isEmpty
     }
 
-    private func handleVanishedDirectory(_ dir: StoredItem, entry: ServerEntry, error: RemoteError) throws {
+    /// The folder couldn't be listed (gone, or now a file). One failed
+    /// listing isn't proof: the folder may have been renamed by a local
+    /// move still finishing. So re-list the parent, which removes the row
+    /// through the normal diff (and its guards) if it's really gone.
+    private func handleVanishedDirectory(_ dir: StoredItem, entry: ServerEntry, epochBefore: UInt64) async throws -> Bool {
+        guard let current = try store.item(rowID: dir.rowID), current.path == dir.path,
+              !listingMayBeStale(dir.rowID, epochBefore: epochBefore) else {
+            return false
+        }
         if dir.isServerRoot {
             // The configured root is gone. Keep the server folder; surface it.
-            guard var updated = servers[entry.config.id] else { return }
+            guard var updated = servers[entry.config.id] else { return false }
             updated.status.message = "The folder \(dir.path) doesn't exist on the server."
             updated.status.updatedAt = clock()
             servers[entry.config.id] = updated
             publish(updated)
-            return
+            return false
         }
-        scheduler.untrack(rowID: dir.rowID)
-        do {
-            try store.delete(rowID: dir.rowID)
-        } catch MetadataStoreError.noSuchRow {
-            return
-        } catch {
-            throw SyncError.from(error)
+        guard let parent = dir.parentRowID else { return false }
+        scheduler.noteActivity(rowID: parent, serverID: entry.config.id, at: clock())
+        let changed = try await scanDirectory(parent)
+        if try store.item(rowID: dir.rowID) == nil {
+            scheduler.untrack(rowID: dir.rowID)
         }
-        if let parent = dir.parentRowID {
-            scheduler.requestImmediate(rowID: parent, serverID: entry.config.id, at: clock())
+        return changed
+    }
+
+    // MARK: - Local changes in flight
+
+    private func beginMutation(_ folders: [Int64]) {
+        for folder in folders {
+            mutationsInFlight[folder, default: 0] += 1
+            mutationEpoch[folder, default: 0] &+= 1
         }
-        scheduleSignal()
+    }
+
+    private func endMutation(_ folders: [Int64]) {
+        for folder in folders {
+            let remaining = mutationsInFlight[folder, default: 1] - 1
+            mutationsInFlight[folder] = remaining > 0 ? remaining : nil
+            mutationEpoch[folder, default: 0] &+= 1
+        }
+    }
+
+    private func listingMayBeStale(_ rowID: Int64, epochBefore: UInt64) -> Bool {
+        mutationsInFlight[rowID, default: 0] > 0 || mutationEpoch[rowID, default: 0] != epochBefore
     }
 
     // MARK: - Working set
@@ -921,7 +980,7 @@ public actor SyncEngine {
             || RemoteTempNaming.isTemporary(name)
     }
 
-    public func createItem(_ request: CreateRequest, progress: TransferProgress?) async throws -> SyncItem {
+    public func createItem(_ request: CreateRequest, progress: TransferProgress?) async throws -> CreateResult {
         try requireConfigured()
         var target: IssueTarget?
         do {
@@ -938,8 +997,11 @@ public actor SyncEngine {
             scheduler.noteActivity(rowID: parent.rowID, serverID: entry.config.id, at: clock())
             let path = RemotePath.appending(request.filename, to: parent.path)
             target = IssueTarget(serverID: entry.config.id, path: path)
+            beginMutation([parent.rowID])
+            defer { endMutation([parent.rowID]) }
 
             let created: RemoteItem
+            var shouldFetch = false
             if request.kind == .directory {
                 do {
                     created = try await remote(entry) { try await $0.createDirectory(path) }
@@ -953,6 +1015,10 @@ public actor SyncEngine {
                 if let existing = try await statIfExists(entry, path) {
                     guard request.mayAlreadyExist, existing.kind == .file else { throw SyncError.filenameCollision }
                     created = existing
+                    if let local = request.contents {
+                        shouldFetch = try await reconcileReimport(local, request: request, with: existing,
+                                                                  parent: parent, entry: entry, progress: progress)
+                    }
                 } else {
                     let source = try request.contents ?? emptyFile()
                     created = try await remote(entry) { try await $0.upload(from: source, to: path, progress: progress) }
@@ -963,11 +1029,78 @@ public actor SyncEngine {
                 throw SyncError.noSuchItem
             }
             let row = try store.upsert(parentRowID: parentNow.rowID, item: created)
-            reportResolved(target)
-            return makeItem(row, try requireEntry(row.serverID))
+            if !shouldFetch { reportResolved(target) }
+            return CreateResult(item: makeItem(row, try requireEntry(row.serverID)), shouldFetchContent: shouldFetch)
         } catch {
             throw reportFailure(error, kind: .upload, target: target)
         }
+    }
+
+    /// Files up to this size are compared byte for byte on a reimport when
+    /// sizes match but dates don't; larger ones are trusted by size.
+    private let reimportCompareLimit: Int64 = 8 << 20
+
+    /// A reimported file whose server copy exists. Returns whether the
+    /// system should download the server version. Never loses either copy:
+    /// a local file newer than the server's may hold edits that never
+    /// reached it, so it goes up as a conflict copy first.
+    private func reconcileReimport(
+        _ local: URL,
+        request: CreateRequest,
+        with existing: RemoteItem,
+        parent: StoredItem,
+        entry: ServerEntry,
+        progress: TransferProgress?
+    ) async throws -> Bool {
+        let localSize = (try? local.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { Int64($0) }
+        let localDate = request.contentModificationDate
+        var sameDate = false
+        if let localDate, let serverDate = existing.modifiedAt {
+            sameDate = abs(localDate.timeIntervalSince(serverDate)) < 1
+        }
+        if localSize == existing.size {
+            if sameDate { return false }
+            if existing.size > reimportCompareLimit { return false }
+            if try await serverCopy(of: existing, in: entry, equals: local) { return false }
+        }
+        if let localDate, let serverDate = existing.modifiedAt, localDate <= serverDate {
+            // An older copy of what the server has now: just refresh it.
+            return true
+        }
+        let conflictName = try await saveConflictCopy(local, of: request.filename, in: parent, entry: entry, progress: progress)
+        hooks.issue(SyncIssue(
+            serverID: entry.config.id,
+            path: existing.path,
+            kind: .conflict,
+            reason: "This Mac had a different version. It was saved as “\(conflictName)”."
+        ))
+        return true
+    }
+
+    private func serverCopy(of item: RemoteItem, in entry: ServerEntry, equals local: URL) async throws -> Bool {
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("moor-compare-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        _ = try await remote(entry) { try await $0.download(item.path, to: temporary, progress: nil) }
+        return FileManager.default.contentsEqual(atPath: temporary.path, andPath: local.path)
+    }
+
+    /// Uploads `contents` beside `name` under a conflict name and records
+    /// it. Returns the name used.
+    private func saveConflictCopy(
+        _ contents: URL,
+        of name: String,
+        in parent: StoredItem,
+        entry: ServerEntry,
+        progress: TransferProgress?
+    ) async throws -> String {
+        let conflictName = Self.conflictName(for: name, at: clock())
+        let conflictPath = RemotePath.appending(conflictName, to: parent.path)
+        let uploaded = try await remote(entry) { try await $0.upload(from: contents, to: conflictPath, progress: progress) }
+        if let parentNow = try store.item(rowID: parent.rowID), parentNow.path == parent.path {
+            _ = try store.upsert(parentRowID: parent.rowID, item: uploaded)
+            scheduleSignal()
+        }
+        return conflictName
     }
 
     // MARK: - Sync issues
@@ -1029,11 +1162,17 @@ public actor SyncEngine {
             target = IssueTarget(serverID: entry.config.id, path: row.path)
 
             // 1. Rename / move.
+            var keepIssue = false
             if request.newParentID != nil || request.newFilename != nil {
                 issueKind = .rename
-                row = try await move(row, entry: entry, to: request.newParentID, name: request.newFilename)
-                reportResolved(target)
-                target = IssueTarget(serverID: entry.config.id, path: row.path)
+                let moved = try await move(row, entry: entry, to: request.newParentID, name: request.newFilename)
+                row = moved.row
+                if moved.refused {
+                    keepIssue = true
+                } else {
+                    reportResolved(target)
+                    target = IssueTarget(serverID: entry.config.id, path: row.path)
+                }
             }
 
             // 2. Content.
@@ -1044,35 +1183,56 @@ public actor SyncEngine {
                                                       baseContentVersion: request.baseContentVersion,
                                                       progress: progress)
             }
-            // A conflict (shouldFetch) left an issue about this path; keep it.
-            if !shouldFetch { reportResolved(target) }
+            // A conflict (shouldFetch) or a refused move left an issue about
+            // this path; keep it.
+            if !shouldFetch && !keepIssue { reportResolved(target) }
             return ModifyResult(item: makeItem(row, try requireEntry(row.serverID)), shouldFetchContent: shouldFetch)
         } catch {
             throw reportFailure(error, kind: issueKind, target: target)
         }
     }
 
-    private func move(_ row: StoredItem, entry: ServerEntry, to newParentID: SyncItemID?, name newName: String?) async throws -> StoredItem {
-        guard let currentParent = row.parentRowID else { return row }
+    /// `refused`: the move can't be done and `row` is returned unchanged,
+    /// which makes the system put the item back.
+    private func move(
+        _ row: StoredItem,
+        entry: ServerEntry,
+        to newParentID: SyncItemID?,
+        name newName: String?
+    ) async throws -> (row: StoredItem, refused: Bool) {
+        guard let currentParent = row.parentRowID else { return (row, false) }
         let name = newName ?? row.name
         let targetParent: StoredItem
         if let newParentID {
             if case (.root, .umbrella) = (newParentID, domain) {
                 // Can't put items beside server folders; undo the move.
-                return row
+                return (row, false)
             }
             let (targetEntry, parent) = try resolveDirectory(newParentID)
             guard targetEntry.config.id == entry.config.id else {
-                // TODO(R2): cross-server moves (copy, then delete the source).
-                throw SyncError.unsupported("Items can't be moved between servers yet. Copy them instead.")
+                // Returning the item where it was makes the system undo the
+                // move; an error would be retried forever. Say why.
+                // TODO: cross-server moves (copy, then delete the source).
+                hooks.issue(SyncIssue(
+                    serverID: entry.config.id,
+                    path: row.path,
+                    kind: .rename,
+                    reason: "Items can't be moved between servers. Copy them instead (hold Option while dragging)."
+                ))
+                return (row, true)
             }
             targetParent = parent
         } else {
             targetParent = try requireRow(currentParent)
         }
         let newPath = RemotePath.appending(name, to: targetParent.path)
-        guard newPath != row.path else { return row }
+        guard newPath != row.path else { return (row, false) }
 
+        // The folder itself too: a scan of it (or below it) mid-rename sees
+        // it vanish.
+        let folders = [currentParent, targetParent.rowID] + (row.kind == .directory ? [row.rowID] : [])
+        beginMutation(folders)
+        defer { endMutation(folders) }
         do {
             try await remote(entry) { try await $0.rename(row.path, to: newPath) }
         } catch RemoteError.alreadyExists {
@@ -1083,7 +1243,7 @@ public actor SyncEngine {
             throw SyncError.noSuchItem
         }
         scheduler.noteActivity(rowID: targetParent.rowID, serverID: entry.config.id, at: clock())
-        return try store.move(rowID: row.rowID, toParent: targetParent.rowID, newName: name)
+        return (try store.move(rowID: row.rowID, toParent: targetParent.rowID, newName: name), false)
     }
 
     private func upload(
@@ -1095,16 +1255,15 @@ public actor SyncEngine {
     ) async throws -> (StoredItem, Bool) {
         guard let parentRowID = row.parentRowID else { return (row, false) }
         let parent = try requireRow(parentRowID)
+        beginMutation([parent.rowID])
+        defer { endMutation([parent.rowID]) }
 
         if let base = baseContentVersion, let current = try await statIfExists(entry, row.path), current.kind == .file,
            SyncItem.contentVersion(kind: .file, size: current.size, modifiedAt: current.modifiedAt) != base {
             // The server copy changed since this edit started. Keep both:
             // the edit goes up as a conflict copy, and the system
             // downloads the server version.
-            let conflictName = Self.conflictName(for: row.name, at: clock())
-            let conflictPath = RemotePath.appending(conflictName, to: parent.path)
-            let uploaded = try await remote(entry) { try await $0.upload(from: contents, to: conflictPath, progress: progress) }
-            _ = try store.upsert(parentRowID: parent.rowID, item: uploaded)
+            let conflictName = try await saveConflictCopy(contents, of: row.name, in: parent, entry: entry, progress: progress)
             let refreshed = try store.upsert(parentRowID: parent.rowID, item: current)
             scheduleSignal()
             hooks.issue(SyncIssue(
@@ -1159,6 +1318,9 @@ public actor SyncEngine {
                     scheduler.noteActivity(rowID: parent, serverID: entry.config.id, at: clock())
                 }
                 target = IssueTarget(serverID: entry.config.id, path: row.path)
+                let folders = [row.parentRowID, row.kind == .directory ? row.rowID : nil].compactMap { $0 }
+                beginMutation(folders)
+                defer { endMutation(folders) }
                 do {
                     try await removeRemote(row, entry: entry, baseContentVersion: baseContentVersion, recursive: recursive)
                 } catch RemoteError.notFound {
