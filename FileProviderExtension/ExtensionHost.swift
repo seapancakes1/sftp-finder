@@ -26,6 +26,7 @@ final class ExtensionHost: @unchecked Sendable {
         var handledRescans: [UUID: Date] = [:]
         var readyTask: Task<Void, Never>?
         var retryTask: Task<Void, Never>?
+        var heartbeatTask: Task<Void, Never>?
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -66,8 +67,24 @@ final class ExtensionHost: @unchecked Sendable {
             if let manager = NSFileProviderManager(for: domain) {
                 await MaterializedSetReader.refresh(manager: manager, engine: engine)
             }
+            startHeartbeat()
         }
         state.withLock { $0.readyTask = task }
+    }
+
+    /// Polling only runs while this process does, and the system may end an
+    /// idle extension. The heartbeat lets the app notice that and wake it
+    /// (see ExtensionWatchdog in the app).
+    private func startHeartbeat() {
+        let domainID = domain.identifier.rawValue
+        let task = Task { [engine] in
+            while !Task.isCancelled {
+                let watched = await engine.watchedFolderCount
+                SyncSharedState.publishHeartbeat(domainID: domainID, watchedFolders: watched)
+                try? await Task.sleep(for: .seconds(15))
+            }
+        }
+        state.withLock { $0.heartbeatTask = task }
     }
 
     /// The server list can be unreadable at launch (a Mac that hasn't been
@@ -91,7 +108,10 @@ final class ExtensionHost: @unchecked Sendable {
     }
 
     func shutdown() {
-        state.withLock { $0.retryTask?.cancel() }
+        state.withLock {
+            $0.retryTask?.cancel()
+            $0.heartbeatTask?.cancel()
+        }
         Task { [engine] in await engine.stop() }
         let pools = state.withLock { state -> [Pool] in
             let all = Array(state.pools.values)

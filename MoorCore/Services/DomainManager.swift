@@ -159,6 +159,13 @@ public struct DomainManager: Sendable {
         await signalDomains(of: connectionID)
     }
 
+    /// Wakes one domain's extension (the system calls its working-set
+    /// enumerator, launching it if needed).
+    public func signalWorkingSet(domainIdentifier: String) async {
+        guard let domain = ((try? await domains()) ?? []).first(where: { $0.identifier.rawValue == domainIdentifier }) else { return }
+        await signalWorkingSet(domain)
+    }
+
     /// A server was removed. Its extension drops the server's items when it
     /// next reloads settings.
     public func evictRemovedServer(connectionID: UUID) async {

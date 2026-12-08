@@ -369,6 +369,9 @@ public actor SyncEngine {
 
     // MARK: - Status
 
+    /// Folders being polled, across all servers.
+    public var watchedFolderCount: Int { scheduler.trackedRowIDs.count }
+
     public func status(of serverID: UUID) -> ServerSyncStatus? {
         servers[serverID].map { status(for: $0) }
     }

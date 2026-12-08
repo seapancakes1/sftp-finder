@@ -8,8 +8,12 @@ import Foundation
 /// - Rescan requests and credential revisions: written by the app, read by
 ///   the extension. The app then signals the domain's working set, which
 ///   wakes the extension and makes it read them.
+/// - Heartbeats: written by each extension instance (per domain), read by
+///   the app to wake an extension the system ended while it had folders to
+///   keep fresh.
 public enum SyncSharedState {
     private static let statusPrefix = "moor.sync.status."
+    private static let heartbeatPrefix = "moor.sync.heartbeat."
     private static let rescanPrefix = "moor.sync.rescan."
     private static let credentialPrefix = "moor.sync.credentials."
 
@@ -27,6 +31,36 @@ public enum SyncSharedState {
     public static func status(for serverID: UUID, defaults: UserDefaults = AppGroup.defaults) -> ServerSyncStatus? {
         guard let data = defaults.data(forKey: statusPrefix + serverID.uuidString) else { return nil }
         return try? JSONDecoder().decode(ServerSyncStatus.self, from: data)
+    }
+
+    // MARK: Heartbeats
+
+    public struct Heartbeat: Codable, Equatable, Sendable {
+        public var aliveAt: Date
+        /// Folders the instance keeps fresh. With none, there's no reason
+        /// to wake it.
+        public var watchedFolders: Int
+
+        public init(aliveAt: Date, watchedFolders: Int) {
+            self.aliveAt = aliveAt
+            self.watchedFolders = watchedFolders
+        }
+    }
+
+    public static func publishHeartbeat(
+        domainID: String,
+        watchedFolders: Int,
+        at date: Date = Date(),
+        defaults: UserDefaults = AppGroup.defaults
+    ) {
+        if let data = try? JSONEncoder().encode(Heartbeat(aliveAt: date, watchedFolders: watchedFolders)) {
+            defaults.set(data, forKey: heartbeatPrefix + domainID)
+        }
+    }
+
+    public static func heartbeat(domainID: String, defaults: UserDefaults = AppGroup.defaults) -> Heartbeat? {
+        guard let data = defaults.data(forKey: heartbeatPrefix + domainID) else { return nil }
+        return try? JSONDecoder().decode(Heartbeat.self, from: data)
     }
 
     // MARK: Rescan requests
