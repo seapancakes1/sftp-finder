@@ -203,11 +203,9 @@ public struct DomainManager: Sendable {
         }
         guard let manager = await moorManager() else { return nil }
         let serverFolder = NSFileProviderItemIdentifier(SyncItemID.server(connectionID).rawValue)
-        do {
-            return try await manager.getUserVisibleURL(for: serverFolder)
-        } catch {
-            return try? await manager.getUserVisibleURL(for: .rootContainer)
-        }
+        // nil until Finder has created the server's folder. Never answer
+        // with the Moor root instead: callers write into the URL.
+        return try? await manager.getUserVisibleURL(for: serverFolder)
     }
 
     public func moorRootURL() async throws -> URL? {

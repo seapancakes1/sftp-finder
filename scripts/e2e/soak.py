@@ -106,6 +106,8 @@ class Soak:
         while time.time() < deadline:
             path = cli("finder-path", "--id", self.server_id, check=False)
             if path and os.path.isdir(path):
+                if os.path.basename(path) != f"Moor soak {self.run}":
+                    raise RuntimeError(f"finder-path gave {path}, not the soak server's folder")
                 self.local = path
                 break
             time.sleep(1)

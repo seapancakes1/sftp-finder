@@ -224,10 +224,18 @@ final class ExtensionHost: @unchecked Sendable {
         let revision = SyncSharedState.configurationRevision()
         let shouldRun = state.withLock { state -> Bool in
             if !force, let last = state.lastReload {
-                if now.timeIntervalSince(last) < 3 { return false }
-                // Nothing saved since the last load: skip the Keychain,
-                // except for a periodic recheck.
-                if state.loadedRevision == revision, now.timeIntervalSince(last) < 60 { return false }
+                let age = now.timeIntervalSince(last)
+                if state.loadedRevision == revision {
+                    // Nothing saved since the last load: skip the Keychain,
+                    // except for a periodic recheck.
+                    if age < 60 { return false }
+                } else if state.loadedRevision == nil, age < 3 {
+                    // The last load couldn't read every server's
+                    // credentials; don't hit the Keychain on every request.
+                    return false
+                }
+                // Otherwise something was saved since: load it now, so a
+                // server added a moment ago is known to the next request.
             }
             state.lastReload = now
             return true

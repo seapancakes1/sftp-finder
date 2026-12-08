@@ -91,9 +91,20 @@ enum MoorCLI {
     // MARK: - Commands
 
     private static func list() throws {
+        let vault = CredentialVault()
         let rows = try ConnectionStore().load().map { connection -> [String: Any] in
-            [
+            let auth: String
+            switch connection.authentication {
+            case .password: auth = "password"
+            case .privateKey:
+                // The sandboxed extension can only use a key stored in the
+                // Keychain, not one it would have to read from disk.
+                let stored = ((try? vault.privateKeyMaterial(for: connection.id)) ?? nil) != nil
+                auth = stored ? "key" : "key (file only)"
+            }
+            return [
                 "id": connection.id.uuidString,
+                "auth": auth,
                 "nickname": connection.nickname,
                 "protocol": connection.networkProtocol.rawValue,
                 "host": connection.host,

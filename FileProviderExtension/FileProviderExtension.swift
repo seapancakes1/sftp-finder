@@ -73,9 +73,19 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             return progress
         }
         let once = Once(completionHandler)
+        let host = self.host
         return run(progress, once, cancel: { $0(nil, Self.cancelledError) }) { engine in
             do {
-                let item = try await engine.item(for: id)
+                let item: SyncItem
+                do {
+                    item = try await engine.item(for: id)
+                } catch SyncError.noSuchItem where id.isServer {
+                    // A server added a moment ago (the app asks for its
+                    // folder's URL right after saving it): read the saved
+                    // settings, then look again.
+                    await host.reloadConfiguration(force: false)
+                    item = try await engine.item(for: id)
+                }
                 once.call { $0(FileProviderItem(item), nil) }
             } catch {
                 once.call { $0(nil, ErrorMapping.nsError(error)) }

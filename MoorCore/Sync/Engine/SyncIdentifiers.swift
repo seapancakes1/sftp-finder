@@ -49,6 +49,11 @@ public enum SyncItemID: Hashable, Sendable, CustomStringConvertible {
     /// Any other remote object, by metadata-store row ID.
     case row(Int64)
 
+    public var isServer: Bool {
+        if case .server = self { return true }
+        return false
+    }
+
     public static let rootRawValue = "NSFileProviderRootContainerItemIdentifier"
     public static let workingSetRawValue = "NSFileProviderWorkingSetContainerItemIdentifier"
 

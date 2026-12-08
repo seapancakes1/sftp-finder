@@ -638,7 +638,11 @@ final class ConnectionListViewModel: ObservableObject {
 
     func revealInFinder(_ connection: ServerConnection) async {
         do {
-            guard let url = try await domains.userVisibleURL(for: connection.id) else {
+            // Until Finder has created the server's folder, show the Moor
+            // folder it will appear in.
+            var target = try await domains.userVisibleURL(for: connection.id)
+            if target == nil { target = try await domains.moorRootURL() }
+            guard let url = target else {
                 MoorLog.app.error("No user-visible URL for \(connection.id, privacy: .public)")
                 return
             }

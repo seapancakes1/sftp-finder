@@ -70,3 +70,9 @@ public enum RemoteError: Error, Sendable, Equatable, CustomStringConvertible {
         }
     }
 }
+
+extension RemoteError: LocalizedError {
+    /// Lets `localizedDescription` (CLI, alerts, sync issues) carry the
+    /// plain message instead of "RemoteError error 9".
+    public var errorDescription: String? { description }
+}

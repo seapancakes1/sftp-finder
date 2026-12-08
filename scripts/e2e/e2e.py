@@ -140,6 +140,10 @@ class Fixture:
         while time.time() < deadline:
             path = moor_cli("finder-path", "--id", self.server_id, check=False)
             if path and os.path.isdir(path):
+                # Writing anywhere but the server's own folder would put
+                # test files into the user's Moor folder.
+                if os.path.basename(path) != self.nickname:
+                    raise RuntimeError(f"finder-path gave {path}, not this server's folder")
                 self.local = path
                 break
             time.sleep(1)
