@@ -1,3 +1,4 @@
+import FileProvider
 import CryptoKit
 import Foundation
 import MoorCore
@@ -64,6 +65,7 @@ enum MoorCLI {
         case "status": try status(options)
         case "rescan": try await rescan(options)
         case "finder-path": try await finderPath(options)
+        case "evict": try await evict(options)
         case "migrate": try await migrate()
         case "ls", "hash", "put", "rm", "mkdir": try await serverCommand(command, options)
         case "help", "--help", "-h": print(usage)
@@ -82,6 +84,7 @@ enum MoorCLI {
       status --id UUID
       rescan --id UUID [--path DIR]
       finder-path --id UUID [--path DIR]
+      evict --local FINDERPATH   (drops the downloaded copy; for testing)
       migrate
       ls [--recursive] --id UUID --path SERVERPATH
       hash|rm|mkdir --id UUID --path SERVERPATH
@@ -431,6 +434,31 @@ enum MoorCLI {
         }
         guard let url else { throw CLIError(message: "Finder has not created this server's folder yet", exitCode: 2) }
         print(url.path)
+    }
+
+    /// Asks the system to drop the downloaded copy of an item in a Moor
+    /// location (a folder recursively). Items with changes not yet uploaded
+    /// are kept.
+    private static func evict(_ options: Options) async throws {
+        guard let path = options.value("local") else { throw CLIError.usage("evict needs --local FINDERPATH") }
+        let url = URL(fileURLWithPath: path)
+        let (identifier, domainID): (NSFileProviderItemIdentifier, NSFileProviderDomainIdentifier) =
+            try await withCheckedThrowingContinuation { continuation in
+                NSFileProviderManager.getIdentifierForUserVisibleFile(at: url) { identifier, domainID, error in
+                    if let identifier, let domainID {
+                        continuation.resume(returning: (identifier, domainID))
+                    } else {
+                        continuation.resume(throwing: error ?? CLIError(message: "\(path) isn't in a Moor location", exitCode: 2))
+                    }
+                }
+            }
+        let domains = try await NSFileProviderManager.domains()
+        guard let domain = domains.first(where: { $0.identifier == domainID }),
+              let manager = NSFileProviderManager(for: domain) else {
+            throw CLIError(message: "\(path) isn't in a Moor location", exitCode: 2)
+        }
+        try await manager.evictItem(identifier: identifier)
+        print("evicted \(identifier.rawValue)")
     }
 
     private static func migrate() async throws {
