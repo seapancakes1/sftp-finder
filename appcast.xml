@@ -6,57 +6,30 @@
         <description>Most recent Moor releases.</description>
         <language>en</language>
         <!--
-            Entries are appended here by `scripts/release.sh` each time a new
-            version is cut. Schema reference:
-            https://sparkle-project.org/documentation/publishing/
-
-            Each <item> needs:
-              - enclosure url  → DMG download URL (GitHub Releases download)
-              - enclosure sparkle:edSignature → output of `sign_update DMG`
-              - enclosure length              → DMG size in bytes
-              - enclosure sparkle:version     → CFBundleVersion (build number)
-              - enclosure sparkle:shortVersionString → CFBundleShortVersionString
-              - sparkle:minimumSystemVersion  → 14.0
-
-            Example:
-
-            <item>
-                <title>Version 1.0.0</title>
-                <pubDate>Mon, 24 Apr 2026 12:00:00 +0000</pubDate>
-                <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-                <description><![CDATA[
-                    <h2>Initial public release.</h2>
-                    <ul><li>SFTP + FTP in Finder via File Provider.</li></ul>
-                ]]></description>
-                <enclosure
-                    url="https://github.com/seapancakes1/sftp-finder/releases/download/v1.0.0/Moor-1.0.0.dmg"
-                    sparkle:version="1"
-                    sparkle:shortVersionString="1.0.0"
-                    length="XXXXXXX"
-                    type="application/octet-stream"
-                    sparkle:edSignature="PASTE_SIGNATURE_FROM_sign_update_HERE" />
-            </item>
+            scripts/release.sh prints the <item> for each release; add it at
+            the top of the channel. Sparkle compares sparkle:version (the
+            build number), so every release needs a higher one.
+            Schema: https://sparkle-project.org/documentation/publishing/
         -->
         <item>
-            <title>Version 1.0.0</title>
-            <pubDate>Fri, 24 Apr 2026 16:18:30 +0000</pubDate>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <title>Moor 1.0</title>
+            <pubDate>Wed, 09 Dec 2026 14:02:52 +0000</pubDate>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
             <description><![CDATA[
-                <h2>Initial public release.</h2>
+                <h2>Moor 1.0</h2>
                 <ul>
-                  <li>SFTP and FTP/FTPS servers appear as folders in Finder via the File Provider framework.</li>
-                  <li>Trust-on-first-use host-key verification; credentials live in Keychain only.</li>
-                  <li>Optional Minecraft plugin: auto-detect server folders, scan mods for client-only conflicts, install Modrinth modpacks with backup rotation.</li>
-                  <li>Menu-bar extra, onboarding, and standard macOS notifications.</li>
-                  <li>Sparkle auto-update for every release after this one.</li>
+                  <li>SFTP, FTP and FTPS servers in Finder, with nothing downloaded until you use it.</li>
+                  <li>Saves go straight back to the server; conflicting edits become copies instead of being lost.</li>
+                  <li>Folders stay current within seconds, even with the app closed.</li>
+                  <li>Offline servers and rejected sign-ins are badged and locked instead of showing stale files.</li>
                 </ul>
             ]]></description>
             <enclosure
-                url="https://github.com/seapancakes1/sftp-finder/releases/download/v1.0.0/Moor-1.0.0.dmg"
-                sparkle:version="1"
+                url="https://github.com/seapancakes1/sftp-finder/releases/download/v1.0.0/Moor.dmg"
+                sparkle:version="2"
                 sparkle:shortVersionString="1.0.0"
                 type="application/octet-stream"
-                sparkle:edSignature="xX5NZoEgHGvNdjjtgG4DiOjU8cUz74DtpMzAiQ9pwQ0YGOQzBTlyLTOheyrH1qk8SkKnFZcJzKUSGUdRGoHuAg==" length="11711588" />
+                sparkle:edSignature="ecIEbbj+ZgXA440VUnr5AdBQ7aNFp+LyE5BZUzIvLVnXbGIY3QIGmsG8Osvja5ah/4oJMaRNSbUARvV0snQFAg==" length="13683064" />
         </item>
     </channel>
 </rss>
