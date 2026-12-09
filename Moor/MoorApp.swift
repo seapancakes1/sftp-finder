@@ -21,7 +21,25 @@ enum MoorEntryPoint {
         if arguments.count > 1, arguments[1] == BackgroundUpdates.argument {
             MainActor.assumeIsolated { BackgroundUpdates.runWatchdogForever() }
         }
+        if LaunchLocation.needsMove(Bundle.main.bundleURL) {
+            MainActor.assumeIsolated { askToMoveAndQuit() }
+        }
         MoorApp.main()
+    }
+
+    /// Opened from the disk image: say where Moor belongs and quit before it
+    /// registers anything at a path that disappears on eject.
+    @MainActor
+    private static func askToMoveAndQuit() -> Never {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.regular)
+        app.activate()
+        let alert = NSAlert()
+        alert.messageText = "Move Moor to Applications"
+        alert.informativeText = "Moor is running from the disk image. Drag Moor into the Applications folder, then open it from there."
+        alert.addButton(withTitle: "Quit")
+        alert.runModal()
+        exit(0)
     }
 }
 
