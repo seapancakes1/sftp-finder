@@ -41,6 +41,36 @@ LOG="$WORK/build.log"
 
 [[ -x "$DMGBUILD" ]] || { echo "✗ dmgbuild not found (pipx install dmgbuild)" >&2; exit 1; }
 
+# Submits a file, then polls until Apple has an answer. The notary service
+# sometimes answers requests with server errors, so a failed submit or
+# status check is retried; notarytool's own --wait gives up on the first one.
+notarize() {
+    local file="$1" id="" status="" attempt
+    for attempt in 1 2 3 4 5; do
+        id="$(xcrun notarytool submit "$file" --keychain-profile "$PROFILE" --output-format json 2>>"$LOG" \
+            | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))' 2>/dev/null || true)"
+        [[ -n "$id" ]] && break
+        echo "  submit failed (attempt $attempt); retrying in 30 s" >&2
+        sleep 30
+    done
+    [[ -n "$id" ]] || { echo "✗ Couldn't submit $file for notarization" >&2; return 1; }
+    echo "  submission $id"
+    for attempt in $(seq 1 120); do
+        sleep 20
+        status="$(xcrun notarytool info "$id" --keychain-profile "$PROFILE" --output-format json 2>>"$LOG" \
+            | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin).get("status",""))' 2>/dev/null || true)"
+        case "$status" in
+            Accepted) echo "  accepted"; return 0 ;;
+            Invalid|Rejected)
+                xcrun notarytool log "$id" --keychain-profile "$PROFILE" >&2 || true
+                echo "✗ Notarization $status" >&2
+                return 1 ;;
+        esac
+    done
+    echo "✗ Gave up waiting for notarization $id" >&2
+    return 1
+}
+
 rm -rf "$WORK"
 mkdir -p "$WORK" "$STAGE" build
 
@@ -69,13 +99,15 @@ codesign --verify --deep --strict "$APP"
 
 echo "→ Notarizing the app (a few minutes)"
 ditto -c -k --keepParent "$APP" "$WORK/Moor-app.zip"
-xcrun notarytool submit "$WORK/Moor-app.zip" --keychain-profile "$PROFILE" --wait | tee -a "$LOG" | grep -E "status:|id:" | tail -2
+notarize "$WORK/Moor-app.zip"
 xcrun stapler staple "$APP" >/dev/null
 xcrun stapler validate "$APP"
 spctl --assess --type execute "$APP"
 
 echo "→ Drawing the disk image background"
-swift scripts/dmg/background.swift "$ART"
+# Compiled rather than run with `swift`, whose interpreter sometimes crashes.
+swiftc -O scripts/dmg/background.swift -o "$WORK/draw-background"
+"$WORK/draw-background" "$ART"
 
 echo "→ Building Moor.dmg"
 "$DMGBUILD" -s scripts/dmg/settings.py -D app="$APP" -D background="$ART/background.png" Moor "$DMG" >>"$LOG" 2>&1
@@ -88,7 +120,7 @@ codesign --sign "$IDENTITY" --timestamp "$DMG"
 codesign --verify --strict "$DMG"
 
 echo "→ Notarizing Moor.dmg"
-xcrun notarytool submit "$DMG" --keychain-profile "$PROFILE" --wait | tee -a "$LOG" | grep -E "status:|id:" | tail -2
+notarize "$DMG"
 xcrun stapler staple "$DMG" >/dev/null
 xcrun stapler validate "$DMG"
 spctl --assess --type open --context context:primary-signature "$DMG"

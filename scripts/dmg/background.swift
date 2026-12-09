@@ -179,8 +179,6 @@ func drawBackground(_ ctx: CGContext) {
     gull(ctx, at: CGPoint(x: 512, y: 70), span: 7)
     gull(ctx, at: CGPoint(x: 532, y: 80), span: 5)
 
-    drawText("Drag Moor to Applications to set sail", centeredAt: CGPoint(x: width / 2, y: 44), size: 17, weight: .semibold, color: NSColor(cgColor: color(0x0E2A66)) ?? .black)
-
     // The course: a dotted arc from the app to Applications.
     let course = CGMutablePath()
     course.move(to: CGPoint(x: appIconCenter.x + 74, y: appIconCenter.y - 6))
