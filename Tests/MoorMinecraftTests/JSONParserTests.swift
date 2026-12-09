@@ -55,7 +55,7 @@ final class JSONParserTests: XCTestCase {
         XCTAssertEqual(file.entries.first?.value, .int(1))
     }
 
-    func test_json5EditPreservesComments() {
+    func test_json5EditPreservesComments() throws {
         let source = """
         {
           // the knob
@@ -64,7 +64,7 @@ final class JSONParserTests: XCTestCase {
         }
         """
         let file = JSONParser.parse(path: "cfg.json5", text: source, format: .json5)
-        let out = JSONParser.serialize(original: file, updatedValues: ["speed": .int(20)])
+        let out = try JSONParser.serialize(original: file, updatedValues: ["speed": .int(20)])
         XCTAssertTrue(out.contains("// the knob"),
                       "expected line comment preserved, got:\n\(out)")
         XCTAssertTrue(out.contains("\"speed\": 20"),
@@ -73,11 +73,11 @@ final class JSONParserTests: XCTestCase {
                       "expected untouched key, got:\n\(out)")
     }
 
-    func test_plainJSONRoundTripOnNoEdits() {
+    func test_plainJSONRoundTripOnNoEdits() throws {
         // No edits = byte-identical rawText return.
         let source = #"{"a": 1}"#
         let file = JSONParser.parse(path: "c.json", text: source, format: .json)
-        let out = JSONParser.serialize(original: file, updatedValues: [:])
+        let out = try JSONParser.serialize(original: file, updatedValues: [:])
         XCTAssertEqual(out, source)
     }
 

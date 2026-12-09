@@ -37,9 +37,9 @@ public struct ConfigBackup: Sendable {
         // from its source path. Config edits need the original to stay
         // where it is (so the new bytes overwrite it cleanly). So we
         // download + upload-to-backup instead.
-        try await client.createDirectory(at: backupsRoot)
+        try await Self.ensureDirectory(backupsRoot, client: client)
         let backupDir = join(subfolder, under: backupsRoot)
-        try await client.createDirectory(at: backupDir)
+        try await Self.ensureDirectory(backupDir, client: client)
 
         let fm = FileManager.default
         let workingDir = fm.temporaryDirectory.appendingPathComponent(
@@ -77,6 +77,20 @@ public struct ConfigBackup: Sendable {
     }
 
     // MARK: - Helpers
+
+    /// mkdir that succeeds when the folder already exists. `backups/` exists
+    /// after the first backup, and v1's client reports that as a plain
+    /// failure, so check for the folder before giving up.
+    static func ensureDirectory(_ path: String, client: any RemoteFileClient) async throws {
+        do {
+            try await client.createDirectory(at: path)
+        } catch {
+            let parent = (path as NSString).deletingLastPathComponent
+            let name = (path as NSString).lastPathComponent
+            let siblings = try await client.listDirectory(at: parent.isEmpty ? "/" : parent)
+            guard siblings.contains(where: { $0.name == name && $0.isDirectory }) else { throw error }
+        }
+    }
 
     private func join(_ relative: String, under root: String) -> String {
         let trimmed = root.hasSuffix("/") ? String(root.dropLast()) : root

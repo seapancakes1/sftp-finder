@@ -1,5 +1,4 @@
 import XCTest
-import FileProvider
 @testable import MoorCore
 
 final class RemotePathTests: XCTestCase {
@@ -11,9 +10,14 @@ final class RemotePathTests: XCTestCase {
         XCTAssertEqual(RemotePath.normalize("//srv//www///"), "/srv/www")
     }
 
-    func testIdentifierRoundTrip() {
-        XCTAssertEqual(RemotePath.identifier(for: "/"), .rootContainer)
-        XCTAssertEqual(RemotePath.identifier(for: "/srv/www").rawValue, "/srv/www")
+    func testNormalizeKeepsWhitespaceInNames() {
+        XCTAssertEqual(RemotePath.normalize("/d/ "), "/d/ ")
+        XCTAssertEqual(RemotePath.normalize("/srv/a "), "/srv/a ")
+        XCTAssertEqual(RemotePath.filename(of: "/d/ "), " ")
+        XCTAssertEqual(RemotePath.filename(of: "/srv/a "), "a ")
+        XCTAssertEqual(RemotePath.parent(of: "/d/ "), "/d")
+        XCTAssertEqual(RemotePath.appending("a ", to: "/srv"), "/srv/a ")
+        XCTAssertEqual(RemotePath.normalizeUserInput("  /srv/mc/ \n"), "/srv/mc")
     }
 
     func testParentAndFilename() {
@@ -30,10 +34,12 @@ final class RemotePathTests: XCTestCase {
         XCTAssertEqual(RemotePath.appending("/bar", to: "/srv"), "/srv/bar")
     }
 
-    func testPathFromRootIdentifierUsesConfiguredRoot() {
-        XCTAssertEqual(RemotePath.path(from: .rootContainer, rootPath: "/var/www"), "/var/www")
-        XCTAssertEqual(RemotePath.path(from: .workingSet, rootPath: "/srv"), "/srv")
-        let custom = NSFileProviderItemIdentifier(rawValue: "/srv/www/foo.txt")
-        XCTAssertEqual(RemotePath.path(from: custom, rootPath: "/"), "/srv/www/foo.txt")
+    func testResolvingALinkTarget() {
+        XCTAssertEqual(RemotePath.resolve("b.txt", against: "/srv/a"), "/srv/a/b.txt")
+        XCTAssertEqual(RemotePath.resolve("../real/b.txt", against: "/srv/a"), "/srv/real/b.txt")
+        XCTAssertEqual(RemotePath.resolve("./x//y/", against: "/srv"), "/srv/x/y")
+        XCTAssertEqual(RemotePath.resolve("/etc/../opt/f", against: "/srv"), "/opt/f")
+        XCTAssertEqual(RemotePath.resolve("../../../f", against: "/srv"), "/f")
+        XCTAssertEqual(RemotePath.resolve("..", against: "/"), "/")
     }
 }

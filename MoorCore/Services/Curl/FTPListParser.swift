@@ -18,6 +18,20 @@ public enum FTPListParser {
             .compactMap { parseLine($0, parentPath: parentPath) }
     }
 
+    /// The name and target of a symlink line ("lrwxrwxrwx ... name -> target"),
+    /// nil for any other line. A name that itself contains " -> " is split at
+    /// the first one, so it reads wrong; LIST gives no way to tell.
+    static func symlink(inLine rawLine: String) -> (name: String, target: String)? {
+        let line = rawLine.trimmingCharacters(in: .whitespaces)
+        guard line.first == "l" else { return nil }
+        let tokens = line.split(separator: " ", maxSplits: 8, omittingEmptySubsequences: true)
+        guard tokens.count == 9, let arrow = tokens[8].range(of: " -> ") else { return nil }
+        let name = String(tokens[8][..<arrow.lowerBound])
+        let target = String(tokens[8][arrow.upperBound...])
+        guard !name.isEmpty, !target.isEmpty else { return nil }
+        return (name, target)
+    }
+
     static func parseLine(_ rawLine: String, parentPath: String) -> RemoteFile? {
         let line = rawLine.trimmingCharacters(in: .whitespaces)
         if line.isEmpty { return nil }

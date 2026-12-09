@@ -80,7 +80,7 @@ public struct BackupRotation: Sendable {
             for entry in toDelete {
                 let remotePath = "\(trimmed)/\(entry.name)"
                 do {
-                    try await removeDirectoryRecursively(at: remotePath, client: client)
+                    try await client.removeRecursively(at: remotePath)
                     removed += 1
                 } catch {
                     MoorLog.minecraft.debug(
@@ -93,25 +93,5 @@ public struct BackupRotation: Sendable {
             }
         }
         return pruned
-    }
-
-    /// Deletes a directory and everything under it. SFTP `rmdir` refuses
-    /// non-empty dirs, so walk the tree bottom-up. Depth is bounded in
-    /// practice — backup folders hold a flat list of jars — but we still
-    /// recurse safely in case a future backup kind adds subdirs.
-    private func removeDirectoryRecursively(
-        at path: String,
-        client: any RemoteFileClient
-    ) async throws {
-        let entries = try await client.listDirectory(at: path)
-        for entry in entries {
-            let childPath = "\(path)/\(entry.name)"
-            if entry.isDirectory {
-                try await removeDirectoryRecursively(at: childPath, client: client)
-            } else {
-                try await client.remove(at: childPath)
-            }
-        }
-        try await client.remove(at: path)
     }
 }

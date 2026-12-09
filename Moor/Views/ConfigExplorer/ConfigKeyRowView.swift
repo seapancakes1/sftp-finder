@@ -47,7 +47,11 @@ struct ConfigKeyRowView: View {
                         .font(.caption)
                 }
             }
-            editor
+            if entry.isEditable {
+                editor
+            } else {
+                readOnlyValue
+            }
             if let help = catalogEntry?.help {
                 HStack(alignment: .top, spacing: 4) {
                     Image(systemName: "info.circle").font(.caption2).foregroundStyle(.secondary)
@@ -69,6 +73,24 @@ struct ConfigKeyRowView: View {
             RoundedRectangle(cornerRadius: 6)
                 .fill(isEdited ? Color.accentColor.opacity(0.08) : Color.clear)
         )
+    }
+
+    // MARK: - Read-only
+
+    /// Shown instead of an editor for entries the parser can't round-trip
+    /// safely (inline lists/maps, block scalars, duplicate keys, ...).
+    private var readOnlyValue: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(entry.value.displayString)
+                .font(.callout.monospaced())
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .lineLimit(4)
+            Label(entry.readOnlyReason ?? "Read-only", systemImage: "lock.fill")
+                .labelStyle(.titleAndIcon)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
     }
 
     // MARK: - Editor dispatch

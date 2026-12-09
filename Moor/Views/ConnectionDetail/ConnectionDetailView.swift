@@ -48,6 +48,10 @@ struct ConnectionDetailView: View {
                     }
                 }
 
+                if list.needsKeyReimport(connection) {
+                    keyReimportBanner
+                }
+
                 syncIssuesSection
 
                 ConnectionDetailPluginSections(connection: connection)
@@ -159,47 +163,87 @@ struct ConnectionDetailView: View {
         return !providers.isEmpty
     }
 
-    /// "Last synced 2m ago" inline label + Refresh button. Reads
-    /// `EnumerationTimestampStore` (FPE-written) via the view-model so
-    /// the user has an objective signal of how stale the Finder view is.
-    /// Re-renders on the VM's 30s ticker via `freshnessTick`.
+    /// Finder freshness: the sync extension's observed health and when it
+    /// last heard from the server. While Finder is showing the server, the
+    /// extension re-checks open folders every few seconds, so "checked 3s
+    /// ago" means the Finder view really is current.
     @ViewBuilder
     private var lastSyncedRow: some View {
-        let _ = list.freshnessTick
-        let last = list.lastEnumerated(for: connection.id)
+        let sync = list.syncStatus(for: connection.id)
         HStack(spacing: 6) {
-            Image(systemName: "clock.arrow.circlepath")
+            Image(systemName: freshnessSymbol(sync))
                 .font(.callout)
-                .foregroundStyle(lastSyncedColor(last))
-            Text(lastSyncedText(last))
+                .foregroundStyle(freshnessColor(sync))
+            Text(freshnessText(sync))
                 .font(.callout)
                 .foregroundStyle(.secondary)
+                .help(sync?.message ?? "")
             Button("Refresh") {
                 Task { await list.refreshFinder(connection) }
             }
             .controlSize(.small)
-            .help("Reload this folder in Finder")
+            .help("Re-check this server's folders in Finder now")
         }
         .padding(.top, 2)
     }
 
-    private func lastSyncedText(_ date: Date?) -> String {
-        guard let date else { return "Never synced" }
-        return "Last synced \(RelativeTime.short(date))"
+    private func freshnessText(_ sync: ServerSyncStatus?) -> String {
+        guard let sync else { return "Not opened in Finder yet" }
+        let contact = sync.lastContact.map { "checked \(RelativeTime.short($0))" }
+        switch sync.health {
+        case .connected:
+            return ["Finder is up to date", contact].compactMap { $0 }.joined(separator: " · ")
+        case .offline:
+            return ["Server unreachable", sync.lastContact.map { "last contact \(RelativeTime.short($0))" }]
+                .compactMap { $0 }.joined(separator: " · ")
+        case .signInProblem:
+            return "Sign-in problem: Finder can't update"
+        case .unknown:
+            return contact.map { "Finder \($0)" } ?? "Waiting for Finder"
+        }
     }
 
-    private func lastSyncedColor(_ date: Date?) -> Color {
-        guard let date else { return .red }
-        let elapsed = Date().timeIntervalSince(date)
-        if elapsed < 5 * 60 { return .green }
-        if elapsed < 30 * 60 { return .yellow }
-        return .secondary
+    private func freshnessSymbol(_ sync: ServerSyncStatus?) -> String {
+        switch sync?.health {
+        case .connected: return "checkmark.circle"
+        case .offline: return "wifi.exclamationmark"
+        case .signInProblem: return "key.slash"
+        case .unknown, nil: return "clock.arrow.circlepath"
+        }
+    }
+
+    private func freshnessColor(_ sync: ServerSyncStatus?) -> Color {
+        switch sync?.health {
+        case .connected: return .green
+        case .offline: return .orange
+        case .signInProblem: return .red
+        case .unknown, nil: return .secondary
+        }
     }
 
     /// "Sync Issues" panel — visible only when the FPE has recorded
     /// failed uploads/modifications/deletes for this connection. Tinted
     /// orange so it draws the eye; rows show a Dismiss button so the
     /// user can clear individual entries after acknowledging them.
+    /// Connections saved before Moor kept SSH keys in the Keychain.
+    private var keyReimportBanner: some View {
+        GroupBox {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "key.fill").foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Choose your SSH key again").font(.headline)
+                    Text("Finder can't open key files on disk, so Moor keeps a copy of the key in your Keychain. Choose the key once in Edit to let Finder sign in.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Button("Edit…") { list.editingConnection = connection }
+                    .controlSize(.small)
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
     @ViewBuilder
     private var syncIssuesSection: some View {
         let _ = list.syncFailureVersion
@@ -217,7 +261,7 @@ struct ConnectionDetailView: View {
                         }
                         .controlSize(.small)
                     }
-                    Text("Some files didn't reach the server. Your local copy is fine, but the server didn't receive them — try again or check your connection.")
+                    Text("Some changes in Finder couldn't be applied to the server as-is. Nothing was deleted: your copies are still on this Mac or saved beside the original.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Divider()
@@ -237,7 +281,7 @@ struct ConnectionDetailView: View {
     @ViewBuilder
     private func syncIssueRow(_ failure: SyncFailure) -> some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "doc.fill")
+            Image(systemName: failure.kind == .conflict ? "doc.on.doc.fill" : "doc.fill")
                 .foregroundStyle(.orange)
                 .font(.callout)
                 .padding(.top, 2)
@@ -249,7 +293,7 @@ struct ConnectionDetailView: View {
                         .truncationMode(.middle)
                     Text("·")
                         .foregroundStyle(.secondary)
-                    Text("\(failure.kind.verb) failed")
+                    Text(failure.kind == .conflict ? "Edited in two places" : "\(failure.kind.verb) failed")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Text("·")

@@ -6,7 +6,7 @@ final class CredentialVaultTests: XCTestCase {
         let service = "io.moor.Moor.tests.\(UUID().uuidString)"
         let keychain = KeychainStore(service: service, accessGroup: nil)
         let vault = CredentialVault(keychain: keychain)
-        let cleanup: () -> Void = { /* tests cleanup per-id below */ }
+        let cleanup: () -> Void = { try? keychain.removeAllItems() }
         return (vault, cleanup)
     }
 

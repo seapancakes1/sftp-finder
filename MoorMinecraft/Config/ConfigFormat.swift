@@ -111,17 +111,50 @@ public struct ConfigEntry: Sendable, Equatable, Hashable {
     /// Inline comment on the same line (e.g. `pvp=true # friendly`).
     /// Preserved on round-trip.
     public let trailingComment: String?
+    /// UTF-8 byte range of the value token inside `ConfigFile.rawText`.
+    /// Serializers replace exactly these bytes (and nothing else) when
+    /// the entry is edited. `nil` when the parser couldn't locate it.
+    public let valueByteRange: Range<Int>?
+    /// `false` when the entry can't be edited without risking
+    /// corruption (inline lists/maps, block scalars, duplicate keys,
+    /// ...). The UI must not offer an edit field for such entries and
+    /// serializers throw if an edit for one is requested.
+    public let isEditable: Bool
+    /// Short human explanation shown instead of an editor when
+    /// `isEditable` is `false`.
+    public let readOnlyReason: String?
 
     public init(
         keyPath: [String],
         value: ConfigValue,
         originalLineRange: Range<Int>? = nil,
-        trailingComment: String? = nil
+        trailingComment: String? = nil,
+        valueByteRange: Range<Int>? = nil,
+        isEditable: Bool = true,
+        readOnlyReason: String? = nil
     ) {
         self.keyPath = keyPath
         self.value = value
         self.originalLineRange = originalLineRange
         self.trailingComment = trailingComment
+        self.valueByteRange = valueByteRange
+        self.isEditable = isEditable && valueByteRange != nil
+        self.readOnlyReason = (isEditable && valueByteRange != nil)
+            ? nil
+            : (readOnlyReason ?? "This value can't be edited safely here.")
+    }
+
+    /// Copy of this entry flagged read-only.
+    func markedReadOnly(_ reason: String) -> ConfigEntry {
+        ConfigEntry(
+            keyPath: keyPath,
+            value: value,
+            originalLineRange: originalLineRange,
+            trailingComment: trailingComment,
+            valueByteRange: valueByteRange,
+            isEditable: false,
+            readOnlyReason: reason
+        )
     }
 
     /// Dot-joined key path, used as both display label and as the key

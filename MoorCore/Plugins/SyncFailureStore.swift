@@ -10,7 +10,7 @@ import Foundation
 /// so the FPE can write while the main app is closed and the failures persist
 /// until the user dismisses them.
 public struct SyncFailureStore: Sendable {
-    public static let defaultSuiteName = "group.3VB6MP29FK.io.moor.Moor"
+    public static let defaultSuiteName = AppGroup.identifier
 
     /// How many failures we keep per connection. Old entries roll off the
     /// front of the list when the cap is hit so a runaway server doesn't
@@ -27,8 +27,11 @@ public struct SyncFailureStore: Sendable {
         self.defaults = defaults
     }
 
+    /// Adds `failure`, replacing an earlier one about the same path and
+    /// operation so retries don't fill the list.
     public func record(_ failure: SyncFailure, connectionID: UUID) {
         var existing = failures(connectionID: connectionID)
+        existing.removeAll { $0.path == failure.path && $0.kind == failure.kind }
         existing.append(failure)
         if existing.count > Self.perConnectionCap {
             existing.removeFirst(existing.count - Self.perConnectionCap)
@@ -54,6 +57,20 @@ public struct SyncFailureStore: Sendable {
         }
     }
 
+    /// Drops failures about `path` once a later change to it went through.
+    /// Conflict notices stay until the user dismisses them: the conflict
+    /// copy is still there to sort out.
+    public func clear(path: String, connectionID: UUID) {
+        let existing = failures(connectionID: connectionID)
+        let remaining = existing.filter { $0.path != path || $0.kind == .conflict }
+        guard remaining.count != existing.count else { return }
+        if remaining.isEmpty {
+            defaults.removeObject(forKey: Self.key(connectionID))
+        } else {
+            write(remaining, connectionID: connectionID)
+        }
+    }
+
     public func clearAll(connectionID: UUID) {
         defaults.removeObject(forKey: Self.key(connectionID))
     }
@@ -74,6 +91,8 @@ public struct SyncFailure: Codable, Sendable, Identifiable, Equatable {
         case modify
         case rename
         case delete
+        /// Edited on both sides; the local edit was kept as a copy.
+        case conflict
 
         public var verb: String {
             switch self {
@@ -81,6 +100,7 @@ public struct SyncFailure: Codable, Sendable, Identifiable, Equatable {
             case .modify: return "Update"
             case .rename: return "Rename"
             case .delete: return "Delete"
+            case .conflict: return "Conflict"
             }
         }
     }

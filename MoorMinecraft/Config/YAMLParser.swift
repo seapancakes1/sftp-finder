@@ -3,264 +3,413 @@ import Foundation
 /// Hand-rolled YAML parser + serializer targeting the subset actually
 /// used by Paper / Bukkit / Spigot / common plugin configs:
 ///
-/// - Scalars: strings (bare, single-quoted, double-quoted), bools
-///   (`true`/`false`/`yes`/`no`), ints, floats
-/// - Nested maps via indentation
-/// - Sequences of primitives (flow form `[a, b]` or block form `- a`)
-/// - Line comments (`#` at line start OR trailing after ≥1 space)
+/// - Block mappings via indentation, including sequences of maps
+///   (`- name: x` items get index path segments: `worlds.0.name`)
+/// - Block sequences of scalars (`- a`)
+/// - Scalars: bare, single-quoted, double-quoted; bools, ints, floats
+/// - Line comments (`#` at line start or after whitespace)
+/// - LF and CRLF line endings
 ///
-/// **Out of scope** — files using any of these degrade to raw-text:
-/// - Anchors (`&x`) and aliases (`*x`)
-/// - Merge keys (`<<`)
-/// - Folded / literal block strings (`>`, `|`)
-/// - Multi-document files (`---` separator)
-/// - Complex keys / tagged values
-/// - Sequences of maps
+/// Entries that exist but can't be edited safely are surfaced
+/// **read-only**: flow collections (`[a, b]`, `{a: 1}`), block scalars
+/// (`|`, `>`), `null` values, and duplicate keys.
 ///
-/// The degradation rule keeps us honest: files that need full YAML
-/// semantics go raw-text rather than silently losing data on round-trip.
+/// Files using any of these degrade the whole file to raw-text mode
+/// (`format == .unknown`) because they change how other lines must be
+/// read: anchors (`&x`), aliases (`*x`), merge keys (`<<`), tags (`!x`),
+/// multi-document files, tab indentation, multi-line plain/quoted
+/// scalars, nested `- - x` sequences, complex keys.
+///
+/// Editing replaces only the bytes of the value token; indentation,
+/// quoting style, comments and line endings are untouched.
 public enum YAMLParser {
 
-    public static func parse(path: String, text: String) -> ConfigFile {
-        if hasUnsupportedSyntax(text) {
-            return ConfigFile(
-                path: path,
-                format: .unknown,
-                entries: [],
-                rawText: text,
-                parseWarnings: ["This YAML file uses features Moor can't edit safely (anchors, multi-line strings, or sequences of maps). Showing it as raw text."]
-            )
-        }
-        var entries: [ConfigEntry] = []
-        let lines = text.components(separatedBy: "\n")
-        var stack: [(indent: Int, keys: [String])] = []
-        var warnings: [String] = []
+    private struct Degrade: Error { let reason: String }
 
-        for (idx, line) in lines.enumerated() {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
-            let indent = leadingSpaces(line)
-            while let top = stack.last, top.indent >= indent {
-                stack.removeLast()
-            }
-            // Split off trailing comment first.
-            let (working, trailingComment) = splitTrailingComment(trimmed)
-            guard let colonIdx = findKeySeparator(working) else {
-                // Could be a sequence item at this indent ("- value") —
-                // we only partially support sequences, and standalone
-                // sequence lines without a parent key degrade.
-                warnings.append("Line \(idx + 1): unrecognized structure")
-                continue
-            }
-            let key = String(working[working.startIndex..<colonIdx]).trimmingCharacters(in: .whitespaces)
-            let afterColon = working.index(after: colonIdx)
-            let valuePart = afterColon < working.endIndex
-                ? String(working[afterColon..<working.endIndex]).trimmingCharacters(in: .whitespaces)
-                : ""
-            let parentKeys = stack.map { $0.keys }.flatMap { $0 }
-            let keyPath = parentKeys + [key]
-
-            if valuePart.isEmpty {
-                // Map header — push onto the stack for children.
-                stack.append((indent: indent, keys: [key]))
-                continue
-            }
-            guard let value = parseScalarOrFlowSeq(valuePart) else {
-                warnings.append("Line \(idx + 1): unrecognized value '\(valuePart)'")
-                continue
-            }
-            entries.append(ConfigEntry(
-                keyPath: keyPath,
-                value: value,
-                originalLineRange: idx..<(idx + 1),
-                trailingComment: trailingComment
-            ))
-        }
-        return ConfigFile(
-            path: path,
-            format: .yaml,
-            entries: entries,
-            rawText: text,
-            parseWarnings: warnings
-        )
+    private enum FrameKind { case map, seq }
+    private struct Frame {
+        var kind: FrameKind
+        var indent: Int
+        var path: [String]
+        var seqCount = 0
+    }
+    private struct Pending {
+        var isMapKey: Bool
+        var indent: Int
+        var path: [String]
     }
 
+    private static let rawWarning = "This YAML file uses features Moor can't edit safely (anchors, multi-line strings, or unusual structure). Showing it as raw text."
+
+    public static func parse(path: String, text: String) -> ConfigFile {
+        func unknown(_ why: String) -> ConfigFile {
+            ConfigFile(path: path, format: .unknown, entries: [], rawText: text, parseWarnings: [why])
+        }
+        if text.hasPrefix("---") || text.contains("\n---") || text.hasPrefix("%") {
+            return unknown(rawWarning)
+        }
+        do {
+            let entries = try parseStructured(text)
+            return ConfigFile(
+                path: path,
+                format: .yaml,
+                entries: ConfigSource.flagDuplicates(entries),
+                rawText: text,
+                parseWarnings: []
+            )
+        } catch {
+            return unknown(rawWarning)
+        }
+    }
+
+    // MARK: - Structure walk
+
+    private static func parseStructured(_ text: String) throws -> [ConfigEntry] {
+        let b = Array(text.utf8)
+        let lines = ConfigSource.lines(of: b)
+        var entries: [ConfigEntry] = []
+        var stack: [Frame] = []
+        var pending: Pending?
+        var started = false
+        var i = 0
+
+        func isBlank(_ l: SourceLine) -> Bool {
+            var p = l.start
+            while p < l.end { if !ConfigSource.isSpace(b[p]) { return false }; p += 1 }
+            return true
+        }
+        func leadingSpaces(_ l: SourceLine) -> Int {
+            var n = 0
+            while l.start + n < l.end, b[l.start + n] == 0x20 { n += 1 }
+            return n
+        }
+
+        /// Handles the value region of a key line / dash scalar starting at `from`.
+        func handleValue(path: [String], from: Int, to: Int, parentColumn: Int) throws {
+            var vs = from
+            while vs < to, b[vs] == 0x20 { vs += 1 }
+            if vs >= to || b[vs] == UInt8(ascii: "#") {
+                pending = Pending(isMapKey: true, indent: parentColumn, path: path)
+                i += 1
+                return
+            }
+            let first = b[vs]
+            if first == 0x09 { throw Degrade(reason: "tab") }
+            if first == UInt8(ascii: "&") || first == UInt8(ascii: "*") || first == UInt8(ascii: "!")
+                || first == UInt8(ascii: "@") || first == UInt8(ascii: "`") {
+                throw Degrade(reason: "anchor/alias/tag")
+            }
+            if first == UInt8(ascii: "[") || first == UInt8(ascii: "{") {
+                guard let end = scanFlow(b, from: vs) else { throw Degrade(reason: "flow") }
+                let endLineIdx = ConfigSource.lineIndex(containing: end - 1, in: lines)
+                let endLine = lines[endLineIdx]
+                guard end <= endLine.end, restIsBlankOrComment(b, from: end, to: endLine.end) else {
+                    throw Degrade(reason: "text after flow")
+                }
+                let token = ConfigSource.string(b, vs, end)
+                let value: ConfigValue = (first == UInt8(ascii: "[") && endLineIdx == i)
+                    ? (parseFlowSeq(token) ?? .string(token))
+                    : .string(token)
+                entries.append(ConfigEntry(
+                    keyPath: path,
+                    value: value,
+                    originalLineRange: i..<(endLineIdx + 1),
+                    trailingComment: comment(b, from: end, to: endLine.end),
+                    valueByteRange: vs..<end,
+                    isEditable: false,
+                    readOnlyReason: "Inline lists and maps aren't editable here; use Raw text."
+                ))
+                i = endLineIdx + 1
+                return
+            }
+            guard let scan = scanScalar(b, from: vs, to: to) else { throw Degrade(reason: "scalar") }
+            let token = ConfigSource.string(b, vs, scan.end)
+            if (first == UInt8(ascii: "|") || first == UInt8(ascii: ">")), isBlockHeader(token) {
+                var j = i + 1
+                var collected: [String] = []
+                while j < lines.count {
+                    let l = lines[j]
+                    if isBlank(l) { collected.append(""); j += 1; continue }
+                    if leadingSpaces(l) > parentColumn {
+                        collected.append(l.text.trimmingCharacters(in: .whitespaces))
+                        j += 1
+                    } else {
+                        break
+                    }
+                }
+                entries.append(ConfigEntry(
+                    keyPath: path,
+                    value: .string(collected.joined(separator: "\n").trimmingCharacters(in: .newlines)),
+                    originalLineRange: i..<j,
+                    trailingComment: nil,
+                    valueByteRange: vs..<scan.end,
+                    isEditable: false,
+                    readOnlyReason: "Multi-line text blocks aren't editable here; use Raw text."
+                ))
+                i = j
+                return
+            }
+            let value = parseScalar(token)
+            let isNull: Bool = { if case .null = value { return true } else { return false } }()
+            entries.append(ConfigEntry(
+                keyPath: path,
+                value: value,
+                originalLineRange: i..<(i + 1),
+                trailingComment: scan.commentStart.map { ConfigSource.string(b, $0, to) },
+                valueByteRange: vs..<scan.end,
+                isEditable: !isNull,
+                readOnlyReason: isNull ? "Empty (null) values aren't editable here; use Raw text." : nil
+            ))
+            i += 1
+        }
+
+        while i < lines.count {
+            let line = lines[i]
+            if isBlank(line) { i += 1; continue }
+            let indent = leadingSpaces(line)
+            let p = line.start + indent
+            let to = line.end
+            if b[p] == UInt8(ascii: "#") { i += 1; continue }
+            if b[p] == 0x09 { throw Degrade(reason: "tab indentation") }
+
+            if isDash(b, at: p, to: to) {
+                if let pd = pending {
+                    if pd.isMapKey && indent >= pd.indent {
+                        stack.append(Frame(kind: .seq, indent: indent, path: pd.path))
+                    } else if !pd.isMapKey && indent > pd.indent {
+                        throw Degrade(reason: "nested sequence")
+                    }
+                    pending = nil
+                }
+                while let top = stack.last, top.indent > indent { stack.removeLast() }
+                guard let top = stack.last, top.kind == .seq, top.indent == indent else {
+                    throw Degrade(reason: "unexpected sequence item")
+                }
+                started = true
+                let idx = top.seqCount
+                stack[stack.count - 1].seqCount += 1
+                let itemPath = top.path + [String(idx)]
+                var q = p + 1
+                while q < to, b[q] == 0x20 { q += 1 }
+                if q >= to || b[q] == UInt8(ascii: "#") {
+                    pending = Pending(isMapKey: false, indent: indent, path: itemPath)
+                    i += 1
+                    continue
+                }
+                if b[q] == 0x09 || isDash(b, at: q, to: to) { throw Degrade(reason: "nested sequence") }
+                let col = q - line.start
+                if let (key, colon) = findKey(b, from: q, to: to) {
+                    if key == "<<" { throw Degrade(reason: "merge key") }
+                    stack.append(Frame(kind: .map, indent: col, path: itemPath))
+                    try handleValue(path: itemPath + [key], from: colon + 1, to: to, parentColumn: col)
+                } else {
+                    try handleValue(path: itemPath, from: q, to: to, parentColumn: indent)
+                }
+                continue
+            }
+
+            // Mapping key line.
+            var consumedPending = false
+            if let pd = pending {
+                if indent > pd.indent {
+                    stack.append(Frame(kind: .map, indent: indent, path: pd.path))
+                    consumedPending = true
+                }
+                pending = nil
+            }
+            if !consumedPending {
+                while let top = stack.last,
+                      top.indent > indent || (top.indent == indent && top.kind == .seq) {
+                    stack.removeLast()
+                }
+            }
+            if stack.isEmpty {
+                guard !started else { throw Degrade(reason: "dedent below root") }
+                stack.append(Frame(kind: .map, indent: indent, path: []))
+            }
+            started = true
+            guard let top = stack.last, top.kind == .map, top.indent == indent else {
+                throw Degrade(reason: "inconsistent indentation")
+            }
+            guard let (key, colon) = findKey(b, from: p, to: to) else {
+                throw Degrade(reason: "not a key")
+            }
+            if key == "<<" { throw Degrade(reason: "merge key") }
+            try handleValue(path: top.path + [key], from: colon + 1, to: to, parentColumn: indent)
+        }
+        return entries
+    }
+
+    // MARK: - Rewrite
+
+    /// Replaces the value token of each edited key. Throws if a key is
+    /// missing, read-only, or its new value can't be written.
     public static func serialize(
         original: ConfigFile,
         updatedValues: [String: ConfigValue]
-    ) -> String {
+    ) throws -> String {
         guard !updatedValues.isEmpty else { return original.rawText }
-        guard original.format == .yaml else { return original.rawText }
-        var lines = original.rawText.components(separatedBy: "\n")
-        var consumedKeys = Set<String>()
-        for entry in original.entries {
-            guard let range = entry.originalLineRange else { continue }
-            guard let newValue = updatedValues[entry.displayKey] else { continue }
-            guard range.lowerBound < lines.count else { continue }
-            let sourceLine = lines[range.lowerBound]
-            lines[range.lowerBound] = rewriteLine(
-                sourceLine,
-                key: entry.keyPath.last ?? entry.displayKey,
-                newValue: newValue,
-                trailingComment: entry.trailingComment
-            )
-            consumedKeys.insert(entry.displayKey)
+        guard original.format == .yaml else { throw ConfigEditError.wrongFormat(original.format) }
+        let bytes = Array(original.rawText.utf8)
+        let resolved = try ConfigSource.resolve(original: original, updatedValues: updatedValues)
+        var reps: [(range: Range<Int>, text: String)] = []
+        for r in resolved {
+            let token = ConfigSource.string(bytes, r.range.lowerBound, r.range.upperBound)
+            reps.append((r.range, try encodeScalar(r.value, key: r.entry.displayKey, originalToken: token)))
         }
-        var out = lines.joined(separator: "\n")
-        let appended = updatedValues.keys.filter { !consumedKeys.contains($0) }.sorted()
-        if !appended.isEmpty {
-            if !out.hasSuffix("\n") { out += "\n" }
-            out += "\n# Added by Moor\n"
-            for key in appended {
-                guard let value = updatedValues[key] else { continue }
-                out += "\(key): \(encodeScalar(value))\n"
-            }
-        }
-        return out
+        return try ConfigSource.apply(reps, to: bytes)
     }
 
-    // MARK: - Unsupported-syntax detection
+    // MARK: - Byte scanning
 
-    private static func hasUnsupportedSyntax(_ text: String) -> Bool {
-        // Multi-document.
-        if text.contains("\n---") || text.hasPrefix("---") { return true }
-        // Scan line-by-line for: anchors, aliases, merge keys, and
-        // block-scalar openers (`|` or `>`) after the key separator.
-        for line in text.components(separatedBy: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
-            // Block scalar — `key: |` or `key: >` (possibly with `+`/`-`
-            // chomping indicator). The line must END with `|` or `>`
-            // (after stripping any trailing chomping + whitespace).
-            if let colon = trimmed.firstIndex(of: ":") {
-                let after = trimmed[trimmed.index(after: colon)...]
-                    .trimmingCharacters(in: .whitespaces)
-                if after == "|" || after == ">" ||
-                   after == "|-" || after == ">-" ||
-                   after == "|+" || after == ">+" {
-                    return true
-                }
-            }
-            // Anchors, aliases, merge keys outside strings.
-            let withoutStrings = stripQuoted(trimmed)
-            if withoutStrings.contains(" &") || withoutStrings.contains(": &")
-                || withoutStrings.contains(" *") || withoutStrings.contains(": *")
-                || withoutStrings.contains("<<:") {
-                return true
-            }
-        }
-        return false
+    private static func isDash(_ b: [UInt8], at p: Int, to: Int) -> Bool {
+        b[p] == UInt8(ascii: "-") && (p + 1 >= to || ConfigSource.isSpace(b[p + 1]))
     }
 
-    private static func stripQuoted(_ line: String) -> String {
-        var out = ""
-        var inString = false
-        var quote: Character = "\""
-        for ch in line {
-            if inString {
-                if ch == quote { inString = false }
-                continue
-            }
-            if ch == "\"" || ch == "'" {
-                inString = true
-                quote = ch
-                continue
-            }
-            out.append(ch)
-        }
-        return out
+    private static func restIsBlankOrComment(_ b: [UInt8], from: Int, to: Int) -> Bool {
+        var p = from
+        while p < to, ConfigSource.isSpace(b[p]) { p += 1 }
+        return p >= to || (b[p] == UInt8(ascii: "#") && (p > from || from == 0 || ConfigSource.isSpace(b[from - 1])))
     }
 
-    // MARK: - Line-level helpers
-
-    private static func leadingSpaces(_ line: String) -> Int {
-        var count = 0
-        for ch in line {
-            if ch == " " { count += 1 } else { break }
-        }
-        return count
+    private static func comment(_ b: [UInt8], from: Int, to: Int) -> String? {
+        var p = from
+        while p < to, ConfigSource.isSpace(b[p]) { p += 1 }
+        return p < to ? ConfigSource.string(b, p, to) : nil
     }
 
-    private static func findKeySeparator(_ line: String) -> String.Index? {
-        var idx = line.startIndex
-        var inString = false
-        var quote: Character = "\""
-        while idx < line.endIndex {
-            let ch = line[idx]
-            if inString {
-                if ch == quote { inString = false }
-                idx = line.index(after: idx)
-                continue
+    /// Finds `key:` at the start of `from..<to`. Returns the decoded key
+    /// and the offset of the colon.
+    private static func findKey(_ b: [UInt8], from: Int, to: Int) -> (String, Int)? {
+        guard from < to else { return nil }
+        let first = b[from]
+        if first == UInt8(ascii: "[") || first == UInt8(ascii: "{") || first == UInt8(ascii: "*")
+            || first == UInt8(ascii: "&") || first == UInt8(ascii: "!") || first == UInt8(ascii: "|")
+            || first == UInt8(ascii: ">") || first == UInt8(ascii: "?") {
+            return nil
+        }
+        if first == UInt8(ascii: "\"") || first == UInt8(ascii: "'") {
+            guard let close = closingQuote(b, open: from, to: to) else { return nil }
+            var p = close + 1
+            while p < to, ConfigSource.isSpace(b[p]) { p += 1 }
+            guard p < to, b[p] == UInt8(ascii: ":"), p + 1 >= to || ConfigSource.isSpace(b[p + 1]) else {
+                return nil
             }
-            if ch == "\"" || ch == "'" {
-                inString = true
-                quote = ch
-                idx = line.index(after: idx)
-                continue
+            let inner = ConfigSource.string(b, from + 1, close)
+            let key = first == UInt8(ascii: "\"")
+                ? unescapeDoubleQuoted(inner)
+                : inner.replacingOccurrences(of: "''", with: "'")
+            return (key, p)
+        }
+        var p = from
+        while p < to {
+            if b[p] == UInt8(ascii: ":"), p + 1 >= to || ConfigSource.isSpace(b[p + 1]) {
+                let key = ConfigSource.string(b, from, p).trimmingCharacters(in: .whitespaces)
+                return key.isEmpty ? nil : (key, p)
             }
-            if ch == ":" {
-                // Must be followed by space or EOL to be a key separator
-                // (avoids matching `url: http://…`).
-                let next = line.index(after: idx)
-                if next == line.endIndex || line[next] == " " {
-                    return idx
-                }
-            }
-            idx = line.index(after: idx)
+            if b[p] == UInt8(ascii: "#"), p > from, ConfigSource.isSpace(b[p - 1]) { return nil }
+            p += 1
         }
         return nil
     }
 
-    private static func splitTrailingComment(_ line: String) -> (String, String?) {
-        // Trailing comment needs `#` preceded by whitespace. Scan
-        // ignoring quoted strings.
-        var idx = line.startIndex
-        var inString = false
-        var quote: Character = "\""
-        var prevWasSpace = false
-        while idx < line.endIndex {
-            let ch = line[idx]
-            if inString {
-                if ch == quote { inString = false }
-                idx = line.index(after: idx)
-                prevWasSpace = false
-                continue
+    /// Offset of the quote closing the one at `open`, within `open..<to`.
+    private static func closingQuote(_ b: [UInt8], open: Int, to: Int) -> Int? {
+        let quote = b[open]
+        var q = open + 1
+        while q < to {
+            if quote == UInt8(ascii: "\"") {
+                if b[q] == UInt8(ascii: "\\") { q += 2; continue }
+                if b[q] == quote { return q }
+            } else if b[q] == quote {
+                if q + 1 < to, b[q + 1] == quote { q += 2; continue }
+                return q
             }
-            if ch == "\"" || ch == "'" {
-                inString = true
-                quote = ch
-                idx = line.index(after: idx)
-                prevWasSpace = false
-                continue
-            }
-            if ch == "#", prevWasSpace {
-                let body = String(line[line.startIndex..<idx]).trimmingCharacters(in: .whitespaces)
-                let comment = String(line[idx..<line.endIndex])
-                return (body, comment)
-            }
-            prevWasSpace = ch.isWhitespace
-            idx = line.index(after: idx)
+            q += 1
         }
-        return (line, nil)
+        return nil
+    }
+
+    /// Scans a non-flow scalar starting at `from`. `end` is one past the
+    /// token (trailing spaces excluded); `commentStart` is the `#`.
+    private static func scanScalar(_ b: [UInt8], from: Int, to: Int) -> (end: Int, commentStart: Int?)? {
+        let first = b[from]
+        if first == UInt8(ascii: "\"") || first == UInt8(ascii: "'") {
+            guard let close = closingQuote(b, open: from, to: to) else { return nil }
+            let end = close + 1
+            var p = end
+            while p < to, ConfigSource.isSpace(b[p]) { p += 1 }
+            if p >= to { return (end, nil) }
+            if b[p] == UInt8(ascii: "#"), p > end { return (end, p) }
+            return nil
+        }
+        var commentStart: Int?
+        var p = from
+        while p < to {
+            if b[p] == UInt8(ascii: "#"), p > from, ConfigSource.isSpace(b[p - 1]) {
+                commentStart = p
+                break
+            }
+            p += 1
+        }
+        var end = commentStart ?? to
+        while end > from, ConfigSource.isSpace(b[end - 1]) { end -= 1 }
+        return end > from ? (end, commentStart) : nil
+    }
+
+    /// End (exclusive) of the flow collection starting at `from`, which
+    /// may span lines. Quotes only open at token boundaries so
+    /// apostrophes inside bare words don't confuse the scan.
+    private static func scanFlow(_ b: [UInt8], from: Int) -> Int? {
+        var depth = 0
+        var p = from
+        var inDouble = false
+        var inSingle = false
+        while p < b.count {
+            let c = b[p]
+            if inDouble {
+                if c == UInt8(ascii: "\\") { p += 2; continue }
+                if c == UInt8(ascii: "\"") { inDouble = false }
+            } else if inSingle {
+                if c == UInt8(ascii: "'") {
+                    if p + 1 < b.count, b[p + 1] == UInt8(ascii: "'") { p += 2; continue }
+                    inSingle = false
+                }
+            } else {
+                let prev: UInt8 = p > from ? b[p - 1] : UInt8(ascii: "[")
+                let atBoundary = [UInt8(ascii: "["), UInt8(ascii: "{"), UInt8(ascii: ","),
+                                  UInt8(ascii: ":"), 0x20, 0x09, 0x0A].contains(prev)
+                if c == UInt8(ascii: "\""), atBoundary { inDouble = true }
+                else if c == UInt8(ascii: "'"), atBoundary { inSingle = true }
+                else if c == UInt8(ascii: "#"), prev == 0x20 || prev == 0x0A {
+                    while p < b.count, b[p] != 0x0A { p += 1 }
+                    continue
+                } else if c == UInt8(ascii: "[") || c == UInt8(ascii: "{") {
+                    depth += 1
+                } else if c == UInt8(ascii: "]") || c == UInt8(ascii: "}") {
+                    depth -= 1
+                    if depth == 0 { return p + 1 }
+                }
+            }
+            p += 1
+        }
+        return nil
+    }
+
+    private static func isBlockHeader(_ token: String) -> Bool {
+        guard let first = token.first, first == "|" || first == ">" else { return false }
+        return token.dropFirst().allSatisfy { "+-0123456789".contains($0) }
     }
 
     // MARK: - Value parsing
 
-    private static func parseScalarOrFlowSeq(_ raw: String) -> ConfigValue? {
-        if raw.isEmpty { return .string("") }
-        // Flow sequence `[a, b, c]`
-        if raw.hasPrefix("[") && raw.hasSuffix("]") {
-            let inner = String(raw.dropFirst().dropLast())
-            let pieces = splitFlow(inner)
-            let items = pieces.compactMap(parseScalar)
-            return .array(items)
-        }
-        // Flow mapping `{a: 1, b: 2}` — degrade to string representation.
-        if raw.hasPrefix("{") { return .string(raw) }
-        return parseScalar(raw)
+    private static func parseFlowSeq(_ raw: String) -> ConfigValue? {
+        guard raw.hasPrefix("["), raw.hasSuffix("]") else { return nil }
+        let inner = String(raw.dropFirst().dropLast())
+        return .array(splitFlow(inner).map(parseScalar))
     }
 
-    private static func parseScalar(_ raw: String) -> ConfigValue? {
+    private static func parseScalar(_ raw: String) -> ConfigValue {
         let trimmed = raw.trimmingCharacters(in: .whitespaces)
         if trimmed.isEmpty { return .string("") }
         if trimmed == "true" || trimmed == "yes" || trimmed == "on" { return .bool(true) }
@@ -273,7 +422,9 @@ public enum YAMLParser {
             return .string(String(trimmed.dropFirst().dropLast()).replacingOccurrences(of: "''", with: "'"))
         }
         if let n = Int64(trimmed) { return .int(n) }
-        if let d = Double(trimmed) { return .double(d) }
+        if let d = Double(trimmed), !trimmed.lowercased().contains("x"), trimmed.first.map({ $0.isNumber || $0 == "-" || $0 == "+" || $0 == "." }) == true {
+            return .double(d)
+        }
         return .string(trimmed)
     }
 
@@ -329,62 +480,63 @@ public enum YAMLParser {
         return out
     }
 
-    // MARK: - Rewrite
+    // MARK: - Encoding
 
-    private static func rewriteLine(
-        _ line: String,
-        key: String,
-        newValue: ConfigValue,
-        trailingComment: String?
-    ) -> String {
-        var prefix = ""
-        var idx = line.startIndex
-        while idx < line.endIndex, line[idx] == " " {
-            prefix.append(" ")
-            idx = line.index(after: idx)
-        }
-        var out = "\(prefix)\(key): \(encodeScalar(newValue))"
-        if let trailingComment, !trailingComment.isEmpty {
-            out += "  \(trailingComment)"
-        }
-        return out
-    }
-
-    private static func encodeScalar(_ value: ConfigValue) -> String {
+    private static func encodeScalar(
+        _ value: ConfigValue, key: String, originalToken: String
+    ) throws -> String {
         switch value {
         case .string(let s):
-            // Quote if it contains special characters or matches a
-            // reserved word / number pattern.
-            if needsQuoting(s) {
-                let escaped = s
-                    .replacingOccurrences(of: "\\", with: "\\\\")
-                    .replacingOccurrences(of: "\"", with: "\\\"")
-                    .replacingOccurrences(of: "\n", with: "\\n")
+            let hasControl = s.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+            if originalToken.hasPrefix("'"), !hasControl {
+                return "'" + s.replacingOccurrences(of: "'", with: "''") + "'"
+            }
+            if originalToken.hasPrefix("\"") || needsQuoting(s) {
+                var escaped = ""
+                for u in s.unicodeScalars {
+                    switch u {
+                    case "\\": escaped += "\\\\"
+                    case "\"": escaped += "\\\""
+                    case "\n": escaped += "\\n"
+                    case "\r": escaped += "\\r"
+                    case "\t": escaped += "\\t"
+                    default:
+                        if u.value < 0x20 || u.value == 0x7F {
+                            escaped += String(format: "\\u%04X", u.value)
+                        } else {
+                            escaped.unicodeScalars.append(u)
+                        }
+                    }
+                }
                 return "\"\(escaped)\""
             }
             return s
-        case .bool(let b): return b ? "true" : "false"
+        case .bool(let b):
+            switch originalToken.lowercased() {
+            case "yes", "no": return b ? "yes" : "no"
+            case "on", "off": return b ? "on" : "off"
+            default: return b ? "true" : "false"
+            }
         case .int(let n): return String(n)
-        case .double(let d): return String(d)
-        case .null: return "null"
-        case .array(let items):
-            return "[" + items.map(encodeScalar).joined(separator: ", ") + "]"
-        case .table:
-            // Inline mapping output isn't round-trip-safe; unsupported
-            // in our subset, so this branch is only reached on bulk
-            // writes of synthesized tables. Fall back to displayString.
-            return value.displayString
+        case .double(let d):
+            guard d.isFinite else {
+                throw ConfigEditError.unsupportedValue(key: key, reason: "infinite and NaN numbers can't be written.")
+            }
+            return String(d)
+        case .null, .array, .table:
+            throw ConfigEditError.unsupportedValue(key: key, reason: "only single values can be written.")
         }
     }
 
     private static func needsQuoting(_ s: String) -> Bool {
         if s.isEmpty { return true }
-        if ["true", "false", "yes", "no", "on", "off", "null", "~"].contains(s.lowercased()) { return true }
-        if Int64(s) != nil { return true }
-        if Double(s) != nil { return true }
-        let specials: Set<Character> = [":", "#", "&", "*", "!", "|", ">", "\"", "'", "{", "}", "[", "]", ",", "%", "@", "`"]
-        if s.contains(where: { specials.contains($0) }) { return true }
+        if ["true", "false", "yes", "no", "on", "off", "null", "~", "y", "n"].contains(s.lowercased()) { return true }
+        if s.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) { return true }
         if s.hasPrefix(" ") || s.hasSuffix(" ") { return true }
-        return false
+        // Anything that could read as a number, date or indicator.
+        if let first = s.first, first.isNumber || "+-.?".contains(first) { return true }
+        if Int64(s) != nil || Double(s) != nil { return true }
+        let specials: Set<Character> = [":", "#", "&", "*", "!", "|", ">", "\"", "'", "{", "}", "[", "]", ",", "%", "@", "`", "\\"]
+        return s.contains(where: { specials.contains($0) })
     }
 }

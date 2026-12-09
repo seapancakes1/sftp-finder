@@ -140,6 +140,16 @@ final class WorldExportModel: ObservableObject {
                 }
             )
 
+            if let serverPath = result.serverBackupPath {
+                // The backup went straight to the server; have Finder list
+                // the new folder (and `backups/` itself, if it was created).
+                let backups = RemotePath.parent(of: serverPath)
+                await DomainManager().signalPathsRefresh(
+                    connectionID: connection.id,
+                    paths: [backups, RemotePath.parent(of: backups)]
+                )
+            }
+
             try Task.checkCancellation()
 
             phase = .done(Summary(

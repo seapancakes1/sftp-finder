@@ -189,7 +189,7 @@ cat <<APPCAST
         <item>
             <title>Version $VERSION</title>
             <pubDate>$(date -u "+%a, %d %b %Y %H:%M:%S +0000")</pubDate>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
             <description><![CDATA[
                 <!-- TODO: release notes for $VERSION -->
             ]]></description>

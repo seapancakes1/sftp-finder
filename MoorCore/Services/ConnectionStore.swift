@@ -20,7 +20,7 @@ public enum ConnectionStoreError: Error, Equatable {
 /// Secrets (passwords, passphrases) still live in Keychain via `CredentialVault`
 /// — this type stores the non-secret metadata list alongside them.
 public struct ConnectionStore: @unchecked Sendable {
-    public static let defaultSuiteName = "group.3VB6MP29FK.io.moor.Moor"
+    public static let defaultSuiteName = AppGroup.identifier
     private static let storageAccount = "moor.connections.v1"
 
     private let keychain: KeychainStore
@@ -68,5 +68,6 @@ public struct ConnectionStore: @unchecked Sendable {
             MoorLog.app.error("ConnectionStore.save keychain write failed: \(String(describing: error), privacy: .public)")
             throw ConnectionStoreError.encodingFailed
         }
+        SyncSharedState.bumpConfigurationRevision()
     }
 }

@@ -63,6 +63,11 @@ struct ConnectionFormView: View {
                 TextField("Default path (optional)", text: $form.defaultRemotePath)
                     .autocorrectionDisabled()
                     .focused($focusedField, equals: .defaultPath)
+                Picker("Show in Finder", selection: $form.finderPresentation) {
+                    Text("Inside the Moor folder").tag(FinderPresentation.umbrella)
+                    Text("As its own location").tag(FinderPresentation.ownLocation)
+                }
+                .help("Its own location puts this server directly in Finder's sidebar, under Locations.")
             }
 
             Section("Authentication") {
@@ -96,6 +101,12 @@ struct ConnectionFormView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    if let error = form.keyImportError {
+                        Text(error).font(.caption).foregroundStyle(.red)
+                    } else if form.needsKeyReimport && form.privateKeyURL != nil {
+                        Text("Choose this key again so Finder can sign in. Moor now keeps a copy of the key in your Keychain.")
+                            .font(.caption).foregroundStyle(.orange)
+                    }
                     SecureField("Passphrase (optional)", text: $form.passphrase)
                         .focused($focusedField, equals: .passphrase)
                 }
@@ -161,7 +172,7 @@ struct ConnectionFormView: View {
             allowsMultipleSelection: false
         ) { result in
             if case .success(let urls) = result, let url = urls.first {
-                form.privateKeyURL = url
+                form.importKey(from: url)
             }
         }
         .hostKeyMismatchAlert(

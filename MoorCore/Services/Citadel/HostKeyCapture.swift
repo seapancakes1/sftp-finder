@@ -62,6 +62,8 @@ final class HostKeyValidator: NIOSSHClientServerAuthenticationDelegate, @uncheck
         case matched(KnownHost)
         case newHost
         case mismatch(expected: KnownHost, actual: HostKeyFingerprint)
+        /// The trusted-host list couldn't be read, so the key wasn't checked.
+        case unverifiable
     }
 
     init(store: KnownHostStore, connectionID: UUID, host: String, port: Int) {
@@ -86,7 +88,17 @@ final class HostKeyValidator: NIOSSHClientServerAuthenticationDelegate, @uncheck
         lock.lock()
         _capturedKey = hostKey
 
-        if let known = store.host(for: connectionID) {
+        let stored: KnownHost?
+        do {
+            stored = try store.host(for: connectionID)
+        } catch {
+            // Can't tell a new server from a changed key: refuse.
+            _outcome = .unverifiable
+            lock.unlock()
+            validationCompletePromise.fail(error)
+            return
+        }
+        if let known = stored {
             if known.fingerprintSHA256 == fingerprint.sha256 {
                 _outcome = .matched(known)
                 lock.unlock()

@@ -1,428 +1,370 @@
 import Foundation
 
-/// Parser + serializer for `.json` and `.json5` files. JSON is handled
-/// via `JSONSerialization`; JSON5 adds support for `//` + `/* */`
-/// comments and trailing commas by stripping them before decode and
-/// keeping the comment text in a sidecar map for round-trip.
+/// Parser + serializer for `.json` and `.json5` files.
 ///
-/// Mod configs frequently use JSON5 for its comment friendliness
-/// (Sodium, IrisShaders, etc.). Bare JSON round-trips cleanly too —
-/// we just never have comments to restore.
+/// A small byte-offset-aware reader (comments, trailing commas, single
+/// quotes, unquoted keys, hex/`+`/`.5` numbers, line continuations) walks
+/// the document and records the exact byte range of every value. An edit
+/// replaces only that range, so comments, key order, indentation, commas
+/// and line endings are never touched. Plain `.json` is first validated
+/// with `JSONSerialization` so invalid files degrade to raw text.
+///
+/// Entries come out in source order. Nested objects flatten into dotted
+/// key paths; arrays of objects flatten with index segments
+/// (`items.0.name`). Arrays of scalars appear as one **read-only** entry;
+/// `null` values are read-only too, as are duplicate keys.
 public enum JSONParser {
 
     public static func parse(path: String, text: String, format: ConfigFormat) -> ConfigFile {
-        // JSON5 preprocessing: strip comments + trailing commas.
-        let (stripped, warnings) = (format == .json5)
-            ? stripJSON5Features(text)
-            : (text, [])
-
-        guard let data = stripped.data(using: .utf8) else {
-            return ConfigFile(
-                path: path,
-                format: .unknown,
-                entries: [],
-                rawText: text,
-                parseWarnings: ["Could not encode as UTF-8"]
-            )
+        func unknown(_ why: String) -> ConfigFile {
+            ConfigFile(path: path, format: .unknown, entries: [], rawText: text, parseWarnings: [why])
         }
-        let root: Any
+        let bytes = Array(text.utf8)
+        if format == .json {
+            guard (try? JSONSerialization.jsonObject(with: Data(bytes), options: [.fragmentsAllowed])) != nil else {
+                return unknown("Moor couldn't parse this JSON file. Showing it as raw text.")
+            }
+        }
+        var reader = Reader(b: bytes)
+        let root: Node
         do {
-            root = try JSONSerialization.jsonObject(
-                with: data,
-                options: [.fragmentsAllowed]
-            )
+            root = try reader.readDocument()
         } catch {
-            return ConfigFile(
-                path: path,
-                format: .unknown,
-                entries: [],
-                rawText: text,
-                parseWarnings: ["Moor couldn't parse this JSON file. Showing it as raw text."]
-            )
+            return unknown("Moor couldn't parse this JSON file. Showing it as raw text.")
         }
-        let entries = flatten(value: root, keyPath: [])
+        let lines = ConfigSource.lines(of: bytes)
+        var entries: [ConfigEntry] = []
+        flatten(root, path: [], bytes: bytes, lines: lines, into: &entries)
         return ConfigFile(
             path: path,
             format: format,
-            entries: entries,
+            entries: ConfigSource.flagDuplicates(entries),
             rawText: text,
-            parseWarnings: warnings
+            parseWarnings: []
         )
     }
 
-    /// Serializes the parsed file + edits back to a string. For JSON
-    /// we re-emit using `JSONSerialization` with `.prettyPrinted` +
-    /// `.sortedKeys` for stable ordering. JSON5 retains its original
-    /// comments by doing a targeted per-line rewrite — we locate each
-    /// changed key's line and swap the value token in place.
+    /// Replaces the value token of each edited key; everything else stays
+    /// byte-identical. Throws if a key is missing, read-only, or its new
+    /// value can't be written.
     public static func serialize(
         original: ConfigFile,
         updatedValues: [String: ConfigValue]
-    ) -> String {
+    ) throws -> String {
         guard !updatedValues.isEmpty else { return original.rawText }
-
-        if original.format == .json5 {
-            // Per-line rewrite preserves comments + user formatting.
-            return rewriteJSON5Lines(original: original, updatedValues: updatedValues)
+        guard original.format == .json || original.format == .json5 else {
+            throw ConfigEditError.wrongFormat(original.format)
         }
-
-        // Plain JSON: re-decode, merge edits, re-encode.
-        guard let data = original.rawText.data(using: .utf8),
-              var root = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
-        else { return original.rawText }
-
-        for (displayKey, value) in updatedValues {
-            let keyPath = displayKey.split(separator: ".").map(String.init)
-            root = setValue(in: root, keyPath: keyPath, value: value)
+        let bytes = Array(original.rawText.utf8)
+        let resolved = try ConfigSource.resolve(original: original, updatedValues: updatedValues)
+        var reps: [(range: Range<Int>, text: String)] = []
+        for r in resolved {
+            let token = ConfigSource.string(bytes, r.range.lowerBound, r.range.upperBound)
+            reps.append((r.range, try encodeJSON(r.value, key: r.entry.displayKey, singleQuoted: token.hasPrefix("'"))))
         }
-        guard let out = try? JSONSerialization.data(
-            withJSONObject: root,
-            options: [.prettyPrinted, .sortedKeys]
-        ),
-              let string = String(data: out, encoding: .utf8) else {
-            return original.rawText
-        }
-        // JSONSerialization uses tabs + smart-escapes forward slashes;
-        // normalize to 2-space indent + unescape `\/` for readability.
-        return string
-            .replacingOccurrences(of: "\\/", with: "/")
-            + (original.rawText.hasSuffix("\n") ? "\n" : "")
+        return try ConfigSource.apply(reps, to: bytes)
     }
 
-    // MARK: - Flatten
+    // MARK: - Tree
 
-    /// Walks a JSONSerialization-produced tree + produces ordered
-    /// `ConfigEntry` records. Scalars become leaves; nested objects
-    /// contribute entries via dotted key paths.
-    private static func flatten(value: Any, keyPath: [String]) -> [ConfigEntry] {
-        if let dict = value as? [String: Any] {
-            var out: [ConfigEntry] = []
-            // Sorted for stability; round-trip re-emit also sorts.
-            for key in dict.keys.sorted() {
-                let childPath = keyPath + [key]
-                out.append(contentsOf: flatten(value: dict[key]!, keyPath: childPath))
-            }
-            return out
+    private struct Node {
+        enum Kind {
+            case object([(key: String, node: Node)])
+            case array([Node])
+            case scalar(ConfigValue)
         }
-        if let arr = value as? [Any] {
-            // Arrays of scalars become a single leaf entry carrying
-            // the whole array. Arrays of objects lose their structure —
-            // users who need to edit them drop into raw-text mode.
-            let converted = arr.compactMap(scalar(from:))
-            if converted.count == arr.count {
-                return [ConfigEntry(keyPath: keyPath, value: .array(converted))]
-            }
-            return []
-        }
-        if let scalarValue = scalar(from: value) {
-            return [ConfigEntry(keyPath: keyPath, value: scalarValue)]
-        }
-        return []
+        var kind: Kind
+        var range: Range<Int>
     }
 
-    private static func scalar(from value: Any) -> ConfigValue? {
-        if value is NSNull { return .null }
-        // Foundation aliases Bool to char-backed NSNumber, which makes
-        // the straightforward `as? Bool` / `objCType == "c"` checks
-        // catch integer `1`/`0` as booleans. Use the CFBoolean singleton
-        // identity to distinguish — `JSONSerialization` uses those for
-        // true JSON booleans and plain NSNumber for integers.
-        if let num = value as? NSNumber {
-            if CFGetTypeID(num) == CFBooleanGetTypeID() {
-                return .bool(num.boolValue)
-            }
-            let type = String(cString: num.objCType)
-            if type == "q" || type == "l" || type == "i" || type == "s" || type == "c" {
-                return .int(num.int64Value)
-            }
-            return .double(num.doubleValue)
+    private static func flatten(
+        _ node: Node,
+        path: [String],
+        bytes: [UInt8],
+        lines: [SourceLine],
+        into out: inout [ConfigEntry]
+    ) {
+        func lineRange(_ r: Range<Int>) -> Range<Int> {
+            let a = ConfigSource.lineIndex(containing: r.lowerBound, in: lines)
+            let z = ConfigSource.lineIndex(containing: max(r.lowerBound, r.upperBound - 1), in: lines)
+            return a..<(z + 1)
         }
-        if let s = value as? String { return .string(s) }
-        if let d = value as? Double { return .double(d) }
-        if let n = value as? Int { return .int(Int64(n)) }
-        return nil
-    }
-
-    // MARK: - Set into JSON tree
-
-    private static func setValue(in root: Any, keyPath: [String], value: ConfigValue) -> Any {
-        guard let head = keyPath.first else { return root }
-        if keyPath.count == 1 {
-            var dict = (root as? [String: Any]) ?? [:]
-            dict[head] = value.asJSONObject()
-            return dict
-        }
-        var dict = (root as? [String: Any]) ?? [:]
-        let child = dict[head] ?? [String: Any]()
-        dict[head] = setValue(in: child, keyPath: Array(keyPath.dropFirst()), value: value)
-        return dict
-    }
-
-    // MARK: - JSON5 preprocessing
-
-    /// Strips `//` line comments, `/* … */` block comments, and trailing
-    /// commas before `]` / `}`. Returns the cleaned text + any warnings
-    /// generated for unterminated comments.
-    private static func stripJSON5Features(_ text: String) -> (String, [String]) {
-        var out = ""
-        out.reserveCapacity(text.count)
-        var warnings: [String] = []
-        var i = text.startIndex
-        var inString = false
-        var stringQuote: Character = "\""
-        while i < text.endIndex {
-            let ch = text[i]
-            if inString {
-                if ch == "\\", text.index(after: i) < text.endIndex {
-                    out.append(ch)
-                    out.append(text[text.index(after: i)])
-                    i = text.index(i, offsetBy: 2)
-                    continue
+        switch node.kind {
+        case .object(let pairs):
+            for pair in pairs {
+                flatten(pair.node, path: path + [pair.key], bytes: bytes, lines: lines, into: &out)
+            }
+        case .array(let items):
+            var scalars: [ConfigValue] = []
+            for item in items {
+                if case .scalar(let v) = item.kind { scalars.append(v) }
+            }
+            if scalars.count == items.count {
+                out.append(ConfigEntry(
+                    keyPath: path,
+                    value: .array(scalars),
+                    originalLineRange: lineRange(node.range),
+                    valueByteRange: node.range,
+                    isEditable: false,
+                    readOnlyReason: "Lists aren't editable here; use Raw text."
+                ))
+            } else {
+                for (idx, item) in items.enumerated() {
+                    flatten(item, path: path + [String(idx)], bytes: bytes, lines: lines, into: &out)
                 }
-                if ch == stringQuote { inString = false }
-                out.append(ch)
-                i = text.index(after: i)
-                continue
             }
-            if ch == "\"" || ch == "'" {
-                inString = true
-                stringQuote = ch
-                out.append(ch)
-                i = text.index(after: i)
-                continue
-            }
-            if ch == "/", text.index(after: i) < text.endIndex {
-                let next = text[text.index(after: i)]
-                if next == "/" {
-                    // Line comment — skip to next newline.
-                    while i < text.endIndex, text[i] != "\n" {
-                        i = text.index(after: i)
-                    }
-                    continue
-                }
-                if next == "*" {
-                    var j = text.index(i, offsetBy: 2)
-                    var terminated = false
-                    while j < text.endIndex {
-                        if text[j] == "*", text.index(after: j) < text.endIndex,
-                           text[text.index(after: j)] == "/" {
-                            j = text.index(j, offsetBy: 2)
-                            terminated = true
+        case .scalar(let v):
+            let isNull: Bool = { if case .null = v { return true } else { return false } }()
+            out.append(ConfigEntry(
+                keyPath: path,
+                value: v,
+                originalLineRange: lineRange(node.range),
+                valueByteRange: node.range,
+                isEditable: !isNull,
+                readOnlyReason: isNull ? "Null values aren't editable here; use Raw text." : nil
+            ))
+        }
+    }
+
+    // MARK: - Reader
+
+    private struct ParseError: Error {}
+
+    private struct Reader {
+        let b: [UInt8]
+        var p = 0
+
+        init(b: [UInt8]) { self.b = b }
+
+        mutating func readDocument() throws -> Node {
+            if b.count >= 3, b[0] == 0xEF, b[1] == 0xBB, b[2] == 0xBF { p = 3 }
+            let node = try readValue(depth: 0)
+            try skipTrivia()
+            guard p == b.count else { throw ParseError() }
+            return node
+        }
+
+        mutating func skipTrivia() throws {
+            while p < b.count {
+                let c = b[p]
+                if c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x0B || c == 0x0C {
+                    p += 1
+                } else if c == UInt8(ascii: "/"), p + 1 < b.count, b[p + 1] == UInt8(ascii: "/") {
+                    while p < b.count, b[p] != 0x0A { p += 1 }
+                } else if c == UInt8(ascii: "/"), p + 1 < b.count, b[p + 1] == UInt8(ascii: "*") {
+                    p += 2
+                    var closed = false
+                    while p + 1 < b.count {
+                        if b[p] == UInt8(ascii: "*"), b[p + 1] == UInt8(ascii: "/") {
+                            p += 2
+                            closed = true
                             break
                         }
-                        j = text.index(after: j)
+                        p += 1
                     }
-                    if !terminated {
-                        warnings.append("Unterminated /* */ comment")
+                    guard closed else { throw ParseError() }
+                } else {
+                    return
+                }
+            }
+        }
+
+        mutating func readValue(depth: Int) throws -> Node {
+            guard depth < 200 else { throw ParseError() }
+            try skipTrivia()
+            guard p < b.count else { throw ParseError() }
+            let start = p
+            switch b[p] {
+            case UInt8(ascii: "{"):
+                p += 1
+                var pairs: [(key: String, node: Node)] = []
+                while true {
+                    try skipTrivia()
+                    guard p < b.count else { throw ParseError() }
+                    if b[p] == UInt8(ascii: "}") { p += 1; break }
+                    let key = try readKey()
+                    try skipTrivia()
+                    guard p < b.count, b[p] == UInt8(ascii: ":") else { throw ParseError() }
+                    p += 1
+                    let value = try readValue(depth: depth + 1)
+                    pairs.append((key, value))
+                    try skipTrivia()
+                    guard p < b.count else { throw ParseError() }
+                    if b[p] == UInt8(ascii: ",") { p += 1 }
+                    else if b[p] != UInt8(ascii: "}") { throw ParseError() }
+                }
+                return Node(kind: .object(pairs), range: start..<p)
+            case UInt8(ascii: "["):
+                p += 1
+                var items: [Node] = []
+                while true {
+                    try skipTrivia()
+                    guard p < b.count else { throw ParseError() }
+                    if b[p] == UInt8(ascii: "]") { p += 1; break }
+                    items.append(try readValue(depth: depth + 1))
+                    try skipTrivia()
+                    guard p < b.count else { throw ParseError() }
+                    if b[p] == UInt8(ascii: ",") { p += 1 }
+                    else if b[p] != UInt8(ascii: "]") { throw ParseError() }
+                }
+                return Node(kind: .array(items), range: start..<p)
+            case UInt8(ascii: "\""), UInt8(ascii: "'"):
+                let s = try readString()
+                return Node(kind: .scalar(.string(s)), range: start..<p)
+            default:
+                let token = try readBareToken()
+                return Node(kind: .scalar(try interpret(token)), range: start..<p)
+            }
+        }
+
+        mutating func readKey() throws -> String {
+            guard p < b.count else { throw ParseError() }
+            if b[p] == UInt8(ascii: "\"") || b[p] == UInt8(ascii: "'") { return try readString() }
+            let start = p
+            while p < b.count, isIdentifierByte(b[p]) { p += 1 }
+            guard p > start else { throw ParseError() }
+            return ConfigSource.string(b, start, p)
+        }
+
+        func isIdentifierByte(_ c: UInt8) -> Bool {
+            (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+                || c == UInt8(ascii: "_") || c == UInt8(ascii: "$") || c >= 0x80
+        }
+
+        mutating func readBareToken() throws -> String {
+            let start = p
+            while p < b.count {
+                let c = b[p]
+                if isIdentifierByte(c) || c == UInt8(ascii: "+") || c == UInt8(ascii: "-") || c == UInt8(ascii: ".") {
+                    p += 1
+                } else {
+                    break
+                }
+            }
+            guard p > start else { throw ParseError() }
+            return ConfigSource.string(b, start, p)
+        }
+
+        func interpret(_ token: String) throws -> ConfigValue {
+            switch token {
+            case "true": return .bool(true)
+            case "false": return .bool(false)
+            case "null": return .null
+            case "Infinity", "+Infinity": return .double(.infinity)
+            case "-Infinity": return .double(-.infinity)
+            case "NaN", "+NaN", "-NaN": return .double(.nan)
+            default: break
+            }
+            let lower = token.lowercased()
+            if lower.hasPrefix("0x") || lower.hasPrefix("-0x") || lower.hasPrefix("+0x") {
+                let neg = lower.hasPrefix("-")
+                let digits = lower.drop(while: { $0 == "-" || $0 == "+" }).dropFirst(2)
+                if let n = Int64(digits, radix: 16) { return .int(neg ? -n : n) }
+                throw ParseError()
+            }
+            if let n = Int64(token) { return .int(n) }
+            if let d = Double(token), token.first.map({ $0.isNumber || $0 == "-" || $0 == "+" || $0 == "." }) == true {
+                return .double(d)
+            }
+            throw ParseError()
+        }
+
+        mutating func readString() throws -> String {
+            let quote = b[p]
+            p += 1
+            var out: [UInt8] = []
+            while p < b.count {
+                let c = b[p]
+                if c == quote { p += 1; return String(decoding: out, as: UTF8.self) }
+                if c == 0x0A || c == 0x0D { throw ParseError() }
+                if c == UInt8(ascii: "\\") {
+                    p += 1
+                    guard p < b.count else { throw ParseError() }
+                    let e = b[p]
+                    switch e {
+                    case UInt8(ascii: "n"): out.append(0x0A); p += 1
+                    case UInt8(ascii: "t"): out.append(0x09); p += 1
+                    case UInt8(ascii: "r"): out.append(0x0D); p += 1
+                    case UInt8(ascii: "b"): out.append(0x08); p += 1
+                    case UInt8(ascii: "f"): out.append(0x0C); p += 1
+                    case UInt8(ascii: "v"): out.append(0x0B); p += 1
+                    case UInt8(ascii: "0"): out.append(0); p += 1
+                    case UInt8(ascii: "x"):
+                        guard p + 2 < b.count,
+                              let v = UInt8(ConfigSource.string(b, p + 1, p + 3), radix: 16) else { throw ParseError() }
+                        out.append(contentsOf: Array(String(UnicodeScalar(v)).utf8))
+                        p += 3
+                    case UInt8(ascii: "u"):
+                        var unit = try hex4(at: p + 1)
+                        p += 5
+                        if unit >= 0xD800, unit < 0xDC00,
+                           p + 1 < b.count, b[p] == UInt8(ascii: "\\"), b[p + 1] == UInt8(ascii: "u") {
+                            let low = try hex4(at: p + 2)
+                            if low >= 0xDC00, low < 0xE000 {
+                                unit = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)
+                                p += 6
+                            }
+                        }
+                        guard let scalar = Unicode.Scalar(unit) else { throw ParseError() }
+                        out.append(contentsOf: Array(String(Character(scalar)).utf8))
+                    case 0x0A: p += 1                                    // line continuation
+                    case 0x0D:
+                        p += 1
+                        if p < b.count, b[p] == 0x0A { p += 1 }
+                    default: out.append(e); p += 1
                     }
-                    i = j
                     continue
                 }
+                out.append(c)
+                p += 1
             }
-            out.append(ch)
-            i = text.index(after: i)
+            throw ParseError()
         }
-        // Strip trailing commas before `]` or `}`.
-        let trailingCommaStripped = stripTrailingCommas(out)
-        return (trailingCommaStripped, warnings)
+
+        func hex4(at q: Int) throws -> UInt32 {
+            guard q + 4 <= b.count, let v = UInt32(ConfigSource.string(b, q, q + 4), radix: 16) else {
+                throw ParseError()
+            }
+            return v
+        }
     }
 
-    private static func stripTrailingCommas(_ text: String) -> String {
-        var out = ""
-        out.reserveCapacity(text.count)
-        var inString = false
-        var stringQuote: Character = "\""
-        let chars = Array(text)
-        var i = 0
-        while i < chars.count {
-            let ch = chars[i]
-            if inString {
-                if ch == "\\", i + 1 < chars.count {
-                    out.append(ch)
-                    out.append(chars[i + 1])
-                    i += 2
-                    continue
-                }
-                if ch == stringQuote { inString = false }
-                out.append(ch)
-                i += 1
-                continue
-            }
-            if ch == "\"" || ch == "'" {
-                inString = true
-                stringQuote = ch
-                out.append(ch)
-                i += 1
-                continue
-            }
-            if ch == "," {
-                // Peek ahead past whitespace for closing bracket/brace.
-                var j = i + 1
-                while j < chars.count, chars[j].isWhitespace { j += 1 }
-                if j < chars.count, chars[j] == "]" || chars[j] == "}" {
-                    // Skip the comma.
-                    i += 1
-                    continue
-                }
-            }
-            out.append(ch)
-            i += 1
-        }
-        return out
-    }
+    // MARK: - Encoding
 
-    // MARK: - JSON5 line rewriter
-
-    /// Preserves comments + formatting by rewriting only the specific
-    /// lines that hold edited keys. Matches top-level `"key":` tokens
-    /// at the line level — good enough for the common JSON5 mod config
-    /// shape (flat object with scalar values). Nested edits fall back
-    /// to the plain-JSON re-encode path.
-    private static func rewriteJSON5Lines(
-        original: ConfigFile,
-        updatedValues: [String: ConfigValue]
-    ) -> String {
-        // Only attempt the in-place rewrite for flat key paths; nested
-        // JSON5 edits punt to the plain-JSON path (which loses comments
-        // but is correct).
-        let hasNested = updatedValues.keys.contains { $0.contains(".") }
-        if hasNested {
-            // Fall through to the plain-JSON serializer. Comment loss is
-            // the price of correctness on nested-key edits; common case
-            // (sodium-options, EntityCulling) is flat.
-            var pretend = original
-            pretend = ConfigFile(
-                path: original.path,
-                format: .json,
-                entries: original.entries,
-                rawText: original.rawText
-            )
-            return serialize(original: pretend, updatedValues: updatedValues)
-        }
-
-        var lines = original.rawText.components(separatedBy: "\n")
-        var remaining = updatedValues
-        for idx in lines.indices {
-            var line = lines[idx]
-            for (key, newValue) in remaining {
-                let needle = "\"\(key)\""
-                guard let keyRange = line.range(of: needle) else { continue }
-                guard let colonIdx = line.range(of: ":", range: keyRange.upperBound..<line.endIndex) else { continue }
-                // Find end of the value (stop at comma, closing brace,
-                // or trailing `//` comment — whichever comes first on
-                // this line).
-                let searchStart = colonIdx.upperBound
-                let valueStart = skipWhitespace(line, from: searchStart)
-                let valueEnd = findValueEnd(line, from: valueStart)
-                let prefix = String(line[line.startIndex..<valueStart])
-                let suffix = String(line[valueEnd..<line.endIndex])
-                line = prefix + encodeJSON(newValue) + suffix
-                remaining.removeValue(forKey: key)
-            }
-            lines[idx] = line
-        }
-        var out = lines.joined(separator: "\n")
-        // Keys not found in the source: append before the final `}` if
-        // present; otherwise drop (unknown key added to a non-object
-        // root).
-        if !remaining.isEmpty, let closeBrace = out.range(of: "}", options: .backwards) {
-            let insertion = remaining.keys.sorted().map {
-                "  \"\($0)\": \(encodeJSON(remaining[$0]!))"
-            }.joined(separator: ",\n") + "\n"
-            // Look backwards for the last non-whitespace character before `}`.
-            let before = out[out.startIndex..<closeBrace.lowerBound]
-            let after = out[closeBrace.lowerBound...]
-            let trimmedBefore = before.trimmingCharacters(in: .whitespacesAndNewlines)
-            let separator = trimmedBefore.hasSuffix(",") || trimmedBefore.hasSuffix("{") ? "" : ","
-            out = trimmedBefore + separator + "\n" + insertion + after
-        }
-        return out
-    }
-
-    private static func skipWhitespace(_ s: String, from: String.Index) -> String.Index {
-        var idx = from
-        while idx < s.endIndex, s[idx].isWhitespace { idx = s.index(after: idx) }
-        return idx
-    }
-
-    private static func findValueEnd(_ s: String, from start: String.Index) -> String.Index {
-        var idx = start
-        var inString = false
-        var depth = 0
-        while idx < s.endIndex {
-            let ch = s[idx]
-            if inString {
-                if ch == "\\", s.index(after: idx) < s.endIndex {
-                    idx = s.index(idx, offsetBy: 2)
-                    continue
-                }
-                if ch == "\"" { inString = false }
-                idx = s.index(after: idx)
-                continue
-            }
-            if ch == "\"" { inString = true; idx = s.index(after: idx); continue }
-            if ch == "[" || ch == "{" { depth += 1; idx = s.index(after: idx); continue }
-            if ch == "]" || ch == "}" {
-                if depth == 0 { return idx }
-                depth -= 1
-                idx = s.index(after: idx)
-                continue
-            }
-            if depth == 0 && (ch == "," || ch == "\n") { return idx }
-            // `//` line comment on this line terminates the value.
-            if depth == 0, ch == "/", s.index(after: idx) < s.endIndex,
-               s[s.index(after: idx)] == "/" {
-                // Back up over any preceding whitespace so the comment
-                // stays in place.
-                var back = idx
-                while back > start, s[s.index(before: back)].isWhitespace {
-                    back = s.index(before: back)
-                }
-                return back
-            }
-            idx = s.index(after: idx)
-        }
-        return idx
-    }
-
-    private static func encodeJSON(_ value: ConfigValue) -> String {
+    private static func encodeJSON(
+        _ value: ConfigValue, key: String, singleQuoted: Bool
+    ) throws -> String {
         switch value {
         case .string(let s):
-            let escaped = s
-                .replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\"", with: "\\\"")
-                .replacingOccurrences(of: "\n", with: "\\n")
-                .replacingOccurrences(of: "\r", with: "\\r")
-                .replacingOccurrences(of: "\t", with: "\\t")
-            return "\"\(escaped)\""
+            let quote: Character = singleQuoted ? "'" : "\""
+            var out = String(quote)
+            for u in s.unicodeScalars {
+                switch u {
+                case "\\": out += "\\\\"
+                case "\n": out += "\\n"
+                case "\r": out += "\\r"
+                case "\t": out += "\\t"
+                default:
+                    if Character(u) == quote {
+                        out += "\\\(quote)"
+                    } else if u.value < 0x20 || u.value == 0x7F {
+                        out += String(format: "\\u%04X", u.value)
+                    } else {
+                        out.unicodeScalars.append(u)
+                    }
+                }
+            }
+            out.append(quote)
+            return out
         case .bool(let b): return b ? "true" : "false"
         case .int(let n): return String(n)
-        case .double(let d): return String(d)
-        case .null: return "null"
-        case .array(let items):
-            return "[" + items.map(encodeJSON).joined(separator: ", ") + "]"
-        case .table(let entries):
-            let inner = entries.map { "\"\($0.0)\": \(encodeJSON($0.1))" }.joined(separator: ", ")
-            return "{" + inner + "}"
-        }
-    }
-}
-
-private extension ConfigValue {
-    /// Converts to a JSONSerialization-compatible object graph.
-    func asJSONObject() -> Any {
-        switch self {
-        case .string(let s): return s
-        case .bool(let b): return b
-        case .int(let n): return NSNumber(value: n)
-        case .double(let d): return NSNumber(value: d)
-        case .null: return NSNull()
-        case .array(let items):
-            return items.map { $0.asJSONObject() }
-        case .table(let entries):
-            var dict: [String: Any] = [:]
-            for (k, v) in entries { dict[k] = v.asJSONObject() }
-            return dict
+        case .double(let d):
+            guard d.isFinite else {
+                throw ConfigEditError.unsupportedValue(key: key, reason: "infinite and NaN numbers can't be written.")
+            }
+            return String(d)
+        case .null, .array, .table:
+            throw ConfigEditError.unsupportedValue(key: key, reason: "only single values can be written.")
         }
     }
 }

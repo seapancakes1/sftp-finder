@@ -2,7 +2,7 @@ name: Moor
 options:
   bundleIdPrefix: io.moor
   deploymentTarget:
-    macOS: "14.0"
+    macOS: "15.0"
   createIntermediateGroups: true
   developmentLanguage: en
   xcodeVersion: "15.0"
@@ -13,6 +13,14 @@ packages:
   Citadel:
     url: https://github.com/orlandos-nl/Citadel
     from: "0.12.1"
+  # Citadel 0.12.x depends on this fork of apple/swift-nio-ssh. Declared
+  # directly only to enforce a security floor: 0.3.8 fixes
+  # GHSA-998x-vgvp-xwpc (unauthenticated OOB stack write via an oversized
+  # ECDSA signature). The URL must match Citadel's exactly so SwiftPM treats
+  # it as the same package identity.
+  swift-nio-ssh:
+    url: https://github.com/Wellz26/swift-nio-ssh.git
+    from: "0.3.8"
   CLibcurl:
     path: Vendor/CLibcurl
   ZIPFoundation:
@@ -26,7 +34,7 @@ settings:
   base:
     DEVELOPMENT_TEAM: 3VB6MP29FK
     SWIFT_VERSION: "5.9"
-    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    MACOSX_DEPLOYMENT_TARGET: "15.0"
     ENABLE_HARDENED_RUNTIME: YES
     CODE_SIGN_STYLE: Automatic
     # SWIFT_STRICT_CONCURRENCY defaults to `minimal`. We leave it there because
@@ -47,6 +55,14 @@ targets:
         excludes:
           - "Info.plist"
           - "Moor.entitlements"
+          - "LaunchAgents/**"
+      # Background updates (BackgroundUpdates.swift): SMAppService.agent
+      # looks for the plist in Contents/Library/LaunchAgents.
+      - path: Moor/LaunchAgents/io.moor.Moor.watchdog.plist
+        buildPhase:
+          copyFiles:
+            destination: wrapper
+            subpath: Contents/Library/LaunchAgents
     resources:
       - path: Moor/Resources
     info:
@@ -56,7 +72,7 @@ targets:
         CFBundleShortVersionString: "1.0.0"
         CFBundleVersion: "1"
         LSApplicationCategoryType: public.app-category.utilities
-        LSMinimumSystemVersion: "14.0"
+        LSMinimumSystemVersion: "15.0"
         NSHumanReadableCopyright: "© 2026 Moor."
         NSSupportsAutomaticTermination: YES
         NSSupportsSuddenTermination: YES
@@ -89,7 +105,7 @@ targets:
         com.apple.security.files.downloads.read-write: true
         com.apple.security.network.client: true
         com.apple.security.application-groups:
-          - group.3VB6MP29FK.io.moor.Moor
+          - 3VB6MP29FK.io.moor.Moor
         keychain-access-groups:
           - 3VB6MP29FK.io.moor.Moor.shared
         # Sparkle 2 uses two short-lived XPC services (-spks launcher,
@@ -113,6 +129,9 @@ targets:
       - target: MoorMinecraft
         embed: true
       - target: FileProviderExtension
+        embed: true
+        codeSign: true
+      - target: FileProviderUIExtension
         embed: true
         codeSign: true
       - package: Sparkle
@@ -151,33 +170,72 @@ targets:
           NSExtensionPointIdentifier: com.apple.fileprovider-nonui
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).FileProviderExtension
           NSExtensionFileProviderSupportsEnumeration: YES
-          NSExtensionFileProviderDocumentGroup: group.3VB6MP29FK.io.moor.Moor
+          NSExtensionFileProviderDocumentGroup: 3VB6MP29FK.io.moor.Moor
+          # Finder's context menu ("Sign In…" and "Server Status…", which
+          # show a window, are FileProviderUIExtension's). Rules test the server health that
+          # server folders pass down to their contents (FileProviderItem
+          # .userInfo, key moorServer.inherited); `@allValues` because
+          # subscripting a dictionary inside SUBQUERY throws.
           NSExtensionFileProviderActions:
-            - NSExtensionFileProviderActionIdentifier: io.moor.Moor.showInApp
-              NSExtensionFileProviderActionName: Open Moor
-              NSExtensionFileProviderActionActivationRule: TRUEPREDICATE
+            - NSExtensionFileProviderActionIdentifier: io.moor.Moor.reconnect
+              NSExtensionFileProviderActionName: Try Connecting Now
+              NSExtensionFileProviderActionActivationRule: 'SUBQUERY(fileproviderItems, $i, ANY $i.userInfo.@allValues == "offline" OR ANY $i.inheritedUserInfo.@allValues == "offline").@count > 0'
             - NSExtensionFileProviderActionIdentifier: io.moor.Moor.refresh
               NSExtensionFileProviderActionName: ↻ Refresh from Server
-              NSExtensionFileProviderActionActivationRule: TRUEPREDICATE
-          # State-driven corner badges on connection-root folders. The FPE
-          # reads the per-connection snapshot from ConnectionStatusStore
-          # (App Group UserDefaults written by the main app's
-          # ConnectionListViewModel) and returns the matching identifier
-          # from its `decorations` property. Four states → three visible
-          # badges (idle is no badge). Using Apple built-in glyphs because
+              NSExtensionFileProviderActionActivationRule: 'SUBQUERY(fileproviderItems, $i, ANY $i.userInfo.@allValues == "offline" OR ANY $i.inheritedUserInfo.@allValues == "offline" OR ANY $i.userInfo.@allValues == "signInProblem" OR ANY $i.inheritedUserInfo.@allValues == "signInProblem").@count == 0'
+            - NSExtensionFileProviderActionIdentifier: io.moor.Moor.showInApp
+              NSExtensionFileProviderActionName: Open Moor
+              # Inside a server, "Server Status…" (FileProviderUIExtension)
+              # takes its place.
+              NSExtensionFileProviderActionActivationRule: 'SUBQUERY(fileproviderItems, $i, ANY $i.userInfo.@allKeys == "moorServer.inherited" OR ANY $i.inheritedUserInfo.@allKeys == "moorServer.inherited").@count == 0'
+          # Alerts before an action whose result can't reach the server yet.
+          # "Don't show again" is stored by FileProviderExtension
+          # (NSFileProviderUserInteractionSuppressing). The header spells
+          # the key both "SupressionIdentifier" (its key list) and
+          # "SuppressionIdentifier" (its prose), so both are given.
+          NSFileProviderUserInteractions:
+            - ActivationRule: '(action == "MoveIn" OR action == "CopyIn" OR action == "Move" OR action == "Copy") AND ANY destinationItem.resolvedUserInfo.@allValues == "offline"'
+              SuppressionIdentifier: io.moor.Moor.interaction.addWhileOffline
+              SupressionIdentifier: io.moor.Moor.interaction.addWhileOffline
+              Alert:
+                LocalizedTitle:
+                  NSStringFormat: 'This server is offline'
+                LocalizedSubTitle:
+                  NSStringFormat: 'Moor will upload these items when it can reach the server again. Until then they''re only on this Mac.'
+                LocalizedRecoveryOptions:
+                  Continue: 'Continue'
+            - ActivationRule: '(action == "MoveIn" OR action == "CopyIn" OR action == "Move" OR action == "Copy") AND ANY destinationItem.resolvedUserInfo.@allValues == "signInProblem"'
+              SuppressionIdentifier: io.moor.Moor.interaction.addWhileSignedOut
+              SupressionIdentifier: io.moor.Moor.interaction.addWhileSignedOut
+              Alert:
+                LocalizedTitle:
+                  NSStringFormat: 'Moor can''t sign in to this server'
+                LocalizedSubTitle:
+                  NSStringFormat: 'These items stay on this Mac until you sign in again: Control-click the server''s folder and choose Sign In.'
+                LocalizedRecoveryOptions:
+                  Continue: 'Continue'
+            - ActivationRule: '(action == "Trash" OR action == "Delete") AND ANY sourceItem.resolvedUserInfo.@allValues == "offline"'
+              SuppressionIdentifier: io.moor.Moor.interaction.removeWhileOffline
+              SupressionIdentifier: io.moor.Moor.interaction.removeWhileOffline
+              Alert:
+                LocalizedTitle:
+                  NSStringFormat: 'This server is offline'
+                LocalizedSubTitle:
+                  NSStringFormat: 'These items will be removed from the server when Moor can reach it again.'
+                LocalizedRecoveryOptions:
+                  Continue: 'Continue'
+          # Corner badges on server folders, from the sync engine's observed
+          # server health (FileProviderItem.decorations). Only problems get
+          # one, so they stand out. Apple's built-in glyphs are used because
           # custom UTTypeGlyphName assets don't resolve reliably on current
           # macOS.
           NSFileProviderDecorations:
-            - Identifier: io.moor.Moor.decoration.server.connected
-              Label: Server connected
-              Category: Badge
-              BadgeImageType: com.apple.icon-decoration.badge.checkmark
-            - Identifier: io.moor.Moor.decoration.server.syncing
-              Label: Server connecting
-              Category: Badge
-              BadgeImageType: com.apple.icon-decoration.badge.syncing
             - Identifier: io.moor.Moor.decoration.server.failed
-              Label: Server unreachable
+              Label: Server offline
+              Category: Badge
+              BadgeImageType: com.apple.icon-decoration.badge.warning
+            - Identifier: io.moor.Moor.decoration.server.signin
+              Label: Sign-in needed
               Category: Badge
               BadgeImageType: com.apple.icon-decoration.badge.warning
     entitlements:
@@ -186,7 +244,7 @@ targets:
         com.apple.security.app-sandbox: true
         com.apple.security.network.client: true
         com.apple.security.application-groups:
-          - group.3VB6MP29FK.io.moor.Moor
+          - 3VB6MP29FK.io.moor.Moor
         keychain-access-groups:
           - 3VB6MP29FK.io.moor.Moor.shared
     settings:
@@ -203,6 +261,55 @@ targets:
       - target: MoorCore
         embed: false
 
+  # Windows inside Finder: "Sign In…", "Server Status…", and the sign-in
+  # sheet the system opens when browsing fails with notAuthenticated.
+  FileProviderUIExtension:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: FileProviderUIExtension
+        excludes:
+          - "Info.plist"
+          - "FileProviderUIExtension.entitlements"
+    info:
+      path: FileProviderUIExtension/Info.plist
+      properties:
+        CFBundleDisplayName: Moor
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.fileprovider-actionsui
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ActionViewController
+          # Same rule vocabulary as FileProviderExtension's actions.
+          NSExtensionFileProviderActions:
+            - NSExtensionFileProviderActionIdentifier: io.moor.Moor.signIn
+              NSExtensionFileProviderActionName: Sign In…
+              NSExtensionFileProviderActionActivationRule: 'SUBQUERY(fileproviderItems, $i, ANY $i.userInfo.@allValues == "signInProblem" OR ANY $i.inheritedUserInfo.@allValues == "signInProblem").@count > 0'
+            - NSExtensionFileProviderActionIdentifier: io.moor.Moor.status
+              NSExtensionFileProviderActionName: Server Status…
+              NSExtensionFileProviderActionActivationRule: 'fileproviderItems.@count == 1 AND SUBQUERY(fileproviderItems, $i, ANY $i.userInfo.@allKeys == "moorServer.inherited" OR ANY $i.inheritedUserInfo.@allKeys == "moorServer.inherited").@count == 1'
+    entitlements:
+      path: FileProviderUIExtension/FileProviderUIExtension.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.network.client: true
+        com.apple.security.application-groups:
+          - 3VB6MP29FK.io.moor.Moor
+        keychain-access-groups:
+          - 3VB6MP29FK.io.moor.Moor.shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.moor.Moor.FileProviderUI
+        CODE_SIGN_ENTITLEMENTS: FileProviderUIExtension/FileProviderUIExtension.entitlements
+        INFOPLIST_FILE: FileProviderUIExtension/Info.plist
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/../../../../Frameworks"
+    dependencies:
+      - target: MoorCore
+        embed: false
+
   MoorCore:
     type: framework
     platform: macOS
@@ -211,6 +318,8 @@ targets:
     dependencies:
       - package: Citadel
         product: Citadel
+      - package: swift-nio-ssh
+        product: NIOSSH
       - package: CLibcurl
         product: CLibcurl
     settings:
@@ -281,6 +390,7 @@ schemes:
       targets:
         Moor: all
         FileProviderExtension: all
+        FileProviderUIExtension: all
         MoorCore: all
         MoorMinecraft: all
     run:

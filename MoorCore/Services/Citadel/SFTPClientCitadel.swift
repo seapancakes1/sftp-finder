@@ -106,7 +106,7 @@ public actor SFTPClientCitadel: RemoteFileClient {
         credentials: ResolvedCredentials,
         knownHosts: KnownHostStore = KnownHostStore()
     ) async throws -> ConnectionTestResult {
-        let priorHost = knownHosts.host(for: connectionID)
+        let priorHost = try knownHosts.host(for: connectionID)
         let client = SFTPClientCitadel(
             connectionID: connectionID,
             host: host,

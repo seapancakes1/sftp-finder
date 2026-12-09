@@ -5,7 +5,7 @@ import CLibcurl
 ///
 /// `curl(code:message:)` carries the raw numeric `CURLcode` plus a human-
 /// readable string from `curl_easy_strerror`. The numeric code is what
-/// `FileProviderErrorMapper` / `HumanErrorFormatter` switch on — messages
+/// `HumanErrorFormatter` switches on — messages
 /// change between libcurl versions, integers don't.
 public enum FTPError: LocalizedError, Equatable {
     case notConnected

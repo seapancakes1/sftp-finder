@@ -67,7 +67,7 @@ final class YAMLParserTests: XCTestCase {
         }
     }
 
-    func test_commentsAndBlanksPreservedAcrossRoundTrip() {
+    func test_commentsAndBlanksPreservedAcrossRoundTrip() throws {
         let source = """
         # Top comment
         enabled: true
@@ -76,18 +76,18 @@ final class YAMLParserTests: XCTestCase {
         pvp: false
         """
         let file = YAMLParser.parse(path: "c.yml", text: source)
-        let out = YAMLParser.serialize(original: file, updatedValues: [:])
+        let out = try YAMLParser.serialize(original: file, updatedValues: [:])
         XCTAssertEqual(out, source)
     }
 
-    func test_editSingleKeyChangesOnlyThatLine() {
+    func test_editSingleKeyChangesOnlyThatLine() throws {
         let source = """
         enabled: true
         radius: 8
         name: default
         """
         let file = YAMLParser.parse(path: "c.yml", text: source)
-        let out = YAMLParser.serialize(
+        let out = try YAMLParser.serialize(
             original: file,
             updatedValues: ["enabled": .bool(false)]
         )
@@ -98,14 +98,14 @@ final class YAMLParserTests: XCTestCase {
         """)
     }
 
-    func test_editNestedKeyPreservesSiblings() {
+    func test_editNestedKeyPreservesSiblings() throws {
         let source = """
         settings:
           worker-threads: 4
           keep-spawn-loaded: true
         """
         let file = YAMLParser.parse(path: "c.yml", text: source)
-        let out = YAMLParser.serialize(
+        let out = try YAMLParser.serialize(
             original: file,
             updatedValues: ["settings.worker-threads": .int(8)]
         )
@@ -113,10 +113,10 @@ final class YAMLParserTests: XCTestCase {
         XCTAssertTrue(out.contains("keep-spawn-loaded: true"))
     }
 
-    func test_trailingCommentPreservedOnEdit() {
+    func test_trailingCommentPreservedOnEdit() throws {
         let source = "radius: 8  # in chunks\n"
         let file = YAMLParser.parse(path: "c.yml", text: source)
-        let out = YAMLParser.serialize(
+        let out = try YAMLParser.serialize(
             original: file,
             updatedValues: ["radius": .int(16)]
         )
@@ -144,14 +144,15 @@ final class YAMLParserTests: XCTestCase {
         XCTAssertEqual(file.format, .unknown)
     }
 
-    func test_blockScalarDegradesToUnknown() {
-        let source = """
-        description: |
-          This is a
-          multi-line string.
-        """
+    func test_blockScalarEntryIsReadOnlyAndSiblingsStayEditable() throws {
+        let source = "description: |\n  This is a\n  multi-line string.\nradius: 8\n"
         let file = YAMLParser.parse(path: "c.yml", text: source)
-        XCTAssertEqual(file.format, .unknown)
+        XCTAssertEqual(file.format, .yaml)
+        XCTAssertEqual(file.entry(forDisplayKey: "description")?.isEditable, false)
+        XCTAssertEqual(file.entry(forDisplayKey: "radius")?.value, .int(8))
+        XCTAssertThrowsError(try YAMLParser.serialize(original: file, updatedValues: ["description": .string("x")]))
+        let out = try YAMLParser.serialize(original: file, updatedValues: ["radius": .int(9)])
+        XCTAssertEqual(out, source.replacingOccurrences(of: "radius: 8", with: "radius: 9"))
     }
 
     func test_urlValueWithColonNotSplit() {
@@ -166,23 +167,19 @@ final class YAMLParserTests: XCTestCase {
         XCTAssertEqual(file.entries.first?.value, .string("http://example.com"))
     }
 
-    func test_stringNeedingQuotingGetsQuotedOnEmit() {
+    func test_stringNeedingQuotingGetsQuotedOnEmit() throws {
         let file = YAMLParser.parse(path: "c.yml", text: "name: hello\n")
-        let out = YAMLParser.serialize(
+        let out = try YAMLParser.serialize(
             original: file,
             updatedValues: ["name": .string("value: with colon")]
         )
         XCTAssertTrue(out.contains("\"value: with colon\""))
     }
 
-    func test_appendsNewKey() {
-        let source = "enabled: true\n"
-        let file = YAMLParser.parse(path: "c.yml", text: source)
-        let out = YAMLParser.serialize(
-            original: file,
-            updatedValues: ["new-key": .int(42)]
-        )
-        XCTAssertTrue(out.contains("enabled: true"))
-        XCTAssertTrue(out.contains("new-key: 42"))
+    func test_unknownKeyThrowsInsteadOfSilentlyAppending() {
+        let file = YAMLParser.parse(path: "c.yml", text: "enabled: true\n")
+        XCTAssertThrowsError(try YAMLParser.serialize(original: file, updatedValues: ["new-key": .int(42)])) {
+            XCTAssertEqual($0 as? ConfigEditError, .keyNotFound("new-key"))
+        }
     }
 }

@@ -93,7 +93,7 @@ public enum ModUpdatePlanner {
         existing: [ExistingRemoteFile],
         rootPath: String
     ) -> ModUpdatePlan {
-        let existingByRemotePath = Dictionary(uniqueKeysWithValues: existing.map { ($0.remotePath, $0) })
+        let existingByRemotePath = Dictionary(existing.map { ($0.remotePath, $0) }, uniquingKeysWith: { first, _ in first })
         let existingJarsByPrefix: [String: [ExistingRemoteFile]] = existing.reduce(into: [:]) { acc, file in
             guard file.filename.lowercased().hasSuffix(".jar") else { return }
             let key = ModFilenameMatcher.parse(file.filename).prefix.lowercased()

@@ -3,8 +3,16 @@ import AppKit
 import MoorCore
 
 struct DeleteRemoteFolderSheet: View {
-    @ObservedObject var model: DeleteRemoteFolderModel
+    // Owned by the sheet: created once per presentation. With
+    // @ObservedObject and the model built inline in `.sheet`, every parent
+    // re-render made a fresh model and reset the flow mid-way.
+    @StateObject private var model: DeleteRemoteFolderModel
     let onDismiss: () -> Void
+
+    init(model: @autoclosure @escaping () -> DeleteRemoteFolderModel, onDismiss: @escaping () -> Void) {
+        _model = StateObject(wrappedValue: model())
+        self.onDismiss = onDismiss
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {

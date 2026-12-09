@@ -3,8 +3,28 @@ import AppKit
 import MoorCore
 import MoorMinecraft
 import Sparkle
+import UserNotifications
 
+/// `Moor --cli …` runs a headless command and exits; `Moor
+/// --background-watchdog` is the background-updates LaunchAgent (see
+/// BackgroundUpdates); anything else starts the app.
 @main
+enum MoorEntryPoint {
+    static func main() {
+        // Older versions saved Keychain items that can't be read while the
+        // Mac is locked; move them to the class the extension needs.
+        KeychainStore().upgradeAccessibility()
+        let arguments = CommandLine.arguments
+        if arguments.count > 1, arguments[1] == "--cli" {
+            MoorCLI.runAndExit(Array(arguments.dropFirst(2)))
+        }
+        if arguments.count > 1, arguments[1] == BackgroundUpdates.argument {
+            MainActor.assumeIsolated { BackgroundUpdates.runWatchdogForever() }
+        }
+        MoorApp.main()
+    }
+}
+
 struct MoorApp: App {
     @StateObject private var list = ConnectionListViewModel()
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
@@ -302,9 +322,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         userDriverDelegate: nil
     )
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Before launch finishes, so a click that launched the app arrives.
+        UNUserNotificationCenter.current().delegate = self
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let showDock = UserDefaults.standard.object(forKey: "moor.showDockIcon") as? Bool ?? true
         NSApp.setActivationPolicy(showDock ? .regular : .accessory)
+        BackgroundUpdates.enableOnFirstLaunch()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -320,5 +346,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Keep the app running in the menu bar after the main window closes.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    /// With background updates off, nothing keeps Finder current once the
+    /// app is gone, so lock every server first (`FinderLock`): downloads are
+    /// evicted, and anything opened later is listed or downloaded live.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard BackgroundUpdates.service.status != .enabled else { return .terminateNow }
+        Task {
+            let domains = (try? await DomainManager().domains()) ?? []
+            MoorLog.app.notice("Background updates are off: locking \(domains.count, privacy: .public) Finder location(s) before quitting")
+            _ = await FinderEvictor().evictEverything(in: domains, deadline: Date().addingTimeInterval(15))
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+}
+
+extension AppDelegate: UNUserNotificationCenterDelegate {
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        let userInfo = response.notification.request.content.userInfo
+        await MainActor.run { ServerNotifier.handleClick(userInfo: userInfo) }
+    }
+
+    /// Show Moor's notifications even while the app is in front.
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async
+        -> UNNotificationPresentationOptions {
+        [.banner, .sound]
     }
 }

@@ -1,104 +1,212 @@
 import Foundation
 import FileProvider
 
-/// Manages a single "Moor" umbrella NSFileProviderDomain under which every
-/// saved connection appears as a virtual subfolder. Keeps the user's Finder
-/// sidebar at one entry regardless of how many servers are saved.
+/// The app's side of the File Provider domains.
+///
+/// Domains:
+/// - "moor-root": the umbrella "Moor" location, always registered. Servers
+///   whose `finderPresentation` is `.umbrella` appear as subfolders.
+/// - "server-<UUID>": one per server whose `finderPresentation` is
+///   `.ownLocation`.
+///
+/// Refreshing: File Provider never re-enumerates a materialized folder, and
+/// signalling anything but the working set does nothing in a replicated
+/// extension (NSFileProviderManager.h). So every "refresh" here records a
+/// rescan request in the App Group and signals the domain's working set.
+/// That wakes the extension, which runs the scans and publishes what
+/// changed.
+///
+/// Removals always use `.preserveDirtyUserData`, so edits that never reached
+/// the server are kept on disk instead of being destroyed.
 public struct DomainManager: Sendable {
-    public static let moorDomainIdentifier = NSFileProviderDomainIdentifier(rawValue: "moor-root")
+    public static let moorDomainIdentifier = NSFileProviderDomainIdentifier(rawValue: SyncDomainKind.umbrellaDomainIdentifier)
     public static let moorDomainDisplayName = "Moor"
 
     public init() {}
 
-    /// Registers the umbrella domain if it isn't already. Safe to call on every
-    /// launch and after any connection-list change.
+    // MARK: - Registration
+
+    /// Registers the umbrella domain, plus a domain for every server that
+    /// asks for its own Finder location, and removes own-location domains
+    /// that are no longer wanted.
     public func ensureMoorDomainRegistered() async throws {
+        let connections = (try? ConnectionStore().load()) ?? []
+        try await syncDomains(connections: connections)
+    }
+
+    public func syncDomains(connections: [ServerConnection]) async throws {
         let existing = try await domains()
-        if existing.contains(where: { $0.identifier == Self.moorDomainIdentifier }) { return }
-        let domain = NSFileProviderDomain(
-            identifier: Self.moorDomainIdentifier,
-            displayName: Self.moorDomainDisplayName
-        )
-        try await addDomain(domain)
-    }
+        var wanted: [NSFileProviderDomainIdentifier: String] = [Self.moorDomainIdentifier: Self.moorDomainDisplayName]
+        for connection in connections where connection.finderPresentation == .ownLocation {
+            let id = NSFileProviderDomainIdentifier(rawValue: SyncDomainKind.single(serverID: connection.id).domainIdentifier)
+            wanted[id] = connection.nickname
+        }
 
-    /// Tell Finder to re-enumerate the Moor root — used when the user adds /
-    /// renames / removes a connection so the server list refreshes.
-    public func signalMoorRootRefresh() async {
-        guard let manager = await moorManager() else { return }
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            manager.signalEnumerator(for: .rootContainer) { _ in cont.resume() }
+        for domain in existing where wanted[domain.identifier] == nil {
+            await remove(domain, reason: "no longer configured")
+        }
+        for (identifier, displayName) in wanted {
+            let current = existing.first { $0.identifier == identifier }
+            if let current, current.displayName == displayName { continue }
+            // Adding a domain whose identifier already exists updates its
+            // display name.
+            try await NSFileProviderManager.add(NSFileProviderDomain(identifier: identifier, displayName: displayName))
+            MoorLog.app.info("Registered domain \(identifier.rawValue, privacy: .public) (\(displayName, privacy: .public))")
         }
     }
 
-    /// Signal re-enumeration of a specific server's subfolder.
-    public func signalServerRefresh(for connectionID: UUID) async {
-        guard let manager = await moorManager() else { return }
-        let container = ItemLocation.serverRoot(serverID: connectionID).identifier
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            manager.signalEnumerator(for: container) { _ in cont.resume() }
-        }
-    }
-
-    /// Signal re-enumeration of a specific nested directory under a server.
-    /// Needed when the app writes to the server directly (bypassing the File
-    /// Provider extension) — `signalServerRefresh` only refreshes the server's
-    /// root enumerator, so deeply-nested folders the user has open in Finder
-    /// stay stale. Pass the absolute remote path of the changed directory.
-    public func signalPathRefresh(connectionID: UUID, path: String) async {
-        guard let manager = await moorManager() else { return }
-        let container = ItemLocation.file(serverID: connectionID, path: path).identifier
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            manager.signalEnumerator(for: container) { _ in cont.resume() }
-        }
-    }
-
-    /// Batch version of `signalPathRefresh` — signals each directory plus the
-    /// server root (so ancestor folders in Finder also pick up any newly
-    /// created intermediate directories).
-    public func signalPathsRefresh(connectionID: UUID, paths: Set<String>) async {
-        guard let manager = await moorManager() else { return }
-        for path in paths {
-            let container = ItemLocation.file(serverID: connectionID, path: path).identifier
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                manager.signalEnumerator(for: container) { _ in cont.resume() }
-            }
-        }
-        let serverRoot = ItemLocation.serverRoot(serverID: connectionID).identifier
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            manager.signalEnumerator(for: serverRoot) { _ in cont.resume() }
-        }
-    }
-
-    /// When a connection is deleted, we want its server folder to disappear
-    /// from Finder. The root re-enumeration does most of the work (the deleted
-    /// server isn't in the returned list), but macOS's diffing is sometimes
-    /// lazy and the stale folder lingers. This belt-and-braces call asks the
-    /// system to evict the cached item explicitly.
-    public func evictRemovedServer(connectionID: UUID) async {
-        guard let manager = await moorManager() else { return }
-        let serverIdentifier = ItemLocation.serverRoot(serverID: connectionID).identifier
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            manager.evictItem(identifier: serverIdentifier) { error in
-                if let error {
-                    MoorLog.app.info("evictItem(\(serverIdentifier.rawValue, privacy: .public)) returned \(String(describing: error), privacy: .public) — usually harmless if the item was never materialized")
-                }
-                cont.resume()
-            }
-        }
-    }
-
-    /// User-visible URL of a specific server's subfolder (the path Reveal in
-    /// Finder should jump to). Returns the Moor root URL if the server is
-    /// unknown — a graceful fallback.
-    public func userVisibleURL(for connectionID: UUID) async throws -> URL? {
-        guard let manager = await moorManager() else { return nil }
-        let container = ItemLocation.serverRoot(serverID: connectionID).identifier
+    /// Kept for call-site compatibility; `syncDomains` does this now.
+    public func removeLegacyDomains() async {
         do {
-            return try await manager.getUserVisibleURL(for: container)
+            try await ensureMoorDomainRegistered()
         } catch {
-            return try? await manager.getUserVisibleURL(for: .rootContainer)
+            MoorLog.app.error("removeLegacyDomains: \(String(describing: error), privacy: .public)")
         }
+    }
+
+    // MARK: - Migration
+
+    private static let bundleIDKey = "moor.domain.lastBundleID"
+    private static let schemaVersionKey = "moor.domain.schemaVersion"
+    private static let preservedDataKey = "moor.domain.preservedDataURLs"
+    /// 3 = the current sync engine: new identifiers, new metadata store,
+    /// new decorations. Domains registered by the first release (v1) must
+    /// be replaced.
+    private static let currentSchemaVersion = 3
+
+    /// Replaces domains registered under an older contract. Safe to call on
+    /// every launch.
+    ///
+    /// v1 domains hold items under v1's path-based identifiers, which the
+    /// current extension doesn't understand. The only clean way forward is to remove
+    /// them and register again. `.preserveDirtyUserData` keeps any local
+    /// edits that never reached the server; their location is logged and
+    /// recorded under `preservedDataURLs`.
+    public func migrateIfNeeded() async {
+        let defaults = AppGroup.defaults
+        let bundleID = Bundle.main.bundleIdentifier ?? ""
+        let storedSchema = defaults.object(forKey: Self.schemaVersionKey) as? Int ?? 0
+        let storedBundle = defaults.string(forKey: Self.bundleIDKey)
+        guard storedSchema < Self.currentSchemaVersion || storedBundle != bundleID else { return }
+
+        MoorLog.app.info("Domain migration: schema v\(storedSchema, privacy: .public) → v\(Self.currentSchemaVersion, privacy: .public)")
+        do {
+            for domain in try await domains() {
+                await remove(domain, reason: "migration")
+            }
+            try await ensureMoorDomainRegistered()
+            defaults.set(Self.currentSchemaVersion, forKey: Self.schemaVersionKey)
+            defaults.set(bundleID, forKey: Self.bundleIDKey)
+        } catch {
+            MoorLog.app.error("Domain migration failed: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    /// Where removed domains' unsynced local edits were preserved.
+    public static var preservedDataURLs: [URL] {
+        (AppGroup.defaults.stringArray(forKey: preservedDataKey) ?? []).compactMap(URL.init(string:))
+    }
+
+    /// Removes and re-registers every domain. A last resort for a wedged
+    /// Finder state; unsynced edits are preserved.
+    public func resetMoorRegistration() async throws {
+        for domain in try await domains() {
+            await remove(domain, reason: "reset")
+        }
+        try await ensureMoorDomainRegistered()
+    }
+
+    private func remove(_ domain: NSFileProviderDomain, reason: String) async {
+        do {
+            let preserved = try await NSFileProviderManager.remove(domain, mode: .preserveDirtyUserData)
+            MoorLog.app.info("Removed domain \(domain.identifier.rawValue, privacy: .public) (\(reason, privacy: .public)); preserved: \(preserved?.path ?? "nothing", privacy: .public)")
+            if let preserved {
+                let defaults = AppGroup.defaults
+                var urls = defaults.stringArray(forKey: Self.preservedDataKey) ?? []
+                urls.append(preserved.absoluteString)
+                defaults.set(Array(urls.suffix(20)), forKey: Self.preservedDataKey)
+            }
+        } catch {
+            MoorLog.app.error("Removing domain \(domain.identifier.rawValue, privacy: .public) failed: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    // MARK: - Refresh
+
+    /// Asks every domain's extension to reload settings and publish changes.
+    /// Call after the connection list changes.
+    public func signalMoorRootRefresh() async {
+        for domain in (try? await domains()) ?? [] {
+            await signalWorkingSet(domain)
+        }
+    }
+
+    /// Rescans every watched folder of a server.
+    public func signalServerRefresh(for connectionID: UUID) async {
+        SyncSharedState.requestRescan(serverID: connectionID, path: nil)
+        await signalDomains(of: connectionID)
+    }
+
+    /// Rescans one remote folder (e.g. after the app changed files in it).
+    public func signalPathRefresh(connectionID: UUID, path: String) async {
+        SyncSharedState.requestRescan(serverID: connectionID, path: RemotePath.normalize(path))
+        await signalDomains(of: connectionID)
+    }
+
+    public func signalPathsRefresh(connectionID: UUID, paths: Set<String>) async {
+        for path in paths {
+            SyncSharedState.requestRescan(serverID: connectionID, path: RemotePath.normalize(path))
+        }
+        await signalDomains(of: connectionID)
+    }
+
+    /// Wakes one domain's extension (the system calls its working-set
+    /// enumerator, launching it if needed).
+    public func signalWorkingSet(domainIdentifier: String) async {
+        guard let domain = ((try? await domains()) ?? []).first(where: { $0.identifier.rawValue == domainIdentifier }) else { return }
+        await signalWorkingSet(domain)
+    }
+
+    /// A server was removed. Its extension drops the server's items when it
+    /// next reloads settings.
+    public func evictRemovedServer(connectionID: UUID) async {
+        SyncSharedState.clear(serverID: connectionID)
+        await signalMoorRootRefresh()
+    }
+
+    private func signalDomains(of connectionID: UUID) async {
+        let all = (try? await domains()) ?? []
+        let own = SyncDomainKind.single(serverID: connectionID).domainIdentifier
+        let targets = all.filter { $0.identifier.rawValue == own || $0.identifier == Self.moorDomainIdentifier }
+        for domain in targets {
+            await signalWorkingSet(domain)
+        }
+    }
+
+    private func signalWorkingSet(_ domain: NSFileProviderDomain) async {
+        guard let manager = NSFileProviderManager(for: domain) else { return }
+        do {
+            try await manager.signalEnumerator(for: .workingSet)
+        } catch {
+            MoorLog.app.error("signal(\(domain.identifier.rawValue, privacy: .public)) failed: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    // MARK: - Locations
+
+    /// The server's folder in Finder: its subfolder of "Moor", or the root
+    /// of its own location.
+    public func userVisibleURL(for connectionID: UUID) async throws -> URL? {
+        let all = try await domains()
+        let own = SyncDomainKind.single(serverID: connectionID).domainIdentifier
+        if let domain = all.first(where: { $0.identifier.rawValue == own }), let manager = NSFileProviderManager(for: domain) {
+            return try await manager.getUserVisibleURL(for: .rootContainer)
+        }
+        guard let manager = await moorManager() else { return nil }
+        let serverFolder = NSFileProviderItemIdentifier(SyncItemID.server(connectionID).rawValue)
+        // nil until Finder has created the server's folder. Never answer
+        // with the Moor root instead: callers write into the URL.
+        return try? await manager.getUserVisibleURL(for: serverFolder)
     }
 
     public func moorRootURL() async throws -> URL? {
@@ -106,135 +214,33 @@ public struct DomainManager: Sendable {
         return try await manager.getUserVisibleURL(for: .rootContainer)
     }
 
-    /// User-visible URL of an arbitrary path inside a server's subtree. Used
-    /// for plugin-driven "Reveal in Finder" actions (Quick Access folders).
-    /// Falls back to the server's root URL if the deep path can't be resolved.
+    /// Local URL for a remote path. Path-based identifiers no longer exist,
+    /// so this joins the path, relative to the server's root folder, onto
+    /// the server folder's URL. Opening it makes Finder materialize any
+    /// folders on the way.
     public func userVisibleURL(connectionID: UUID, path: String) async throws -> URL? {
-        guard let manager = await moorManager() else { return nil }
-        let identifier = ItemLocation.file(serverID: connectionID, path: path).identifier
-        do {
-            return try await manager.getUserVisibleURL(for: identifier)
-        } catch {
-            return try await userVisibleURL(for: connectionID)
-        }
+        guard let base = try await userVisibleURL(for: connectionID) else { return nil }
+        let connection = (try? ConnectionStore().load())?.first { $0.id == connectionID }
+        let root = RemotePath.normalizeUserInput(connection?.defaultRemotePath ?? RemotePath.rootPath)
+        let target = RemotePath.normalize(path)
+        guard let relative = Self.relativePath(of: target, under: root) else { return base }
+        return relative.isEmpty ? base : base.appendingPathComponent(relative)
+    }
+
+    static func relativePath(of path: String, under root: String) -> String? {
+        if path == root { return "" }
+        let prefix = root == "/" ? "/" : root + "/"
+        guard path.hasPrefix(prefix) else { return nil }
+        return String(path.dropFirst(prefix.count))
     }
 
     public func domains() async throws -> [NSFileProviderDomain] {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[NSFileProviderDomain], Error>) in
-            NSFileProviderManager.getDomainsWithCompletionHandler { domains, error in
-                if let error { cont.resume(throwing: error) } else { cont.resume(returning: domains) }
-            }
-        }
-    }
-
-    /// Removes any domain registered by this app that isn't the Moor umbrella
-    /// (historical per-connection domains, or the umbrella registered under a
-    /// different identifier). Called at app launch.
-    public func removeLegacyDomains() async {
-        let existing = (try? await domains()) ?? []
-        for domain in existing where domain.identifier != Self.moorDomainIdentifier {
-            MoorLog.app.info("Removing legacy per-connection domain \(domain.identifier.rawValue, privacy: .public)")
-            try? await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                NSFileProviderManager.remove(domain) { error in
-                    if let error { cont.resume(throwing: error) } else { cont.resume() }
-                }
-            }
-        }
-    }
-
-    /// Bundle identifier recorded at the last successful domain registration.
-    /// Used by `migrateIfNeeded()` to detect bundle-id renames (e.g. the
-    /// `co.later.Moor` → `io.moor.Moor` prefix change) and force a fresh
-    /// registration so fileproviderd re-reads the new Info.plist —
-    /// otherwise its cached `NSFileProviderDecorations` array goes stale
-    /// and corner-badge decorations on server items stop appearing.
-    private static let bundleIDKey = "moor.domain.lastBundleID"
-    /// Schema version of the extension's Info.plist contract — bump this
-    /// whenever `NSFileProviderDecorations`, `NSExtensionFileProviderActions`,
-    /// or similar plist-declared capabilities change. `migrateIfNeeded()`
-    /// forces a domain remove+add on mismatch, which invalidates
-    /// fileproviderd's persisted item cache so re-enumeration hits our
-    /// code path (including the decorations property) instead of serving
-    /// pre-decoration cached metadata.
-    private static let schemaVersionKey = "moor.domain.schemaVersion"
-    private static let currentSchemaVersion = 2
-
-    /// Resets the Moor domain when either:
-    ///   (a) the app's bundle id has changed since the last registration, or
-    ///   (b) the declared Info.plist schema version has been bumped.
-    /// Reset = `NSFileProviderManager.remove` + `add`, which discards
-    /// fileproviderd's persisted item cache. Without this, Finder keeps
-    /// showing pre-decoration cached metadata even after the extension
-    /// binary has been updated. No-op when both match. Safe to call on
-    /// every launch.
-    public func migrateIfNeeded() async {
-        let defaults = Self.migrationDefaults()
-        let current = Bundle.main.bundleIdentifier ?? ""
-        let storedBundle = defaults.string(forKey: Self.bundleIDKey)
-        let storedSchema = defaults.object(forKey: Self.schemaVersionKey) as? Int ?? 0
-        let bundleChanged = storedBundle != current
-        let schemaChanged = storedSchema < Self.currentSchemaVersion
-        guard bundleChanged || schemaChanged else {
-            MoorLog.app.info(
-                "migrateIfNeeded: bundle id unchanged (\(current, privacy: .public)), schema v\(storedSchema, privacy: .public) current"
-            )
-            return
-        }
-        MoorLog.app.info(
-            "migrateIfNeeded: reset needed — bundleChanged=\(bundleChanged, privacy: .public) (was: \(storedBundle ?? "<none>", privacy: .public), now: \(current, privacy: .public)) schemaChanged=\(schemaChanged, privacy: .public) (was: v\(storedSchema, privacy: .public), now: v\(Self.currentSchemaVersion, privacy: .public))"
-        )
-        do {
-            try await resetMoorRegistration()
-            defaults.set(current, forKey: Self.bundleIDKey)
-            defaults.set(Self.currentSchemaVersion, forKey: Self.schemaVersionKey)
-            MoorLog.app.info(
-                "migrateIfNeeded: Moor domain reset; recorded bundle=\(current, privacy: .public) schema=v\(Self.currentSchemaVersion, privacy: .public)"
-            )
-        } catch {
-            MoorLog.app.error("migrateIfNeeded: reset failed: \(String(describing: error), privacy: .public)")
-        }
-    }
-
-    /// Shared App Group suite used to persist the last-registered bundle
-    /// id. Same suite `ConnectionStatusStore` uses so no extra entitlement
-    /// is needed; falls back to `.standard` if the suite is unavailable
-    /// (e.g. tests).
-    private static func migrationDefaults() -> UserDefaults {
-        UserDefaults(suiteName: "group.3VB6MP29FK.io.moor.Moor") ?? .standard
-    }
-
-    /// Fully unregisters the Moor domain and registers it again. Used to wipe
-    /// stale File Provider replication state when Finder is showing cached
-    /// items that no longer correspond to saved connections, or when the app
-    /// icon needs to be re-cached by LaunchServices.
-    public func resetMoorRegistration() async throws {
-        let existing = (try? await domains()) ?? []
-        for domain in existing where domain.identifier == Self.moorDomainIdentifier {
-            MoorLog.app.info("Reset: removing Moor domain to clear cached state")
-            try? await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                NSFileProviderManager.remove(domain) { error in
-                    if let error { cont.resume(throwing: error) } else { cont.resume() }
-                }
-            }
-        }
-        try await ensureMoorDomainRegistered()
-        await signalMoorRootRefresh()
-        MoorLog.app.info("Reset: Moor domain re-registered")
-    }
-
-    private func addDomain(_ domain: NSFileProviderDomain) async throws {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            NSFileProviderManager.add(domain) { error in
-                if let error { cont.resume(throwing: error) } else { cont.resume() }
-            }
-        }
+        try await NSFileProviderManager.domains()
     }
 
     private func moorManager() async -> NSFileProviderManager? {
-        let existing = (try? await domains()) ?? []
-        guard let domain = existing.first(where: { $0.identifier == Self.moorDomainIdentifier }) else {
-            return nil
-        }
+        let all = (try? await domains()) ?? []
+        guard let domain = all.first(where: { $0.identifier == Self.moorDomainIdentifier }) else { return nil }
         return NSFileProviderManager(for: domain)
     }
 }

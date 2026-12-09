@@ -28,11 +28,28 @@ final class ConnectionFormModel: ObservableObject {
     @Published var portText: String = "22"
     @Published var username: String = ""
     @Published var defaultRemotePath: String = ""
+    private var trimmedRemotePath: String { defaultRemotePath.trimmingCharacters(in: .whitespacesAndNewlines) }
+    @Published var finderPresentation: FinderPresentation = .umbrella
 
     @Published var authKind: AuthKind = .password
     @Published var password: String = ""
     @Published var privateKeyURL: URL?
     @Published var passphrase: String = ""
+    /// The key itself, read when the user picks the file. Finder's
+    /// extension is sandboxed and can't open the file by path, so the
+    /// key's contents are what gets saved (in the Keychain).
+    @Published private(set) var privateKeyPEM: String?
+    @Published var keyImportError: String?
+
+    /// Shown in the passphrase field when editing a connection that has
+    /// one saved; leaving it untouched keeps the saved passphrase.
+    static let storedSecretPlaceholder = "••••••"
+
+    /// Saved secrets of the connection being edited, so Test Connection
+    /// works without retyping them.
+    private var storedPassword: String?
+    private var storedKeyPEM: String?
+    private var storedPassphrase: String?
 
     @Published var testState: TestState = .idle
     @Published var hostKeyMismatch: HostKeyMismatchError?
@@ -45,23 +62,27 @@ final class ConnectionFormModel: ObservableObject {
     var existingID: UUID? { /* nil when creating new */ return self.isEditingExisting ? connectionID : nil }
     private let isEditingExisting: Bool
 
-    init(existing: ServerConnection? = nil) {
+    init(existing: ServerConnection? = nil, vault: CredentialVault = CredentialVault()) {
         self.connectionID = existing?.id ?? UUID()
         self.isEditingExisting = (existing != nil)
         guard let existing else { return }
+        storedPassword = try? vault.password(for: existing.id)
+        storedKeyPEM = (try? vault.privateKeyMaterial(for: existing.id)) ?? nil
+        storedPassphrase = (try? vault.passphrase(for: existing.id)) ?? nil
         nickname = existing.nickname
         networkProtocol = existing.networkProtocol
         host = existing.host
         portText = String(existing.port)
         username = existing.username
         defaultRemotePath = existing.defaultRemotePath ?? ""
+        finderPresentation = existing.finderPresentation
         switch existing.authentication {
         case .password:
             authKind = .password
         case .privateKey(let url, let passphraseRef):
             authKind = .privateKey
             privateKeyURL = url
-            if passphraseRef != nil { passphrase = "••••••" }
+            if passphraseRef != nil { passphrase = Self.storedSecretPlaceholder }
         }
     }
 
@@ -91,7 +112,41 @@ final class ConnectionFormModel: ObservableObject {
         !nickname.trimmingCharacters(in: .whitespaces).isEmpty &&
         !host.trimmingCharacters(in: .whitespaces).isEmpty &&
         !username.trimmingCharacters(in: .whitespaces).isEmpty &&
-        (authKind == .password ? !password.isEmpty : privateKeyURL != nil)
+        (authKind == .password ? (!password.isEmpty || storedPassword != nil) : hasKey)
+    }
+
+    /// A key was picked in this session or is already saved.
+    var hasKey: Bool { privateKeyPEM != nil || storedKeyPEM != nil }
+
+    /// Saved key-based connections from before keys were kept in the
+    /// Keychain only have a path, which Finder can't use.
+    var needsKeyReimport: Bool { authKind == .privateKey && !hasKey }
+
+    /// Reads the key the user picked. The file importer's access to it
+    /// ends with this call, so the contents are kept, not the URL.
+    func importKey(from url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let data = try Data(contentsOf: url)
+            guard data.count <= 64 * 1024,
+                  let text = String(data: data, encoding: .utf8),
+                  text.contains("PRIVATE KEY") else {
+                keyImportError = "That isn't a private key file. Choose the key itself (for example id_ed25519), not the .pub file."
+                return
+            }
+            privateKeyURL = url
+            privateKeyPEM = text
+            keyImportError = nil
+        } catch {
+            keyImportError = "Couldn't read \(url.lastPathComponent): \(error.localizedDescription)"
+        }
+    }
+
+    /// The passphrase to save: nil when unchanged from the saved one or empty.
+    var newPassphrase: String? {
+        guard authKind == .privateKey, !passphrase.isEmpty, passphrase != Self.storedSecretPlaceholder else { return nil }
+        return passphrase
     }
 
     func buildConnection() -> ServerConnection {
@@ -114,17 +169,26 @@ final class ConnectionFormModel: ObservableObject {
             port: resolvedPort,
             username: username.trimmingCharacters(in: .whitespaces),
             authentication: auth,
-            defaultRemotePath: defaultRemotePath.isEmpty ? nil : defaultRemotePath
+            defaultRemotePath: trimmedRemotePath.isEmpty ? nil : trimmedRemotePath,
+            finderPresentation: finderPresentation
         )
     }
 
     func resolvedCredentials() -> ResolvedCredentials {
         switch authKind {
         case .password:
-            return .password(password)
+            return .password(password.isEmpty ? (storedPassword ?? "") : password)
         case .privateKey:
-            return .privateKey(keyPath: privateKeyURL ?? URL(fileURLWithPath: "/dev/null"),
-                               passphrase: passphrase.isEmpty ? nil : passphrase)
+            let phrase: String?
+            if passphrase == Self.storedSecretPlaceholder {
+                phrase = storedPassphrase
+            } else {
+                phrase = passphrase.isEmpty ? nil : passphrase
+            }
+            if let pem = privateKeyPEM ?? storedKeyPEM {
+                return .privateKeyMaterial(pem: pem, passphrase: phrase)
+            }
+            return .privateKey(keyPath: privateKeyURL ?? URL(fileURLWithPath: "/dev/null"), passphrase: phrase)
         }
     }
 

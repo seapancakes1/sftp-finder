@@ -55,8 +55,8 @@ struct EditConnectionSheet: View {
             do {
                 let updated = form.buildConnection()
                 let password: String? = form.authKind == .password && !form.password.isEmpty ? form.password : nil
-                let passphrase: String? = (form.authKind == .privateKey && !form.passphrase.isEmpty && form.passphrase != "••••••") ? form.passphrase : nil
-                try await list.update(updated, password: password, passphrase: passphrase)
+                try await list.update(updated, password: password, passphrase: form.newPassphrase,
+                                      privateKeyPEM: form.authKind == .privateKey ? form.privateKeyPEM : nil)
                 dismiss()
             } catch {
                 saveError = error.localizedDescription

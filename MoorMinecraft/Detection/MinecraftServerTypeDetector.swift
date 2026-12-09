@@ -208,9 +208,11 @@ public struct MinecraftServerTypeDetector: Sendable {
             return detection
         }
 
-        let lowercaseNames: [String: RemoteFile] = Dictionary(uniqueKeysWithValues: entries.map {
+        // Case-sensitive servers can hold both "Mods" and "mods"; keep the
+        // first rather than trapping on the duplicate key.
+        let lowercaseNames: [String: RemoteFile] = Dictionary(entries.map {
             ($0.name.lowercased(), $0)
-        })
+        }, uniquingKeysWith: { first, _ in first })
         for candidate in Self.runScriptCandidates {
             guard let entry = lowercaseNames[candidate], !entry.isDirectory else { continue }
             let scriptPath = Self.joining(candidate, under: detection.rootPath)
@@ -302,9 +304,11 @@ public struct MinecraftServerTypeDetector: Sendable {
         atPath path: String,
         entries: [RemoteFile]
     ) -> MinecraftDetection? {
-        let nameToEntry: [String: RemoteFile] = Dictionary(uniqueKeysWithValues: entries.map {
+        // Case-sensitive servers can hold both "Mods" and "mods"; keep the
+        // first rather than trapping on the duplicate key.
+        let nameToEntry: [String: RemoteFile] = Dictionary(entries.map {
             ($0.name.lowercased(), $0)
-        })
+        }, uniquingKeysWith: { first, _ in first })
 
         var hits = 0
         var existing: Set<MinecraftDetection.MinecraftFolder> = []

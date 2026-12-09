@@ -27,6 +27,9 @@ public protocol RemoteFileClient: Sendable {
     func uploadFile(at localURL: URL, to remotePath: String) async throws
     func createDirectory(at path: String) async throws
     func remove(at path: String) async throws
+    /// Deletes a file, or a folder and everything in it. Never follows a
+    /// symlink out of the folder being deleted.
+    func removeRecursively(at path: String) async throws
     func rename(from oldPath: String, to newPath: String) async throws
 
     /// Reads a remote file in chunks without writing anything to the
@@ -51,6 +54,27 @@ public protocol RemoteFileClient: Sendable {
 }
 
 public extension RemoteFileClient {
+    /// Fallback for clients without a native recursive delete: walks the
+    /// tree with `listDirectory`. Production code goes through
+    /// `RemoteFileSystemClient`, which uses the symlink-safe remover;
+    /// this default serves test doubles and the v1 clients.
+    func removeRecursively(at path: String) async throws {
+        guard let entries = try? await listDirectory(at: path) else {
+            try await remove(at: path)
+            return
+        }
+        let base = path.hasSuffix("/") ? String(path.dropLast()) : path
+        for entry in entries {
+            let childPath = "\(base)/\(entry.name)"
+            if entry.isDirectory {
+                try await removeRecursively(at: childPath)
+            } else {
+                try await remove(at: childPath)
+            }
+        }
+        try await remove(at: path)
+    }
+
     /// Default chunked-read implementation: downloads to a temp file,
     /// reads that file in chunks, deletes the temp when done. Used by
     /// conformers that don't have protocol-level chunk support (the FTP

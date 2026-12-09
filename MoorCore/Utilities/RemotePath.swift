@@ -1,27 +1,8 @@
 import Foundation
-import FileProvider
 
-/// Pure-function helpers that translate between remote POSIX paths and
-/// `NSFileProviderItemIdentifier`. Path-based identifiers are the simplest scheme
-/// for an SFTP-backed provider; rename/move returns a new identifier rather than
-/// maintaining a UUID map.
+/// Pure helpers for remote POSIX paths.
 public enum RemotePath {
     public static let rootPath = "/"
-
-    public static func identifier(for path: String) -> NSFileProviderItemIdentifier {
-        let normalized = normalize(path)
-        if normalized == rootPath {
-            return .rootContainer
-        }
-        return NSFileProviderItemIdentifier(rawValue: normalized)
-    }
-
-    public static func path(from identifier: NSFileProviderItemIdentifier, rootPath: String) -> String {
-        if identifier == .rootContainer || identifier == .workingSet {
-            return normalize(rootPath)
-        }
-        return identifier.rawValue
-    }
 
     public static func parent(of path: String) -> String {
         let normalized = normalize(path)
@@ -41,17 +22,42 @@ public enum RemotePath {
         return parentNormalized + "/" + trimmedName
     }
 
+    /// For paths a person typed (a connection's root folder, a CLI
+    /// argument): surrounding whitespace is a typo there, not a name.
+    public static func normalizeUserInput(_ path: String) -> String {
+        normalize(path.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
     public static func filename(of path: String) -> String {
         let normalized = normalize(path)
         guard normalized != rootPath else { return rootPath }
         return String(normalized.split(separator: "/", omittingEmptySubsequences: true).last ?? "")
     }
 
+    /// Where a symlink's `target` points when the link sits in `directory`:
+    /// relative targets start from `directory`, and "." and ".." are
+    /// applied (".." at the root stays at the root). Only for link targets:
+    /// `normalize` deliberately leaves ".." alone.
+    public static func resolve(_ target: String, against directory: String) -> String {
+        var components = target.hasPrefix("/")
+            ? []
+            : normalize(directory).split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        for piece in target.split(separator: "/", omittingEmptySubsequences: true) {
+            switch piece {
+            case ".": continue
+            case "..": _ = components.popLast()
+            default: components.append(String(piece))
+            }
+        }
+        return components.isEmpty ? rootPath : "/" + components.joined(separator: "/")
+    }
+
     /// Collapses duplicate slashes, strips trailing slash (except root).
+    /// Never trims whitespace: "a " and " " are real names on a server, and
+    /// trimming would make them name a sibling or the parent.
     public static func normalize(_ path: String) -> String {
-        let stripped = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        if stripped.isEmpty { return rootPath }
-        let prefixed = stripped.hasPrefix("/") ? stripped : "/" + stripped
+        if path.isEmpty { return rootPath }
+        let prefixed = path.hasPrefix("/") ? path : "/" + path
         let collapsed = prefixed
             .split(separator: "/", omittingEmptySubsequences: true)
             .joined(separator: "/")
