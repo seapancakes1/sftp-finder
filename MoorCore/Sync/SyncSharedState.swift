@@ -17,6 +17,7 @@ public enum SyncSharedState {
     private static let configurationRevisionKey = "moor.sync.configuration-revision"
     private static let rescanPrefix = "moor.sync.rescan."
     private static let credentialPrefix = "moor.sync.credentials."
+    private static let signInRejectionPrefix = "moor.sync.signin-rejected."
 
     // MARK: Status
 
@@ -147,9 +148,61 @@ public enum SyncSharedState {
         defaults.integer(forKey: credentialPrefix + serverID.uuidString)
     }
 
+    // MARK: Sign-in rejections
+
+    /// The last time the server itself rejected a login, written by the
+    /// extension. A new extension process (they're relaunched often) waits
+    /// out the rest of the sign-in cooldown instead of trying again.
+    public struct SignInRejection: Codable, Equatable, Sendable {
+        public struct HostKey: Codable, Equatable, Sendable {
+            public var expected: String
+            public var actual: String
+        }
+
+        public var at: Date
+        /// The settings the login was tried with; a record from other
+        /// settings (e.g. a new password) doesn't count.
+        public var settingsFingerprint: String
+        public var message: String
+        /// Set when the server's host key didn't match.
+        public var hostKey: HostKey?
+
+        /// nil for errors that aren't sign-in rejections.
+        public init?(_ error: RemoteError, at: Date, settingsFingerprint: String) {
+            switch error {
+            case .authenticationFailed(let message):
+                self.message = message
+                self.hostKey = nil
+            case .hostKeyMismatch(let expected, let actual):
+                self.message = ""
+                self.hostKey = HostKey(expected: expected, actual: actual)
+            default:
+                return nil
+            }
+            self.at = at
+            self.settingsFingerprint = settingsFingerprint
+        }
+
+        public var error: RemoteError {
+            if let hostKey { return .hostKeyMismatch(expected: hostKey.expected, actual: hostKey.actual) }
+            return .authenticationFailed(message)
+        }
+    }
+
+    public static func recordSignInRejection(_ rejection: SignInRejection, for serverID: UUID, defaults: UserDefaults = AppGroup.defaults) {
+        if let data = try? JSONEncoder().encode(rejection) {
+            defaults.set(data, forKey: signInRejectionPrefix + serverID.uuidString)
+        }
+    }
+
+    public static func signInRejection(for serverID: UUID, defaults: UserDefaults = AppGroup.defaults) -> SignInRejection? {
+        guard let data = defaults.data(forKey: signInRejectionPrefix + serverID.uuidString) else { return nil }
+        return try? JSONDecoder().decode(SignInRejection.self, from: data)
+    }
+
     /// Removes everything stored for a server (called when it's deleted).
     public static func clear(serverID: UUID, defaults: UserDefaults = AppGroup.defaults) {
-        for prefix in [statusPrefix, rescanPrefix, credentialPrefix] {
+        for prefix in [statusPrefix, rescanPrefix, credentialPrefix, signInRejectionPrefix] {
             defaults.removeObject(forKey: prefix + serverID.uuidString)
         }
     }

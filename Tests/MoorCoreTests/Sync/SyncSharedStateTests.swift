@@ -14,6 +14,23 @@ final class SyncSharedStateTests: XCTestCase {
         defaults.removePersistentDomain(forName: suiteName)
     }
 
+    func testSignInRejectionRoundTripsAndIsCleared() throws {
+        let id = UUID()
+        let at = Date(timeIntervalSince1970: 1_700_000_000)
+        XCTAssertNil(SyncSharedState.SignInRejection(.unreachable("down"), at: at, settingsFingerprint: "f"))
+        let password = try XCTUnwrap(SyncSharedState.SignInRejection(.authenticationFailed("bad"), at: at, settingsFingerprint: "f"))
+        SyncSharedState.recordSignInRejection(password, for: id, defaults: defaults)
+        XCTAssertEqual(SyncSharedState.signInRejection(for: id, defaults: defaults), password)
+        XCTAssertEqual(password.error, .authenticationFailed("bad"))
+
+        let hostKey = try XCTUnwrap(SyncSharedState.SignInRejection(.hostKeyMismatch(expected: "a", actual: "b"), at: at, settingsFingerprint: "f"))
+        SyncSharedState.recordSignInRejection(hostKey, for: id, defaults: defaults)
+        XCTAssertEqual(SyncSharedState.signInRejection(for: id, defaults: defaults)?.error, .hostKeyMismatch(expected: "a", actual: "b"))
+
+        SyncSharedState.clear(serverID: id, defaults: defaults)
+        XCTAssertNil(SyncSharedState.signInRejection(for: id, defaults: defaults))
+    }
+
     func testHeartbeatRoundTripsPerDomain() {
         XCTAssertNil(SyncSharedState.heartbeat(domainID: "moor-root", defaults: defaults))
         let at = Date(timeIntervalSince1970: 1_700_000_000)

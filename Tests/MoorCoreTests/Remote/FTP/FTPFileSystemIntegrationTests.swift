@@ -500,6 +500,35 @@ class FTPFileSystemIntegrationTests: XCTestCase {
         }
     }
 
+    func testAfterARejectedLoginOperationsFailWithoutLoggingIn() async throws {
+        let bad = FTPFileSystem(host: host, port: port, username: user, password: password + "-wrong")
+        do {
+            _ = try await bad.list("/")
+            XCTFail("expected failure")
+        } catch RemoteError.authenticationFailed {}
+        let started = Date()
+        for _ in 0..<5 {
+            do {
+                _ = try await bad.stat("/a")
+                XCTFail("expected failure")
+            } catch RemoteError.authenticationFailed {}
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 0.5, "the cooldown answers without connecting")
+    }
+
+    func testRestoredSignInCooldownBlocksUntilReset() async throws {
+        let fs = FTPFileSystem(host: host, port: port, username: user, password: password)
+        await fs.restoreSignInFailure(.authenticationFailed("rejected earlier"), failedAt: Date().addingTimeInterval(-10))
+        do {
+            _ = try await fs.list("/")
+            XCTFail("expected the restored cooldown")
+        } catch RemoteError.authenticationFailed(let message) {
+            XCTAssertEqual(message, "rejected earlier")
+        }
+        await fs.resetFailures()
+        _ = try await fs.list("/")
+    }
+
     // MARK: utilities
 
     private func assertNoTemporaries(file: StaticString = #filePath, line: UInt = #line) throws {

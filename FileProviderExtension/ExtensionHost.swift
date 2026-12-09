@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import FileProvider
 import os
 import MoorCore
@@ -276,6 +277,7 @@ final class ExtensionHost: @unchecked Sendable {
         }
 
         var servers: [SyncServer] = []
+        var restoredStatuses: [UUID: ServerSyncStatus] = [:]
         var fileSystems: [UUID: any RemoteFileSystem] = [:]
         var retired: [any RemoteFileSystem] = []
         var allBuilt = true
@@ -287,6 +289,27 @@ final class ExtensionHost: @unchecked Sendable {
             } else {
                 let (fileSystem, built) = buildFileSystem(for: connection)
                 fileSystems[connection.id] = fileSystem
+                if let cooling = fileSystem as? any SignInCooldownFileSystem {
+                    // A login the server rejected keeps its cooldown across
+                    // relaunches (the system ends an idle extension within
+                    // seconds), so a bad password isn't retried on each wake.
+                    let serverID = connection.id
+                    await cooling.setSignInRejectionHandler { error, at in
+                        if let rejection = SyncSharedState.SignInRejection(error, at: at, settingsFingerprint: fingerprint) {
+                            SyncSharedState.recordSignInRejection(rejection, for: serverID)
+                        }
+                    }
+                    if existing == nil, let rejection = SyncSharedState.signInRejection(for: serverID),
+                       rejection.settingsFingerprint == fingerprint {
+                        await cooling.restoreSignInFailure(rejection.error, failedAt: rejection.at)
+                    }
+                }
+                // What the last process published, if the settings haven't
+                // changed since, so Finder keeps showing a known problem.
+                if existing == nil, let last = SyncSharedState.status(for: connection.id),
+                   last.settingsFingerprint == fingerprint {
+                    restoredStatuses[connection.id] = last
+                }
                 // A build that failed (e.g. the Keychain wasn't readable yet)
                 // gets no fingerprint, so the next reload tries again.
                 let recorded = built ? fingerprint : ""
@@ -309,7 +332,7 @@ final class ExtensionHost: @unchecked Sendable {
         }
 
         do {
-            try await engine.configure(servers: servers, fileSystems: fileSystems)
+            try await engine.configure(servers: servers, fileSystems: fileSystems, restoredStatuses: restoredStatuses)
             MoorLog.fileProvider.info("Configured \(servers.count, privacy: .public) server(s) for \(self.domain.identifier.rawValue, privacy: .public)")
         } catch {
             MoorLog.fileProvider.error("configure failed: \(String(describing: error), privacy: .public)")
@@ -344,9 +367,10 @@ final class ExtensionHost: @unchecked Sendable {
 
     /// Everything that requires new sessions when it changes. Nickname and
     /// remote path aren't included; the engine handles those changes itself.
+    /// Hashed, because it's saved with the published status.
     private static func fingerprint(of connection: ServerConnection) -> String {
         let revision = SyncSharedState.credentialRevision(serverID: connection.id)
-        return [
+        let settings = [
             connection.networkProtocol.rawValue,
             connection.host,
             String(connection.port),
@@ -354,6 +378,7 @@ final class ExtensionHost: @unchecked Sendable {
             String(describing: connection.authentication),
             String(revision)
         ].joined(separator: "|")
+        return SHA256.hash(data: Data(settings.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     private static func retire(_ fileSystem: any RemoteFileSystem) async {
@@ -368,7 +393,7 @@ final class ExtensionHost: @unchecked Sendable {
     func resetConnectionBackoff(serverIDs: [UUID]) async {
         let fileSystems = state.withLock { state in serverIDs.compactMap { state.pools[$0]?.fileSystem } }
         for fileSystem in fileSystems {
-            if let pool = fileSystem as? RemoteSessionPool { await pool.resetFailures() }
+            if let cooling = fileSystem as? any SignInCooldownFileSystem { await cooling.resetFailures() }
         }
     }
 

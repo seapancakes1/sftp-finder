@@ -104,6 +104,7 @@ public actor RemoteSessionPool: RemoteFileSystem {
     private var failure: ConnectFailure?
     private var currentHealth: ConnectionHealth = .unknown
     private var healthHandler: HealthHandler?
+    private var signInRejectionHandler: (@Sendable (RemoteError, Date) -> Void)?
     private var isShutDown = false
 
     /// - Parameters:
@@ -143,6 +144,29 @@ public actor RemoteSessionPool: RemoteFileSystem {
             setHealth(.unknown)
         case .unknown, .online:
             break
+        }
+    }
+
+    /// See `SignInCooldownFileSystem.setSignInRejectionHandler`.
+    public func setSignInRejectionHandler(_ handler: (@Sendable (RemoteError, Date) -> Void)?) {
+        signInRejectionHandler = handler
+    }
+
+    /// See `SignInCooldownFileSystem.restoreSignInFailure`.
+    public func restoreSignInFailure(_ error: RemoteError, failedAt: Date) {
+        let window = Self.seconds(configuration.credentialFailureCooldown)
+        let retryAt = failedAt.addingTimeInterval(window)
+        let remaining = retryAt.timeIntervalSince(now())
+        guard remaining > 0, remaining <= window else { return }
+        switch error {
+        case .authenticationFailed(let message):
+            failure = ConnectFailure(error: error, retryAt: retryAt, window: window, consecutive: 1)
+            setHealth(.authFailed(message))
+        case .hostKeyMismatch:
+            failure = ConnectFailure(error: error, retryAt: retryAt, window: window, consecutive: 1)
+            setHealth(.hostKeyMismatch)
+        default:
+            return
         }
     }
 
@@ -453,10 +477,12 @@ public actor RemoteSessionPool: RemoteFileSystem {
             let window = Self.seconds(configuration.credentialFailureCooldown)
             failure = ConnectFailure(error: error, retryAt: time.addingTimeInterval(window), window: window, consecutive: consecutive)
             setHealth(.authFailed(message))
+            signInRejectionHandler?(error, time)
         case .hostKeyMismatch:
             let window = Self.seconds(configuration.credentialFailureCooldown)
             failure = ConnectFailure(error: error, retryAt: time.addingTimeInterval(window), window: window, consecutive: consecutive)
             setHealth(.hostKeyMismatch)
+            signInRejectionHandler?(error, time)
         default:
             let initial = Self.seconds(configuration.initialBackoff)
             let cap = Self.seconds(configuration.maxBackoff)
@@ -568,6 +594,25 @@ public protocol ClosableRemoteFileSystem: RemoteFileSystem {
 }
 
 extension RemoteSessionPool: ClosableRemoteFileSystem {}
+
+/// A remote file system that stops signing in for a while after the server
+/// rejects a login, because servers ban clients that keep retrying one.
+public protocol SignInCooldownFileSystem: RemoteFileSystem {
+    /// Called whenever the server itself rejects a login (not when the
+    /// cooldown answers in its place), with the error and when it happened.
+    func setSignInRejectionHandler(_ handler: (@Sendable (RemoteError, Date) -> Void)?) async
+    /// Resumes a cooldown that began in an earlier process (the extension is
+    /// relaunched often): sign-ins fail fast with `error` until the cooldown
+    /// that started at `failedAt` ends. Does nothing for other errors, or if
+    /// that cooldown is already over.
+    func restoreSignInFailure(_ error: RemoteError, failedAt: Date) async
+    /// Clears connect backoff and sign-in cooldown.
+    func resetFailures() async
+}
+
+extension RemoteSessionPool: SignInCooldownFileSystem {}
+
+extension FTPFileSystem: SignInCooldownFileSystem {}
 
 extension FTPFileSystem: ClosableRemoteFileSystem {
     /// Every operation logs in and out on its own; nothing stays open.

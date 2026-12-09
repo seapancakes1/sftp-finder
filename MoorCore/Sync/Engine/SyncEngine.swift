@@ -254,7 +254,15 @@ public actor SyncEngine {
     /// app reports a settings change. Servers that belong to this domain
     /// gain a root row; servers that left lose every row, and the journal
     /// turns that into deletions in Finder.
-    public func configure(servers configs: [SyncServer], fileSystems: [UUID: any RemoteFileSystem]) throws {
+    /// - Parameter restoredStatuses: What an earlier process last published
+    ///   per server. A server new to this process starts from it (if its
+    ///   settings fingerprint still matches) instead of `.unknown`, so Finder
+    ///   keeps showing a known problem until a request says otherwise.
+    public func configure(
+        servers configs: [SyncServer],
+        fileSystems: [UUID: any RemoteFileSystem],
+        restoredStatuses: [UUID: ServerSyncStatus] = [:]
+    ) throws {
         let wanted = configs.filter { config in
             guard fileSystems[config.id] != nil else { return false }
             switch domain {
@@ -312,12 +320,18 @@ public actor SyncEngine {
                         requestImmediate(rowID: root.rowID, serverID: config.id, at: clock())
                     }
                 } else {
+                    var status = ServerSyncStatus(updatedAt: clock())
+                    if let restored = restoredStatuses[config.id],
+                       restored.settingsFingerprint == config.settingsFingerprint {
+                        status = restored
+                        status.watchedFolders = 0
+                    }
                     servers[config.id] = ServerEntry(
                         config: config,
                         fs: fs,
                         rootRowID: root.rowID,
                         folderName: folderName,
-                        status: ServerSyncStatus(updatedAt: clock())
+                        status: status
                     )
                     if !rootMoved {
                         // Known from a previous run: the system may still hold
@@ -395,6 +409,7 @@ public actor SyncEngine {
     private func status(for entry: ServerEntry) -> ServerSyncStatus {
         var status = entry.status
         status.watchedFolders = scheduler.trackedCount(for: entry.config.id)
+        status.settingsFingerprint = entry.config.settingsFingerprint
         return status
     }
 

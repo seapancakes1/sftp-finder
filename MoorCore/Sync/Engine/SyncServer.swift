@@ -39,6 +39,10 @@ public struct ServerSyncStatus: Codable, Equatable, Sendable {
     /// Number of folders the extension is keeping fresh.
     public var watchedFolders: Int
     public var updatedAt: Date
+    /// The `SyncServer.settingsFingerprint` this status was measured with,
+    /// so a new extension process restores it only if nothing changed
+    /// since. nil from older builds.
+    public var settingsFingerprint: String?
 
     public init(
         health: Health = .unknown,
@@ -46,7 +50,8 @@ public struct ServerSyncStatus: Codable, Equatable, Sendable {
         lastContact: Date? = nil,
         lastChangeSeen: Date? = nil,
         watchedFolders: Int = 0,
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        settingsFingerprint: String? = nil
     ) {
         self.health = health
         self.message = message
@@ -54,6 +59,7 @@ public struct ServerSyncStatus: Codable, Equatable, Sendable {
         self.lastChangeSeen = lastChangeSeen
         self.watchedFolders = watchedFolders
         self.updatedAt = updatedAt
+        self.settingsFingerprint = settingsFingerprint
     }
 }
 

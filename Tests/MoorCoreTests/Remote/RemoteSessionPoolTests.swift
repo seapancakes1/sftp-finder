@@ -263,6 +263,41 @@ final class RemoteSessionPoolTests: XCTestCase {
         XCTAssertEqual(factory.connectCount, 2)
     }
 
+    func testRestoredSignInFailureKeepsItsCooldown() async throws {
+        let pool = makePool()
+        await pool.restoreSignInFailure(.authenticationFailed("bad password"), failedAt: clock.now.addingTimeInterval(-200))
+        let health = await pool.health
+        XCTAssertEqual(health, .authFailed("bad password"))
+        await assertThrows(.authenticationFailed("bad password")) { try await pool.list("/") }
+        XCTAssertEqual(factory.connectCount, 0, "no login while the earlier cooldown runs")
+
+        clock.advance(101)
+        _ = try await pool.list("/")
+        XCTAssertEqual(factory.connectCount, 1)
+    }
+
+    func testOnlyRealRejectionsReachTheHandler() async throws {
+        let pool = makePool()
+        let seen = OSAllocatedUnfairLock<[Date]>(initialState: [])
+        await pool.setSignInRejectionHandler { _, at in seen.withLock { $0.append(at) } }
+        factory.script([.authenticationFailed("bad password")])
+        let rejectedAt = clock.now
+        await assertThrows(.authenticationFailed("bad password")) { try await pool.list("/") }
+        clock.advance(100)
+        await assertThrows(.authenticationFailed("bad password")) { try await pool.list("/") }
+        XCTAssertEqual(seen.withLock { $0 }, [rejectedAt], "the cooldown's own answers aren't rejections")
+    }
+
+    func testRestoringAnExpiredOrOtherFailureDoesNothing() async throws {
+        let pool = makePool()
+        await pool.restoreSignInFailure(.authenticationFailed("bad password"), failedAt: clock.now.addingTimeInterval(-301))
+        await pool.restoreSignInFailure(.unreachable("down"), failedAt: clock.now)
+        let health = await pool.health
+        XCTAssertEqual(health, .unknown)
+        _ = try await pool.list("/")
+        XCTAssertEqual(factory.connectCount, 1)
+    }
+
     func testResetFailuresEndsCooldown() async throws {
         let pool = makePool()
         factory.script([.hostKeyMismatch(expected: "a", actual: "b")])

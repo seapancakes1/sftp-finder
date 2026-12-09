@@ -25,8 +25,20 @@ public actor FTPFileSystem: RemoteFileSystem {
     /// Cap on symlinks resolved (one MLST each) per directory listing.
     private static let maxSymlinkResolutions = 16
 
-    public init(host: String, port: Int = 21, username: String, password: String, tls: FTPTLSMode = .none) {
+    /// After the server rejects the login, operations fail with that error
+    /// without connecting until this passes: every FTP operation is a new
+    /// login, and servers ban clients that keep retrying a bad one.
+    public static let signInCooldown: TimeInterval = 300
+    private var signInFailure: (error: RemoteError, until: Date)?
+    private var signInRejectionHandler: (@Sendable (RemoteError, Date) -> Void)?
+    private let now: @Sendable () -> Date
+
+    public init(
+        host: String, port: Int = 21, username: String, password: String, tls: FTPTLSMode = .none,
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
         self.config = FTPConnectionConfig(host: host, port: port, username: username, password: password, tls: tls)
+        self.now = now
     }
 
     // MARK: - RemoteFileSystem
@@ -532,6 +544,12 @@ public actor FTPFileSystem: RemoteFileSystem {
     /// Runs one operation under the per-server concurrency cap. Throws
     /// `CurlFailure` or `RemoteError.cancelled`.
     private func exec(_ request: CurlRequest, progress: TransferProgress? = nil) async throws -> CurlOutput {
+        if let blocked = signInFailure {
+            let remaining = blocked.until.timeIntervalSince(now())
+            // More than the cooldown left means the clock went backwards.
+            if remaining > 0, remaining <= Self.signInCooldown { throw blocked.error }
+            signInFailure = nil
+        }
         do {
             try await gate.acquire()
         } catch {
@@ -544,7 +562,33 @@ public actor FTPFileSystem: RemoteFileSystem {
             result = .failure(error)
         }
         await gate.release()
+        if case .failure(let failure as CurlFailure) = result,
+           case .authenticationFailed = FTPErrorClassifier.classify(failure, path: RemotePath.rootPath, intent: .read, operation: "login") {
+            let time = now()
+            let error = RemoteError.authenticationFailed(failure.message)
+            signInFailure = (error, time.addingTimeInterval(Self.signInCooldown))
+            signInRejectionHandler?(error, time)
+        }
         return try result.get()
+    }
+
+    /// See `SignInCooldownFileSystem.setSignInRejectionHandler`.
+    public func setSignInRejectionHandler(_ handler: (@Sendable (RemoteError, Date) -> Void)?) {
+        signInRejectionHandler = handler
+    }
+
+    /// See `SignInCooldownFileSystem.restoreSignInFailure`.
+    public func restoreSignInFailure(_ error: RemoteError, failedAt: Date) {
+        guard case .authenticationFailed = error else { return }
+        let until = failedAt.addingTimeInterval(Self.signInCooldown)
+        let remaining = until.timeIntervalSince(now())
+        guard remaining > 0, remaining <= Self.signInCooldown else { return }
+        signInFailure = (error, until)
+    }
+
+    /// Ends the sign-in cooldown, e.g. after the user changes the password.
+    public func resetFailures() {
+        signInFailure = nil
     }
 
     /// `exec` with failures translated to `RemoteError`.

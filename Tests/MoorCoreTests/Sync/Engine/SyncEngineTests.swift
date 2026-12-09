@@ -636,6 +636,37 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertEqual(folder.decoration, .signInProblem)
     }
 
+    func test_newProcessRestoresLastStatusWhenSettingsMatch() async throws {
+        let lastContact = clock.now.addingTimeInterval(-600)
+        let restored = ServerSyncStatus(health: .signInProblem, message: "rejected", lastContact: lastContact,
+                                        watchedFolders: 4, updatedAt: clock.now.addingTimeInterval(-60),
+                                        settingsFingerprint: server.settingsFingerprint)
+        let relaunched = try makeEngine(domain: .umbrella)
+        try await relaunched.configure(servers: [server], fileSystems: [server.id: fs],
+                                       restoredStatuses: [server.id: restored])
+        let folder = try await relaunched.item(for: .server(server.id))
+        XCTAssertEqual(folder.serverHealth, .signInProblem)
+        let status = await relaunched.status(of: server.id)
+        XCTAssertEqual(status?.lastContact, lastContact)
+        XCTAssertEqual(status?.message, "rejected")
+        XCTAssertEqual(status?.watchedFolders, 0, "counted by this process, not restored")
+        XCTAssertEqual(status?.settingsFingerprint, server.settingsFingerprint)
+
+        _ = try await relaunched.enumerateContainer(.server(server.id))
+        let after = try await relaunched.item(for: .server(server.id))
+        XCTAssertEqual(after.serverHealth, .connected, "the first answer from the server replaces it")
+    }
+
+    func test_newProcessIgnoresStatusFromOtherSettings() async throws {
+        let restored = ServerSyncStatus(health: .signInProblem, message: "rejected",
+                                        settingsFingerprint: "old password")
+        let relaunched = try makeEngine(domain: .umbrella)
+        try await relaunched.configure(servers: [server], fileSystems: [server.id: fs],
+                                       restoredStatuses: [server.id: restored])
+        let folder = try await relaunched.item(for: .server(server.id))
+        XCTAssertEqual(folder.serverHealth, .unknown)
+    }
+
     // MARK: - Configuration
 
     func test_removingServerDeletesItsFolder() async throws {
