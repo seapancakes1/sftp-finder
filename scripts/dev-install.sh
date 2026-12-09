@@ -61,6 +61,18 @@ if [[ -d "$INSTALLED" ]]; then
 fi
 
 echo "→ Stopping Moor and its extension"
+# The background agent is KeepAlive: killed, launchd restarts it at once, and
+# one that starts while the app is being copied crashes in sandbox setup
+# ("Moor quit unexpectedly"). Unload it first; the app loads it again when it
+# launches (BackgroundUpdates.enableOnFirstLaunch registers on every launch).
+AGENT="gui/$(id -u)/io.moor.Moor.watchdog"
+if launchctl print "$AGENT" >/dev/null 2>&1; then
+    launchctl bootout "$AGENT" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do launchctl print "$AGENT" >/dev/null 2>&1 || break; sleep 0.5; done
+    if [[ "$LAUNCH" != 1 ]]; then
+        echo "  (background updates stay off until Moor is next opened)"
+    fi
+fi
 osascript -e 'tell application id "io.moor.Moor" to quit' >/dev/null 2>&1 || true
 for _ in 1 2 3 4 5; do pgrep -x Moor >/dev/null || break; sleep 1; done
 pkill -x Moor 2>/dev/null || true

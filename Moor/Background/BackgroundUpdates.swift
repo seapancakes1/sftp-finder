@@ -40,9 +40,18 @@ enum BackgroundUpdates {
 
     /// On by default: registers the agent the first time the app runs.
     /// After that the Settings toggle decides; turning it off sticks.
+    ///
+    /// While it's on, every launch registers it again. That's harmless when
+    /// it's running, and loads it back into launchd if it was unloaded
+    /// (`launchctl bootout`, e.g. by an install script so it doesn't start
+    /// from a half-copied app); launchd refuses to load an SMAppService job
+    /// any other way.
     @MainActor
     static func enableOnFirstLaunch(defaults: UserDefaults = .standard) {
-        guard !defaults.bool(forKey: configuredKey) else { return }
+        let firstLaunch = !defaults.bool(forKey: configuredKey)
+        // Off in Settings (.notRegistered) or in System Settings
+        // (.requiresApproval): leave it off.
+        guard firstLaunch || service.status == .enabled else { return }
         defaults.set(true, forKey: configuredKey)
         do {
             try service.register()
