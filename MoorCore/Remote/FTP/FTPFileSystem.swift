@@ -31,6 +31,9 @@ public actor FTPFileSystem: RemoteFileSystem {
     public static let signInCooldown: TimeInterval = 300
     private var signInFailure: (error: RemoteError, until: Date)?
     private var signInRejectionHandler: (@Sendable (RemoteError, Date) -> Void)?
+    private var pendingCleanups: [PendingTemporaryCleanup] = []
+    private var cleanupHandler: (@Sendable ([PendingTemporaryCleanup]) -> Void)?
+    private var drainingCleanups = false
     private let now: @Sendable () -> Date
 
     public init(
@@ -155,12 +158,9 @@ public actor FTPFileSystem: RemoteFileSystem {
         // through a detached task, which doesn't inherit cancellation. A
         // complete upload whose target is missing (a replace that couldn't
         // put the old file back) is the only copy of the new content: keep it.
+        let cleanup = PendingTemporaryCleanup(path: tempPath, target: destination, completeSize: uploaded ? 0 : nil, since: now())
         await Task.detached { [self] in
-            if uploaded, (try? await existing(destination)) == nil {
-                MoorLog.ftp.error("Kept \(tempPath, privacy: .public): the upload finished but \(destination, privacy: .public) is missing")
-                return
-            }
-            await removeQuietly(tempPath)
+            await cleanUp(cleanup)
         }.value
         throw failure
     }
@@ -505,11 +505,60 @@ public actor FTPFileSystem: RemoteFileSystem {
             if let f = error as? CurlFailure { throw translate(f, path: to, intent: .write, operation: "upload") }
             throw error
         }
-        await removeQuietly(aside)
+        // The old copy, set aside: kept only if the new one has vanished.
+        await cleanUp(PendingTemporaryCleanup(path: aside, target: to, completeSize: 0, since: now()))
     }
 
-    private func removeQuietly(_ p: String) async {
-        _ = try? await exec(command(["DELE \(FTPPathEncoding.commandArgument(p))"]))
+    // MARK: - Temporary cleanup
+
+    /// Removes a temporary now, or keeps it for after the server answers
+    /// again (`TemporaryCleanupRetrying`).
+    private func cleanUp(_ cleanup: PendingTemporaryCleanup) async {
+        let outcome = await TemporaryCleanup.run(
+            cleanup, stat: { try await self.stat($0) }, remove: { try await self.removeFile($0) })
+        if outcome == .retryLater { addPendingCleanups([cleanup]) }
+    }
+
+    /// See `TemporaryCleanupRetrying`.
+    public func setPendingCleanups(
+        _ pending: [PendingTemporaryCleanup],
+        onChange: (@Sendable ([PendingTemporaryCleanup]) -> Void)?
+    ) {
+        cleanupHandler = onChange
+        addPendingCleanups(pending)
+    }
+
+    private func addPendingCleanups(_ added: [PendingTemporaryCleanup]) {
+        let merged = TemporaryCleanup.merged(pendingCleanups, added)
+        guard merged != pendingCleanups else { return }
+        pendingCleanups = merged
+        cleanupHandler?(merged)
+    }
+
+    private func finishCleanup(_ path: String) {
+        let before = pendingCleanups.count
+        pendingCleanups.removeAll { $0.path == path }
+        if pendingCleanups.count != before { cleanupHandler?(pendingCleanups) }
+    }
+
+    /// Runs after an operation succeeds, so it never logs in just to clean up.
+    private func drainCleanups() {
+        guard !drainingCleanups, !pendingCleanups.isEmpty else { return }
+        drainingCleanups = true
+        let queue = pendingCleanups
+        Task.detached { [self] in
+            for cleanup in queue {
+                let outcome = await TemporaryCleanup.run(
+                    cleanup, stat: { try await self.stat($0) }, remove: { try await self.removeFile($0) })
+                guard outcome == .done else { break }
+                await finishCleanup(cleanup.path)
+            }
+            await endDrain()
+        }
+    }
+
+    private func endDrain() {
+        drainingCleanups = false
     }
 
     // MARK: - Plumbing
@@ -562,6 +611,7 @@ public actor FTPFileSystem: RemoteFileSystem {
             result = .failure(error)
         }
         await gate.release()
+        if case .success = result { drainCleanups() }
         if case .failure(let failure as CurlFailure) = result,
            case .authenticationFailed = FTPErrorClassifier.classify(failure, path: RemotePath.rootPath, intent: .read, operation: "login") {
             let time = now()

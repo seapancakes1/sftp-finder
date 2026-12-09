@@ -18,6 +18,7 @@ public enum SyncSharedState {
     private static let rescanPrefix = "moor.sync.rescan."
     private static let credentialPrefix = "moor.sync.credentials."
     private static let signInRejectionPrefix = "moor.sync.signin-rejected."
+    private static let cleanupPrefix = "moor.sync.temporary-cleanups."
 
     // MARK: Status
 
@@ -232,9 +233,27 @@ public enum SyncSharedState {
         return try? JSONDecoder().decode(SignInRejection.self, from: data)
     }
 
+    // MARK: Temporary cleanups
+
+    /// Upload temporaries still to be removed from a server, written by the
+    /// extension (`TemporaryCleanupRetrying`).
+    public static func setPendingCleanups(_ cleanups: [PendingTemporaryCleanup], for serverID: UUID, defaults: UserDefaults = AppGroup.defaults) {
+        let key = cleanupPrefix + serverID.uuidString
+        if cleanups.isEmpty {
+            defaults.removeObject(forKey: key)
+        } else if let data = try? JSONEncoder().encode(cleanups) {
+            defaults.set(data, forKey: key)
+        }
+    }
+
+    public static func pendingCleanups(for serverID: UUID, defaults: UserDefaults = AppGroup.defaults) -> [PendingTemporaryCleanup] {
+        guard let data = defaults.data(forKey: cleanupPrefix + serverID.uuidString) else { return [] }
+        return (try? JSONDecoder().decode([PendingTemporaryCleanup].self, from: data)) ?? []
+    }
+
     /// Removes everything stored for a server (called when it's deleted).
     public static func clear(serverID: UUID, defaults: UserDefaults = AppGroup.defaults) {
-        for prefix in [statusPrefix, rescanPrefix, credentialPrefix, signInRejectionPrefix] {
+        for prefix in [statusPrefix, rescanPrefix, credentialPrefix, signInRejectionPrefix, cleanupPrefix] {
             defaults.removeObject(forKey: prefix + serverID.uuidString)
         }
     }

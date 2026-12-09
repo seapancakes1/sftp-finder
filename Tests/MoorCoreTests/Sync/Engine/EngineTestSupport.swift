@@ -72,6 +72,13 @@ final class FakeRemoteFS: RemoteFileSystem, @unchecked Sendable {
         }
     }
 
+    /// A write with a chosen modification time (e.g. a file left long ago).
+    func write(_ path: String, _ text: String, modifiedAt: Date) {
+        lock.withLock {
+            nodes[path] = Node(isDirectory: false, data: Data(text.utf8), mtime: modifiedAt, permissions: 0o644)
+        }
+    }
+
     func delete(_ path: String) {
         lock.withLock { removeSubtree(path) }
     }

@@ -296,6 +296,15 @@ final class ExtensionHost: @unchecked Sendable {
             } else {
                 let (fileSystem, built) = buildFileSystem(for: connection)
                 fileSystems[connection.id] = fileSystem
+                if let cleaning = fileSystem as? any TemporaryCleanupRetrying {
+                    // Upload temporaries a dead connection left behind are
+                    // removed once the server answers, even by a later
+                    // process.
+                    let serverID = connection.id
+                    await cleaning.setPendingCleanups(SyncSharedState.pendingCleanups(for: serverID)) { pending in
+                        SyncSharedState.setPendingCleanups(pending, for: serverID)
+                    }
+                }
                 if let cooling = fileSystem as? any SignInCooldownFileSystem {
                     // A login the server rejected keeps its cooldown across
                     // relaunches (the system ends an idle extension within

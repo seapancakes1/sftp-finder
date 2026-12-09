@@ -105,6 +105,9 @@ public actor RemoteSessionPool: RemoteFileSystem {
     private var currentHealth: ConnectionHealth = .unknown
     private var healthHandler: HealthHandler?
     private var signInRejectionHandler: (@Sendable (RemoteError, Date) -> Void)?
+    private var pendingCleanups: [PendingTemporaryCleanup] = []
+    private var cleanupHandler: (@Sendable ([PendingTemporaryCleanup]) -> Void)?
+    private var drainingCleanups = false
     private var isShutDown = false
 
     /// - Parameters:
@@ -422,6 +425,7 @@ public actor RemoteSessionPool: RemoteFileSystem {
             slot.session = session
             failure = nil
             setHealth(.online(since: now()))
+            drainCleanups()
             return session
         case .failure(let error):
             recordConnectFailure(error)
@@ -439,21 +443,63 @@ public actor RemoteSessionPool: RemoteFileSystem {
     /// Removes an upload's temporary file after its session died, over
     /// another session. A complete temporary file whose target is missing
     /// is the only copy of the new content (the session died mid-replace),
-    /// so it stays.
+    /// so it stays. If the server can't be reached, the cleanup waits for
+    /// the next successful connect (and the host can save it for a later
+    /// process; `TemporaryCleanupRetrying`).
     /// TODO: when the target was a symlink, SFTPSession wrote the temporary
     /// file next to the file the link points to, so this looks in the wrong
-    /// folder and that hidden file stays behind.
+    /// folder; the sync engine's sweep of stale temporaries catches it there.
     private func removeOrphanedTemporary(_ path: String, target: String, completeSize: Int64?) {
         guard !isShutDown else { return }
+        addPendingCleanups([PendingTemporaryCleanup(path: path, target: target, completeSize: completeSize, since: now())])
+        drainCleanups()
+    }
+
+    /// See `TemporaryCleanupRetrying`.
+    public func setPendingCleanups(
+        _ pending: [PendingTemporaryCleanup],
+        onChange: (@Sendable ([PendingTemporaryCleanup]) -> Void)?
+    ) {
+        cleanupHandler = onChange
+        addPendingCleanups(pending)
+    }
+
+    private func addPendingCleanups(_ added: [PendingTemporaryCleanup]) {
+        let merged = TemporaryCleanup.merged(pendingCleanups, added)
+        guard merged != pendingCleanups else { return }
+        pendingCleanups = merged
+        cleanupHandler?(merged)
+    }
+
+    private func finishCleanup(_ path: String) {
+        let before = pendingCleanups.count
+        pendingCleanups.removeAll { $0.path == path }
+        if pendingCleanups.count != before { cleanupHandler?(pendingCleanups) }
+    }
+
+    /// Works through pending cleanups, oldest first, until one can't reach
+    /// the server. Runs after a connect succeeds, so it never dials just to
+    /// clean up.
+    private func drainCleanups() {
+        guard !drainingCleanups, !pendingCleanups.isEmpty, !isShutDown else { return }
+        drainingCleanups = true
+        let queue = pendingCleanups
         Task.detached { [weak self] in
             guard let self else { return }
-            let targetPresent = (try? await self.statNoRetry(target)) != nil
-            if !targetPresent, let completeSize, let temp = try? await self.statNoRetry(path), temp.size >= completeSize {
-                MoorLog.sftp.error("Kept \(path, privacy: .public): the upload finished but \(target, privacy: .public) is missing")
-                return
+            for cleanup in queue {
+                let outcome = await TemporaryCleanup.run(
+                    cleanup,
+                    stat: { try await self.statNoRetry($0) },
+                    remove: { try await self.removeFile($0) })
+                guard outcome == .done else { break }
+                await self.finishCleanup(cleanup.path)
             }
-            try? await self.removeFile(path)
+            await self.endDrain()
         }
+    }
+
+    private func endDrain() {
+        drainingCleanups = false
     }
 
     // MARK: - Backoff and health
@@ -613,6 +659,10 @@ public protocol SignInCooldownFileSystem: RemoteFileSystem {
 extension RemoteSessionPool: SignInCooldownFileSystem {}
 
 extension FTPFileSystem: SignInCooldownFileSystem {}
+
+extension RemoteSessionPool: TemporaryCleanupRetrying {}
+
+extension FTPFileSystem: TemporaryCleanupRetrying {}
 
 extension FTPFileSystem: ClosableRemoteFileSystem {
     /// Every operation logs in and out on its own; nothing stays open.

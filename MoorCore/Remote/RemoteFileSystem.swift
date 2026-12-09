@@ -123,4 +123,14 @@ public enum RemoteTempNaming {
     public static func isTemporary(_ name: String) -> Bool {
         name.hasPrefix(".") && name.contains(marker)
     }
+
+    /// The name a temporary was made for: `a.txt` for
+    /// `.a.txt.moor-upload-1a2b3c4d`; nil for other names.
+    public static func targetName(of name: String) -> String? {
+        guard isTemporary(name), let range = name.range(of: marker, options: .backwards) else { return nil }
+        let token = name[range.upperBound...]
+        guard token.count == 8, token.allSatisfy(\.isHexDigit) else { return nil }
+        let target = name[name.index(after: name.startIndex)..<range.lowerBound]
+        return target.isEmpty ? nil : String(target)
+    }
 }

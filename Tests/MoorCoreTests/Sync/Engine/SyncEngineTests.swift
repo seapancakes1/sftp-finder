@@ -736,6 +736,25 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertEqual(folder.serverHealth, .unknown)
     }
 
+    // MARK: - Leftover upload temporaries
+
+    func test_staleTemporaryNextToItsFileIsRemoved() async throws {
+        let rootItems = try await engine.enumerateContainer(.server(server.id))
+        let mods = try child("mods", in: rootItems)
+        guard case .row(let modsRow) = mods.id else { return XCTFail() }
+        let old = clock.now.addingTimeInterval(-SyncEngine.staleTemporaryAge - 60)
+        fs.write("/srv/mods/.a.jar.moor-upload-1a2b3c4d", "partial", modifiedAt: old)
+        // The file it was for is missing: possibly the only copy.
+        fs.write("/srv/mods/.gone.jar.moor-upload-5e6f7a8b", "only copy", modifiedAt: old)
+        // Recent: maybe an upload still in progress.
+        fs.write("/srv/mods/.a.jar.moor-upload-9c0d1e2f", "writing", modifiedAt: clock.now.addingTimeInterval(-60))
+        try await engine.scanDirectory(modsRow)
+        for _ in 0..<100 where fs.childNames("/srv/mods").contains(".a.jar.moor-upload-1a2b3c4d") {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(fs.childNames("/srv/mods"), [".a.jar.moor-upload-9c0d1e2f", ".gone.jar.moor-upload-5e6f7a8b", "a.jar"])
+    }
+
     // MARK: - Configuration
 
     func test_removingServerDeletesItsFolder() async throws {

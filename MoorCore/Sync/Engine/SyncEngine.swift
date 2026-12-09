@@ -118,6 +118,11 @@ public actor SyncEngine {
     /// (its downloads evicted, so nothing stale can be opened). Rides out
     /// brief network blips. A sign-in problem locks at once.
     public static let offlineLockDelay: TimeInterval = 60
+    /// Upload temporaries untouched this long are leftovers of an upload
+    /// that died (the process was killed, or its cleanup never got to
+    /// run). Generous, so a server clock that runs behind doesn't make a
+    /// live upload look abandoned.
+    public static let staleTemporaryAge: TimeInterval = 2 * 3600
     /// Minimum lateness before a folder whose poll didn't produce a listing
     /// counts as overdue (`ScanScheduler.overdueRowIDs`).
     public static let overdueGrace: TimeInterval = 60
@@ -153,6 +158,8 @@ public actor SyncEngine {
     private var mutationsInFlight: [Int64: Int] = [:]
     private var mutationEpoch: [Int64: UInt64] = [:]
     private var lastKeepAlive: Date?
+    /// Stale upload temporaries already asked to be removed by this process.
+    private var sweptTemporaries: Set<String> = []
     /// When each folder's activity was last written to the index.
     private var savedActivity: [Int64: Date] = [:]
     private let activitySaveInterval: TimeInterval = 30
@@ -769,6 +776,7 @@ public actor SyncEngine {
         scheduler.track(rowID: rowID, serverID: entry.config.id)
         scheduler.setParent(current.parentRowID, of: rowID)
         scheduler.recordScan(rowID: rowID, at: now, changed: !changes.isEmpty)
+        sweepStaleTemporaries(in: entries, folderRowID: rowID, entry: entry, at: now)
         if !changes.isEmpty {
             if var updated = servers[entry.config.id] {
                 updated.status.lastChangeSeen = now
@@ -937,6 +945,27 @@ public actor SyncEngine {
     /// idle extension within seconds, so between polls it usually isn't
     /// running.
     public var nextScanDate: Date? { scheduler.nextScanDate(at: clock()) }
+
+    /// Removes upload temporaries an upload that died left in this folder:
+    /// files only, untouched for `staleTemporaryAge`, and only while the
+    /// file they were for is there too. A temporary whose file is missing
+    /// may be the only copy (a replace or case-only rename cut short), so
+    /// it stays. Skipped while a local change in the folder is in flight.
+    private func sweepStaleTemporaries(in entries: [RemoteItem], folderRowID: Int64, entry: ServerEntry, at now: Date) {
+        guard mutationsInFlight[folderRowID, default: 0] == 0 else { return }
+        let present = Set(entries.filter { $0.kind != .directory && !RemoteTempNaming.isTemporary($0.name) }.map(\.name))
+        let stale = entries.filter { item in
+            guard item.kind == .file, !sweptTemporaries.contains(item.path),
+                  let target = RemoteTempNaming.targetName(of: item.name), present.contains(target),
+                  let modified = item.modifiedAt else { return false }
+            return now.timeIntervalSince(modified) > Self.staleTemporaryAge
+        }
+        for item in stale {
+            sweptTemporaries.insert(item.path)
+            MoorLog.sync.notice("Removing a leftover upload temporary: \(item.path, privacy: .private)")
+            Task { _ = try? await self.remote(entry) { try await $0.removeFile(item.path) } }
+        }
+    }
 
     /// Items whose downloaded contents Moor can't vouch for, so the app
     /// evicts them (anything evicted is listed or downloaded live when next

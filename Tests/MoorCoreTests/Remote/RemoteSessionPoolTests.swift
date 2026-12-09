@@ -447,6 +447,48 @@ final class RemoteSessionPoolTests: XCTestCase {
         }
     }
 
+    func testCleanupWaitsForTheServerAndIsSaved() async throws {
+        let pool = makePool()
+        let saved = OSAllocatedUnfairLock<[[PendingTemporaryCleanup]]>(initialState: [])
+        await pool.setPendingCleanups([]) { list in saved.withLock { $0.append(list) } }
+        let source = try makeLocalFile(Data("payload".utf8))
+        defer { try? FileManager.default.removeItem(at: source) }
+        server.serverMakeDirectory("/dir")
+        try await pool.upload(from: source, to: "/dir/warmup", progress: nil)
+        let transfer = try XCTUnwrap(factory.sessions.last)
+        for session in factory.sessions where session !== transfer { session.kill() }
+
+        // The connection drops mid-upload and the server stays down.
+        transfer.dieDuringNextUpload()
+        factory.script(Array(repeating: RemoteError.unreachable("down"), count: 50))
+        do {
+            try await pool.upload(from: source, to: "/dir/file", progress: nil)
+            XCTFail("expected the upload to fail")
+        } catch {}
+        let isTemporary = { (path: String) in RemoteTempNaming.isTemporary(RemotePath.filename(of: path)) }
+        try await waitUntil { saved.withLock { $0.last?.count == 1 } }
+        XCTAssertTrue(server.allPaths().contains(where: isTemporary), "can't be removed while the server is down")
+
+        // Back up: the next connect removes it.
+        factory.script([])
+        clock.advance(60)
+        _ = try await pool.list("/dir")
+        try await waitUntil { !self.server.allPaths().contains(where: isTemporary) }
+        try await waitUntil { saved.withLock { $0.last?.isEmpty == true } }
+    }
+
+    func testSavedCleanupsAreDoneAfterTheNextConnect() async throws {
+        let pool = makePool()
+        server.serverMakeDirectory("/dir")
+        server.serverWrite("/dir/file", contents: Data("new".utf8))
+        server.serverWrite("/dir/.file.moor-upload-1a2b3c4d", contents: Data("p".utf8))
+        let earlier = PendingTemporaryCleanup(path: "/dir/.file.moor-upload-1a2b3c4d", target: "/dir/file", completeSize: 3, since: clock.now)
+        await pool.setPendingCleanups([earlier], onChange: nil)
+        XCTAssertEqual(factory.connectCount, 0, "never dials just to clean up")
+        _ = try await pool.list("/dir")
+        try await waitUntil { !self.server.allPaths().contains("/dir/.file.moor-upload-1a2b3c4d") }
+    }
+
     // MARK: - Shutdown and factory
 
     func testShutdownClosesSessionsAndRejectsCalls() async throws {
