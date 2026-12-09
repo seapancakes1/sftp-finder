@@ -49,10 +49,20 @@ public struct DomainManager: Sendable {
             let current = existing.first { $0.identifier == identifier }
             if let current, current.displayName == displayName { continue }
             // Adding a domain whose identifier already exists updates its
-            // display name.
-            try await NSFileProviderManager.add(NSFileProviderDomain(identifier: identifier, displayName: displayName))
+            // display name (not trash syncing; see currentSchemaVersion).
+            try await NSFileProviderManager.add(Self.makeDomain(identifier: identifier, displayName: displayName))
             MoorLog.app.info("Registered domain \(identifier.rawValue, privacy: .public) (\(displayName, privacy: .public))")
         }
+    }
+
+    /// Moor's servers have no trash, so Finder must not offer one: with
+    /// trash syncing on (the default), the system moves trashed items into
+    /// a trash container the extension doesn't have, and asks to list it.
+    /// Off, Finder deletes on the server after asking, as on a network share.
+    static func makeDomain(identifier: NSFileProviderDomainIdentifier, displayName: String) -> NSFileProviderDomain {
+        let domain = NSFileProviderDomain(identifier: identifier, displayName: displayName)
+        domain.supportsSyncingTrash = false
+        return domain
     }
 
     /// Kept for call-site compatibility; `syncDomains` does this now.
@@ -72,7 +82,9 @@ public struct DomainManager: Sendable {
     /// 3 = the current sync engine: new identifiers, new metadata store,
     /// new decorations. Domains registered by the first release (v1) must
     /// be replaced.
-    private static let currentSchemaVersion = 3
+    /// 4 = trash syncing off (`makeDomain`). Re-adding a domain doesn't
+    /// change that setting, so domains from 1.0 and 1.0.1 are replaced.
+    private static let currentSchemaVersion = 4
 
     /// Replaces domains registered under an older contract. Safe to call on
     /// every launch.

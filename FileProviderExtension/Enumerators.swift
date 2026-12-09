@@ -256,3 +256,25 @@ private final class PageCollector: NSObject, NSFileProviderEnumerationObserver, 
         resume(.failure(error))
     }
 }
+
+/// The trash container, which Moor doesn't have (domains are registered with
+/// trash syncing off). A system that still asks for it, e.g. for a domain
+/// registered before that, gets an empty folder rather than an error: an
+/// error here shows as "Moor encountered an error" over the whole location.
+final class EmptyTrashEnumerator: NSObject, NSFileProviderEnumerator {
+    private static let anchor = NSFileProviderSyncAnchor(Data("empty-trash".utf8))
+
+    func invalidate() {}
+
+    func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
+        observer.finishEnumerating(upTo: nil)
+    }
+
+    func enumerateChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
+        observer.finishEnumeratingChanges(upTo: Self.anchor, moreComing: false)
+    }
+
+    func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {
+        completionHandler(Self.anchor)
+    }
+}

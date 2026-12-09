@@ -260,6 +260,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         if containerItemIdentifier == .workingSet {
             return WorkingSetEnumerator(host: host)
         }
+        if containerItemIdentifier == .trashContainer {
+            return EmptyTrashEnumerator()
+        }
         guard let id = syncID(containerItemIdentifier) else {
             throw NSFileProviderError(.noSuchItem)
         }
