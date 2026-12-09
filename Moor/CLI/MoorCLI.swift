@@ -66,6 +66,7 @@ enum MoorCLI {
         case "rescan": try await rescan(options)
         case "finder-path": try await finderPath(options)
         case "evict": try await evict(options)
+        case "lock-all": try await lockAll()
         case "migrate": try await migrate()
         case "ls", "hash", "put", "rm", "mkdir": try await serverCommand(command, options)
         case "help", "--help", "-h": print(usage)
@@ -85,6 +86,8 @@ enum MoorCLI {
       rescan --id UUID [--path DIR]
       finder-path --id UUID [--path DIR]
       evict --local FINDERPATH   (drops the downloaded copy; for testing)
+      lock-all                   (evicts every download in every Moor location, as quitting
+                                  with background updates off does; for testing)
       migrate
       ls [--recursive] --id UUID --path SERVERPATH
       hash|rm|mkdir --id UUID --path SERVERPATH
@@ -459,6 +462,13 @@ enum MoorCLI {
         }
         try await manager.evictItem(identifier: identifier)
         print("evicted \(identifier.rawValue)")
+    }
+
+    private static func lockAll() async throws {
+        let domains = try await DomainManager().domains()
+        let complete = await FinderEvictor().evictEverything(in: domains, deadline: Date().addingTimeInterval(60))
+        print(complete ? "locked \(domains.count) location(s)" : "locked \(domains.count) location(s); some items were kept (not uploaded, open, or slow)")
+        if !complete { throw CLIError(message: "not everything could be evicted", exitCode: 3) }
     }
 
     private static func migrate() async throws {

@@ -37,6 +37,8 @@ final class ExtensionHost: @unchecked Sendable {
     private let state = OSAllocatedUnfairLock(initialState: State())
     private let vault = CredentialVault()
     private let startedAt = Date()
+    /// The index was created by this process (see `start`).
+    private let indexIsNew: Bool
 
     /// Builds the remote file system for a connection.
     static var makeFileSystem: @Sendable (
@@ -49,6 +51,7 @@ final class ExtensionHost: @unchecked Sendable {
         self.domain = domain
         self.kind = SyncDomainKind(domainIdentifier: domain.identifier.rawValue) ?? .umbrella
         let store = Self.openStore(for: domain)
+        self.indexIsNew = store.isNew
         let signaler = ManagerSignaler(domain: domain)
         let hooks = SyncEngineHooks(
             protectionReason: { serverID, path in Self.protectionReason(serverID: serverID, path: path) },
@@ -70,6 +73,17 @@ final class ExtensionHost: @unchecked Sendable {
             let loaded = await reloadConfiguration(force: true)
             await engine.start()
             if !loaded { retryConfigurationUntilLoaded() }
+            if indexIsNew {
+                // A new index (a reinstall, or a damaged one recreated) while
+                // the system may still show items from the old one. The
+                // system only asks for changes when signaled; asked now, it
+                // gets an expired anchor (new epoch) and re-enumerates the
+                // working set, dropping whatever the new index doesn't have.
+                // Waits for the configuration: until then calls are refused.
+                await readyForFreshEnumeration(loaded: loaded)
+                await ManagerSignaler(domain: domain).signalWorkingSet()
+                MoorLog.fileProvider.info("New index for \(self.domain.identifier.rawValue, privacy: .public): asked the system to re-enumerate")
+            }
             await pruneOrphanedIndexes()
             if let manager = NSFileProviderManager(for: domain) {
                 await MaterializedSetReader.refresh(manager: manager, engine: engine)
@@ -77,6 +91,16 @@ final class ExtensionHost: @unchecked Sendable {
             startHeartbeat()
         }
         state.withLock { $0.readyTask = task }
+    }
+
+    /// Returns once the engine has a configuration, retrying the load every
+    /// few seconds if the first one failed.
+    private func readyForFreshEnumeration(loaded: Bool) async {
+        guard !loaded else { return }
+        while !Task.isCancelled {
+            if await engine.hasConfiguration { return }
+            try? await Task.sleep(for: .seconds(5))
+        }
     }
 
     /// Polling only runs while this process does, and the system may end an

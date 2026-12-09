@@ -71,6 +71,11 @@ public actor FinderEvictor {
             // Not on disk (never materialized, or gone): nothing to evict.
             return true
         }
+        // The URL is security-scoped: a sandboxed process can read through
+        // it (here, list a folder's contents) only while it says so. Without
+        // this, listing a domain's root fails with "no permission".
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         return await evictTree(url: url, id: id, isRoot: isRoot, manager: manager, deadline: deadline)
     }
 

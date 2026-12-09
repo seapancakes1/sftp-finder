@@ -108,6 +108,9 @@ public final class MetadataStore {
 
     private let db: SQLiteDatabase
     public let epoch: UUID
+    /// True when this open created the index (first run, or it was deleted
+    /// or recreated). The system may still hold items from an older one.
+    public let isNew: Bool
 
     /// - Parameter url: database file, or nil for an in-memory store. Throws
     ///   if an existing file can't be opened or migrated; the caller is
@@ -116,7 +119,7 @@ public final class MetadataStore {
         let database = try SQLiteDatabase(path: url?.path)
         self.db = database
         try Self.migrate(database)
-        self.epoch = try Self.loadOrCreateEpoch(database)
+        (self.epoch, self.isNew) = try Self.loadOrCreateEpoch(database)
     }
 
     private static func migrate(_ db: SQLiteDatabase) throws {
@@ -165,12 +168,12 @@ public final class MetadataStore {
         try db.setUserVersion(schemaVersion)
     }
 
-    private static func loadOrCreateEpoch(_ db: SQLiteDatabase) throws -> UUID {
+    private static func loadOrCreateEpoch(_ db: SQLiteDatabase) throws -> (epoch: UUID, created: Bool) {
         if let text = try db.scalarText("SELECT value FROM meta WHERE key = ?", [.text(epochKey)]) {
             guard let uuid = UUID(uuidString: text) else {
                 throw MetadataStoreError.corrupt("epoch is not a UUID: \(text)")
             }
-            return uuid
+            return (uuid, false)
         }
         let fresh = UUID()
         try db.run("INSERT INTO meta(key, value) VALUES(?, ?)", [.text(epochKey), .text(fresh.uuidString)])
@@ -182,7 +185,7 @@ public final class MetadataStore {
             try db.run("DELETE FROM sqlite_sequence WHERE name = 'items'")
             try db.run("INSERT INTO sqlite_sequence(name, seq) VALUES('items', ?)", [.int(offset)])
         }
-        return fresh
+        return (fresh, true)
     }
 
     // MARK: - Row decoding

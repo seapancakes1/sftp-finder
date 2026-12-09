@@ -329,4 +329,14 @@ final class MetadataStoreJournalTests: XCTestCase {
             XCTAssertEqual($0 as? MetadataStoreError, .unsupportedSchema(99))
         }
     }
+
+    func test_isNewOnlyWhenThisOpenCreatedTheIndex() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("moor-new-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("index.sqlite")
+        XCTAssertTrue(try MetadataStore(url: url).isNew)
+        XCTAssertFalse(try MetadataStore(url: url).isNew)
+        XCTAssertTrue(try MetadataStore(url: nil).isNew)
+    }
 }
