@@ -12,6 +12,24 @@
             Schema: https://sparkle-project.org/documentation/publishing/
         -->
         <item>
+            <title>Moor 1.0.1</title>
+            <pubDate>Wed, 09 Dec 2026 17:10:00 +0000</pubDate>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <description><![CDATA[
+                <h2>Moor 1.0.1</h2>
+                <ul>
+                  <li>When Moor can't keep a Finder location current (with background updates off, or if its Finder extension stops), it now removes downloaded copies from the whole location as intended.</li>
+                  <li>After reinstalling Moor, Finder no longer shows folders left over from the previous install.</li>
+                </ul>
+            ]]></description>
+            <enclosure
+                url="https://github.com/seapancakes1/sftp-finder/releases/download/v1.0.1/Moor.dmg"
+                sparkle:version="3"
+                sparkle:shortVersionString="1.0.1"
+                type="application/octet-stream"
+                sparkle:edSignature="syQB+Bk1nGfV3eb6C0Z5heHhXIRzy5T6D2sp0I/91cF99yo2H/MWhMXi6kSyA750c1FrKYaAlT4eM7xEFnuGBA==" length="13702504" />
+        </item>
+        <item>
             <title>Moor 1.0</title>
             <pubDate>Wed, 09 Dec 2026 14:02:52 +0000</pubDate>
             <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
