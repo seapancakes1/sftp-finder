@@ -9,6 +9,52 @@ final class ScanSchedulerTests: XCTestCase {
         s.dueScans(at: t0.addingTimeInterval(offset), maxPerServer: 10)[server] ?? []
     }
 
+    private func overdue(_ s: ScanScheduler, at offset: TimeInterval, notBefore: TimeInterval = 0) -> [Int64] {
+        s.overdueRowIDs(at: t0.addingTimeInterval(offset), notBefore: t0.addingTimeInterval(notBefore), grace: 60)
+    }
+
+    func test_coldFolderIsOverdueOnlyWellPastItsPoll() {
+        var s = ScanScheduler()
+        s.track(rowID: 1, serverID: server)
+        s.recordScan(rowID: 1, at: t0, changed: false) // cold: every 300 s
+        XCTAssertEqual(overdue(s, at: 600), [], "due at 300, late by max(60, 300) only after 600")
+        XCTAssertEqual(overdue(s, at: 601), [1])
+    }
+
+    func test_hotFolderIsOverdueAMinutePastItsPoll() {
+        var s = ScanScheduler()
+        s.noteActivity(rowID: 1, serverID: server, at: t0)
+        s.recordScan(rowID: 1, at: t0, changed: false) // hot, streak 1: 6 s
+        XCTAssertEqual(overdue(s, at: 66), [])
+        XCTAssertEqual(overdue(s, at: 67), [1])
+    }
+
+    func test_failedScansDontCountAsListings() {
+        var s = ScanScheduler()
+        s.track(rowID: 1, serverID: server)
+        s.recordScan(rowID: 1, at: t0, changed: false)
+        s.recordFailedScan(rowID: 1, at: t0.addingTimeInterval(500))
+        XCTAssertEqual(overdue(s, at: 601), [1])
+        s.recordScan(rowID: 1, at: t0.addingTimeInterval(602), changed: false)
+        XCTAssertEqual(overdue(s, at: 602), [])
+    }
+
+    func test_neverListedFoldersAreNotOverdue() {
+        var s = ScanScheduler()
+        s.track(rowID: 1, serverID: server)
+        s.track(rowID: 2, serverID: server, scannedAt: .distantPast)
+        XCTAssertEqual(overdue(s, at: 10_000), [])
+    }
+
+    func test_restoredFoldersGetAChanceBeforeTheyCountAsOverdue() {
+        var s = ScanScheduler()
+        // Listed hours before this process started.
+        s.track(rowID: 1, serverID: server, scannedAt: t0.addingTimeInterval(-3 * 3600), activeAt: nil)
+        XCTAssertEqual(overdue(s, at: 10, notBefore: 0), [])
+        XCTAssertEqual(overdue(s, at: 300, notBefore: 0), [])
+        XCTAssertEqual(overdue(s, at: 301, notBefore: 0), [1], "the restored poll had max(60, 300) s to happen")
+    }
+
     func test_neverScannedIsDueImmediately() {
         var s = ScanScheduler()
         s.track(rowID: 1, serverID: server)

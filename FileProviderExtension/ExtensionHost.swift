@@ -31,7 +31,7 @@ final class ExtensionHost: @unchecked Sendable {
         var retryTask: Task<Void, Never>?
         var heartbeatTask: Task<Void, Never>?
         /// What the last heartbeat said, for the final one.
-        var lastBeat: (watched: Int, next: Date?)?
+        var lastBeat: (watched: Int, next: Date?, locks: [String], since: Date)?
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -57,7 +57,9 @@ final class ExtensionHost: @unchecked Sendable {
             issue: { issue in Self.recordIssue(issue) },
             issueResolved: { serverID, path in SyncFailureStore().clear(path: path, connectionID: serverID) }
         )
-        self.engine = SyncEngine(domain: kind, store: store, signaler: signaler, hooks: hooks)
+        let previous = SyncSharedState.heartbeat(domainID: domain.identifier.rawValue)
+        let runningSince = previous?.runningSince(forProcessStartingAt: Date()) ?? Date()
+        self.engine = SyncEngine(domain: kind, store: store, signaler: signaler, hooks: hooks, runningSince: runningSince)
     }
 
     /// Loads the configuration and starts polling. Every File Provider
@@ -86,8 +88,11 @@ final class ExtensionHost: @unchecked Sendable {
             while !Task.isCancelled {
                 let watched = await engine.watchedFolderCount
                 let next = await engine.nextScanDate
-                state.withLock { $0.lastBeat = (watched, next) }
-                SyncSharedState.publishHeartbeat(domainID: domainID, watchedFolders: watched, nextScanAt: next)
+                let locks = await engine.lockTargets().map { FileProviderItem.identifier(for: $0).rawValue }
+                let since = await engine.runningSince
+                state.withLock { $0.lastBeat = (watched, next, locks, since) }
+                SyncSharedState.publishHeartbeat(domainID: domainID, watchedFolders: watched, nextScanAt: next,
+                                                 lockTargets: locks, runningSince: since)
                 try? await Task.sleep(for: .seconds(5))
             }
         }
@@ -102,6 +107,8 @@ final class ExtensionHost: @unchecked Sendable {
             domainID: domain.identifier.rawValue,
             watchedFolders: beat.watched,
             nextScanAt: beat.next,
+            lockTargets: beat.locks,
+            runningSince: beat.since,
             at: .distantPast
         )
     }

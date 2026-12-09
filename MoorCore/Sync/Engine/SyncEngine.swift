@@ -109,13 +109,29 @@ public actor SyncEngine {
         var rootRowID: Int64
         var folderName: String
         var status: ServerSyncStatus
+        /// When the current offline or sign-in problem began; nil while
+        /// there's none.
+        var problemSince: Date?
     }
+
+    /// How long a server stays unreachable before its folder is locked
+    /// (its downloads evicted, so nothing stale can be opened). Rides out
+    /// brief network blips. A sign-in problem locks at once.
+    public static let offlineLockDelay: TimeInterval = 60
+    /// Minimum lateness before a folder whose poll didn't produce a listing
+    /// counts as overdue (`ScanScheduler.overdueRowIDs`).
+    public static let overdueGrace: TimeInterval = 60
 
     public let domain: SyncDomainKind
     private let store: MetadataStore
     private let signaler: any SyncSignaling
     private let hooks: SyncEngineHooks
     private let clock: @Sendable () -> Date
+    /// Lateness before this doesn't count (see `lockTargets`): when this
+    /// run of extension processes began, so a folder restored from the
+    /// index gets a chance to be polled first.
+    private let startedAt: Date
+    public var runningSince: Date { startedAt }
 
     private var servers: [UUID: ServerEntry] = [:]
     /// False until the first `configure`. Until then the engine doesn't
@@ -161,13 +177,15 @@ public actor SyncEngine {
         signaler: any SyncSignaling,
         hooks: SyncEngineHooks = SyncEngineHooks(),
         policy: ScanScheduler.Policy = ScanScheduler.Policy(),
-        clock: @escaping @Sendable () -> Date = { Date() }
+        clock: @escaping @Sendable () -> Date = { Date() },
+        runningSince: Date? = nil
     ) {
         self.domain = domain
         self.store = store
         self.signaler = signaler
         self.hooks = hooks
         self.clock = clock
+        self.startedAt = runningSince ?? clock()
         self.scheduler = ScanScheduler(policy: policy)
     }
 
@@ -304,6 +322,7 @@ public actor SyncEngine {
                     entry.folderName = folderName
                     if newSettings {
                         entry.status = ServerSyncStatus(updatedAt: clock())
+                        entry.problemSince = nil
                         scheduler.recordServerOnline(config.id)
                         // New credentials or address: whatever the system is
                         // backing off from may work now. If not, it fails
@@ -321,17 +340,22 @@ public actor SyncEngine {
                     }
                 } else {
                     var status = ServerSyncStatus(updatedAt: clock())
+                    var problemSince: Date?
                     if let restored = restoredStatuses[config.id],
                        restored.settingsFingerprint == config.settingsFingerprint {
                         status = restored
                         status.watchedFolders = 0
+                        if restored.health == .offline || restored.health == .signInProblem {
+                            problemSince = restored.updatedAt
+                        }
                     }
                     servers[config.id] = ServerEntry(
                         config: config,
                         fs: fs,
                         rootRowID: root.rowID,
                         folderName: folderName,
-                        status: status
+                        status: status,
+                        problemSince: problemSince
                     )
                     if !rootMoved {
                         // Known from a previous run: the system may still hold
@@ -419,6 +443,7 @@ public actor SyncEngine {
         let previous = entry.status.health
         entry.status.lastContact = now
         entry.status.message = nil
+        entry.problemSince = nil
         if previous != .connected {
             entry.status.health = .connected
             entry.status.updatedAt = now
@@ -456,6 +481,7 @@ public actor SyncEngine {
         let now = clock()
         scheduler.recordServerOffline(serverID, at: now)
         let changedHealth = entry.status.health != health
+        if entry.problemSince == nil { entry.problemSince = now }
         entry.status.health = health
         entry.status.message = error.description
         entry.status.updatedAt = now
@@ -671,12 +697,18 @@ public actor SyncEngine {
                 do {
                     try await scanDirectory(dir.rowID)
                 } catch let error as SyncError {
-                    // With a previous listing, stale beats failing: the poll
-                    // loop keeps retrying and Finder updates once it
-                    // succeeds.
+                    // Never show an old listing as if it were current: the
+                    // folder stays closed, with why, until the server
+                    // answers.
+                    let shown = dir.rowID == entry.rootRowID ? entry.folderName : dir.name
                     switch error {
-                    case .serverUnreachable, .notAuthenticated:
-                        if !dir.isListed { throw error }
+                    case .serverUnreachable:
+                        throw SyncError.serverUnreachable(
+                            "\(entry.folderName) can't be reached right now, so Moor can't show what's in “\(shown)”. "
+                                + "Control-click the server's folder and choose Try Connecting Now, or wait: Moor keeps trying.")
+                    case .notAuthenticated:
+                        throw SyncError.notAuthenticated(
+                            "Moor can't sign in to \(entry.folderName). Control-click the server's folder and choose Sign In.")
                     default:
                         throw error
                     }
@@ -905,6 +937,54 @@ public actor SyncEngine {
     /// idle extension within seconds, so between polls it usually isn't
     /// running.
     public var nextScanDate: Date? { scheduler.nextScanDate(at: clock()) }
+
+    /// Items whose downloaded contents Moor can't vouch for, so the app
+    /// evicts them (anything evicted is listed or downloaded live when next
+    /// opened, which fails with an explanation while the server can't be
+    /// reached):
+    /// - a server's folder, while it needs a sign-in, or once it has been
+    ///   unreachable for `offlineLockDelay`;
+    /// - otherwise each folder whose poll is overdue
+    ///   (`ScanScheduler.overdueRowIDs`).
+    public func lockTargets() -> [SyncItemID] {
+        let now = clock()
+        // Servers whose folders the overdue rule leaves alone: locked whole,
+        // or offline and still within `offlineLockDelay` (their polls fail
+        // too, and a blip shouldn't lock anything).
+        var lockedServers = Set<UUID>()
+        var targets: [SyncItemID] = []
+        for entry in servers.values.sorted(by: { $0.config.id.uuidString < $1.config.id.uuidString }) {
+            if entry.status.health == .offline { lockedServers.insert(entry.config.id) }
+            let locked: Bool
+            switch entry.status.health {
+            case .signInProblem:
+                locked = true
+            case .offline:
+                locked = entry.problemSince.map { now.timeIntervalSince($0) >= Self.offlineLockDelay } ?? false
+            case .connected, .unknown:
+                locked = false
+            }
+            guard locked else { continue }
+            lockedServers.insert(entry.config.id)
+            switch domain {
+            case .umbrella: targets.append(.server(entry.config.id))
+            case .single: targets.append(.root)
+            }
+        }
+        let rootRows = Set(servers.values.map(\.rootRowID))
+        for rowID in scheduler.overdueRowIDs(at: now, notBefore: startedAt, grace: Self.overdueGrace) {
+            guard let serverID = scheduler.serverID(of: rowID), !lockedServers.contains(serverID) else { continue }
+            if rootRows.contains(rowID) {
+                switch domain {
+                case .umbrella: targets.append(.server(serverID))
+                case .single: targets.append(.root)
+                }
+            } else {
+                targets.append(.row(rowID))
+            }
+        }
+        return targets
+    }
 
     /// A folder's activity sets how often it's polled. It's also saved in
     /// the index, because the system ends idle extensions within seconds

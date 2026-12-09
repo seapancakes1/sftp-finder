@@ -22,6 +22,7 @@ final class FakeRemoteFS: RemoteFileSystem, @unchecked Sendable {
     private var _mode: Mode = .online
     private var _calls: [String] = []
     private var _beforeList: (@Sendable (String) async -> Void)?
+    private var _failList: [String: RemoteError] = [:]
     private var _afterListSnapshot: (@Sendable (String) async -> Void)?
 
     init() {
@@ -36,6 +37,12 @@ final class FakeRemoteFS: RemoteFileSystem, @unchecked Sendable {
     }
 
     var calls: [String] { lock.withLock { _calls } }
+
+    /// Listings of these paths fail with the given error.
+    var failList: [String: RemoteError] {
+        get { lock.withLock { _failList } }
+        set { lock.withLock { _failList = newValue } }
+    }
 
     /// Runs before a listing is taken, e.g. to make a change the listing
     /// should already see.
@@ -128,6 +135,7 @@ final class FakeRemoteFS: RemoteFileSystem, @unchecked Sendable {
         if let hook = beforeList { await hook(path) }
         let listing = try lock.withLock {
             try gate("list", path)
+            if let failure = _failList[path] { throw failure }
             guard let node = nodes[path] else { throw RemoteError.notFound(path: path) }
             guard node.isDirectory else { throw RemoteError.wrongKind(path: path) }
             return children(of: path).compactMap { child in nodes[child].map { item(child, $0) } }

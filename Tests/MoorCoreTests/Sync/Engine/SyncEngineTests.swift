@@ -584,24 +584,93 @@ final class SyncEngineTests: XCTestCase {
 
     // MARK: - Health
 
-    func test_offlineServesCacheThenRecovers() async throws {
+    func test_offlineRefusesTheOldListing() async throws {
         let rootItems = try await engine.enumerateContainer(.server(server.id))
-        let mods = try child("mods", in: rootItems)
+        XCTAssertFalse(rootItems.isEmpty)
         let initialFolder = try await engine.item(for: .server(server.id))
         XCTAssertEqual(initialFolder.serverHealth, .connected)
         XCTAssertNil(initialFolder.decoration, "a working server shows no badge")
 
         fs.mode = .offline
         clock.advance(10)
-        // Listed before: stale beats failing.
-        let cached = try await engine.enumerateContainer(.server(server.id))
-        XCTAssertEqual(cached.count, rootItems.count)
+        do {
+            _ = try await engine.enumerateContainer(.server(server.id))
+            XCTFail("an old listing must not be shown as current")
+        } catch SyncError.serverUnreachable(let message) {
+            XCTAssertTrue(message.contains("Survival can't be reached right now"), message)
+            XCTAssertTrue(message.contains("what's in “Survival”"), "the server's folder is named, not its remote path: \(message)")
+            XCTAssertTrue(message.contains("Try Connecting Now"), message)
+        }
         let offlineFolder = try await engine.item(for: .server(server.id))
         XCTAssertEqual(offlineFolder.decoration, .offline)
         XCTAssertNotEqual(offlineFolder.metadataVersion, initialFolder.metadataVersion)
         let status = await engine.status(of: server.id)
         XCTAssertEqual(status?.health, .offline)
-        _ = mods
+    }
+
+    func test_signInProblemRefusesTheOldListing() async throws {
+        _ = try await engine.enumerateContainer(.server(server.id))
+        fs.mode = .authFailure
+        clock.advance(10)
+        do {
+            _ = try await engine.enumerateContainer(.server(server.id))
+            XCTFail("expected notAuthenticated")
+        } catch SyncError.notAuthenticated(let message) {
+            XCTAssertTrue(message.contains("Sign In"), message)
+        }
+    }
+
+    // MARK: - Locks
+
+    func test_signInProblemLocksTheServerAtOnce() async throws {
+        _ = try await engine.enumerateContainer(.server(server.id))
+        var targets = await engine.lockTargets()
+        XCTAssertEqual(targets, [])
+        fs.mode = .authFailure
+        clock.advance(10)
+        _ = try? await engine.enumerateContainer(.server(server.id))
+        targets = await engine.lockTargets()
+        XCTAssertEqual(targets, [.server(server.id)])
+    }
+
+    func test_offlineLocksTheServerAfterTheDelay() async throws {
+        _ = try await engine.enumerateContainer(.server(server.id))
+        fs.mode = .offline
+        clock.advance(10)
+        _ = try? await engine.enumerateContainer(.server(server.id))
+        clock.advance(SyncEngine.offlineLockDelay - 1)
+        var targets = await engine.lockTargets()
+        XCTAssertEqual(targets, [], "a blip doesn't lock")
+        clock.advance(1)
+        targets = await engine.lockTargets()
+        XCTAssertEqual(targets, [.server(server.id)])
+
+        fs.mode = .online
+        clock.advance(10)
+        _ = try await engine.enumerateContainer(.server(server.id))
+        targets = await engine.lockTargets()
+        XCTAssertEqual(targets, [], "unlocked once the server answers")
+    }
+
+    func test_overdueFolderIsLockedUntilItLists() async throws {
+        let rootItems = try await engine.enumerateContainer(.server(server.id))
+        let mods = try child("mods", in: rootItems)
+        _ = try await engine.enumerateContainer(mods.id)
+        guard case .row(let modsRow) = mods.id else { return XCTFail() }
+        // Every listing of mods fails (say the folder became unreadable),
+        // while the server itself keeps answering.
+        fs.failList = ["/srv/mods": RemoteError.permissionDenied(path: "/srv/mods")]
+        clock.advance(3 * 3600)
+        try? await engine.scanDirectory(modsRow)
+        _ = try await engine.enumerateContainer(.server(server.id))
+        let targets = await engine.lockTargets()
+        XCTAssertTrue(targets.contains(mods.id), "\(targets)")
+        XCTAssertFalse(targets.contains(.server(server.id)), "the server root listed fine")
+
+        fs.failList = [:]
+        try await engine.scanDirectory(modsRow)
+        let after = await engine.lockTargets()
+        XCTAssertFalse(after.contains(mods.id))
     }
 
     func test_offlineUnlistedFolderThrowsUnreachable() async throws {

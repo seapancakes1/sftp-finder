@@ -45,6 +45,8 @@ public struct ScanScheduler: Sendable {
     struct Entry: Sendable, Equatable {
         var serverID: UUID
         var lastScan: Date?
+        /// Last scan that produced a listing (`lastScan` counts failures too).
+        var lastListed: Date?
         var lastActivity: Date?
         var unchangedStreak: Int = 0
         var forced = false
@@ -71,6 +73,8 @@ public struct ScanScheduler: Sendable {
 
     public func isTracked(_ rowID: Int64) -> Bool { entries[rowID] != nil }
 
+    public func serverID(of rowID: Int64) -> UUID? { entries[rowID]?.serverID }
+
     public func trackedCount(for serverID: UUID) -> Int {
         entries.values.reduce(0) { $0 + ($1.serverID == serverID ? 1 : 0) }
     }
@@ -87,13 +91,17 @@ public struct ScanScheduler: Sendable {
     public mutating func track(rowID: Int64, serverID: UUID, scannedAt date: Date) {
         track(rowID: rowID, serverID: serverID)
         entries[rowID]?.lastScan = date
+        if date != .distantPast { entries[rowID]?.lastListed = date }
     }
 
     /// Restores what an earlier process knew about a folder: its last scan
     /// and the user's last activity in it, which set its tier.
     public mutating func track(rowID: Int64, serverID: UUID, scannedAt date: Date?, activeAt: Date?) {
         track(rowID: rowID, serverID: serverID)
-        if let date { entries[rowID]?.lastScan = date }
+        if let date {
+            entries[rowID]?.lastScan = date
+            entries[rowID]?.lastListed = date
+        }
         if let activeAt, entries[rowID]?.lastActivity.map({ $0 < activeAt }) ?? true {
             entries[rowID]?.lastActivity = activeAt
         }
@@ -140,6 +148,7 @@ public struct ScanScheduler: Sendable {
     public mutating func recordScan(rowID: Int64, at now: Date, changed: Bool) {
         guard entries[rowID] != nil else { return }
         entries[rowID]?.lastScan = now
+        entries[rowID]?.lastListed = now
         entries[rowID]?.forced = false
         if changed {
             entries[rowID]?.unchangedStreak = 0
@@ -192,10 +201,32 @@ public struct ScanScheduler: Sendable {
         return earliest
     }
 
+    /// Folders whose last listing is too old to vouch for: the poll that
+    /// was due didn't produce a listing within `max(grace, interval)` of
+    /// coming due. Folders never listed aren't included (nothing of theirs
+    /// is on disk to be stale).
+    ///
+    /// - Parameter notBefore: Don't count lateness before this (when the
+    ///   process started): a folder restored from the index gets a chance to
+    ///   be polled before it counts as overdue.
+    public func overdueRowIDs(at now: Date, notBefore: Date, grace: TimeInterval) -> [Int64] {
+        entries.compactMap { rowID, entry in
+            guard let listed = entry.lastListed else { return nil }
+            let interval = tierInterval(for: entry, at: now)
+            let lateSince = max(listed.addingTimeInterval(interval), notBefore)
+            return now.timeIntervalSince(lateSince) > max(grace, interval) ? rowID : nil
+        }.sorted()
+    }
+
     // MARK: - Planning
 
     func interval(for entry: Entry, at now: Date) -> TimeInterval {
         if entry.forced || entry.lastScan == nil { return 0 }
+        return tierInterval(for: entry, at: now)
+    }
+
+    /// The folder's polling interval by tier, ignoring forced scans.
+    func tierInterval(for entry: Entry, at now: Date) -> TimeInterval {
         let age = entry.lastActivity.map { now.timeIntervalSince($0) } ?? .infinity
         let parentAge = entry.parentRowID.flatMap { entries[$0]?.lastActivity }.map { now.timeIntervalSince($0) } ?? .infinity
         if age < policy.hotWindow || parentAge < policy.hotWindow {

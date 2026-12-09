@@ -47,11 +47,39 @@ public enum SyncSharedState {
         /// When its next poll is due; nil from older builds, or when
         /// nothing is tracked.
         public var nextScanAt: Date?
+        /// Item identifiers whose downloads the app should evict, because
+        /// the extension can't vouch for them (`SyncEngine.lockTargets`).
+        /// nil from older builds.
+        public var lockTargets: [String]?
+        /// When this run of extension processes began: carried over while
+        /// one process follows another within `continuityWindow` (the
+        /// system ends idle extensions within seconds), reset after a
+        /// longer gap such as sleep. nil from older builds.
+        public var runningSince: Date?
+        /// When the beat was written, also for the final one (whose
+        /// `aliveAt` is `.distantPast`). nil from older builds.
+        public var writtenAt: Date?
 
-        public init(aliveAt: Date, watchedFolders: Int, nextScanAt: Date? = nil) {
+        public static let continuityWindow: TimeInterval = 120
+
+        public init(
+            aliveAt: Date, watchedFolders: Int, nextScanAt: Date? = nil, lockTargets: [String]? = nil,
+            runningSince: Date? = nil, writtenAt: Date? = nil
+        ) {
             self.aliveAt = aliveAt
             self.watchedFolders = watchedFolders
             self.nextScanAt = nextScanAt
+            self.lockTargets = lockTargets
+            self.runningSince = runningSince
+            self.writtenAt = writtenAt
+        }
+
+        /// `runningSince` for a process starting at `now` after this beat.
+        public func runningSince(forProcessStartingAt now: Date) -> Date {
+            guard let runningSince, let writtenAt,
+                  now.timeIntervalSince(writtenAt) <= Self.continuityWindow,
+                  runningSince <= now else { return now }
+            return runningSince
         }
 
         public var hasEnded: Bool { aliveAt == .distantPast }
@@ -72,10 +100,14 @@ public enum SyncSharedState {
         domainID: String,
         watchedFolders: Int,
         nextScanAt: Date? = nil,
+        lockTargets: [String]? = nil,
+        runningSince: Date? = nil,
         at date: Date = Date(),
+        writtenAt: Date = Date(),
         defaults: UserDefaults = AppGroup.defaults
     ) {
-        let beat = Heartbeat(aliveAt: date, watchedFolders: watchedFolders, nextScanAt: nextScanAt)
+        let beat = Heartbeat(aliveAt: date, watchedFolders: watchedFolders, nextScanAt: nextScanAt, lockTargets: lockTargets,
+                             runningSince: runningSince, writtenAt: writtenAt)
         if let data = try? JSONEncoder().encode(beat) {
             defaults.set(data, forKey: heartbeatPrefix + domainID)
         }

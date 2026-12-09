@@ -347,6 +347,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
     }
+
+    /// With background updates off, nothing keeps Finder current once the
+    /// app is gone, so lock every server first (`FinderLock`): downloads are
+    /// evicted, and anything opened later is listed or downloaded live.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard BackgroundUpdates.service.status != .enabled else { return .terminateNow }
+        Task {
+            let domains = (try? await DomainManager().domains()) ?? []
+            MoorLog.app.notice("Background updates are off: locking \(domains.count, privacy: .public) Finder location(s) before quitting")
+            _ = await FinderEvictor().evictEverything(in: domains, deadline: Date().addingTimeInterval(15))
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
 }
 
 extension AppDelegate: UNUserNotificationCenterDelegate {
