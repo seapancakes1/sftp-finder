@@ -1,9 +1,9 @@
 import Foundation
 
-// MARK: - Contract for v2 remote access
+// MARK: - Contract for remote access
 //
-// `RemoteFileSystem` is the only way the sync engine (and, from R3, the app)
-// talks to a server. It replaces `RemoteFileClient`. Implementations must
+// `RemoteFileSystem` is the only way the sync engine and the app talk to a
+// server (the app through `RemoteFileSystemClient`). Implementations must
 // honour every rule in the doc comments; the sync engine's correctness
 // depends on them:
 //

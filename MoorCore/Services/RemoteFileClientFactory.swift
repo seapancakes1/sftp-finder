@@ -15,7 +15,7 @@ public enum RemoteFileClientFactory {
     }
 
     /// A client for one feature run (a scan, an install, the config
-    /// editor). It runs on the v2 remote layer — a session pool for SFTP,
+    /// editor). It runs on the remote layer — a session pool for SFTP,
     /// `FTPFileSystem` for FTP — so it gets deadlines, reconnects, atomic
     /// uploads and bounded concurrency. `disconnect()` closes its sessions.
     public static func make(

@@ -69,15 +69,16 @@ public struct DomainManager: Sendable {
     private static let bundleIDKey = "moor.domain.lastBundleID"
     private static let schemaVersionKey = "moor.domain.schemaVersion"
     private static let preservedDataKey = "moor.domain.preservedDataURLs"
-    /// 3 = v2 sync engine: new identifiers, new metadata store, new
-    /// decorations. Domains registered by v1 must be replaced.
+    /// 3 = the current sync engine: new identifiers, new metadata store,
+    /// new decorations. Domains registered by the first release (v1) must
+    /// be replaced.
     private static let currentSchemaVersion = 3
 
     /// Replaces domains registered under an older contract. Safe to call on
     /// every launch.
     ///
-    /// v1 domains hold items under v1's path-based identifiers, which the v2
-    /// extension doesn't understand. The only clean way forward is to remove
+    /// v1 domains hold items under v1's path-based identifiers, which the
+    /// current extension doesn't understand. The only clean way forward is to remove
     /// them and register again. `.preserveDirtyUserData` keeps any local
     /// edits that never reached the server; their location is logged and
     /// recorded under `preservedDataURLs`.

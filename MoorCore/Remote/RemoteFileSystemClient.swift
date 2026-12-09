@@ -1,12 +1,12 @@
 import Foundation
 
-/// Presents a v2 `RemoteFileSystem` through the older `RemoteFileClient`
+/// Presents a `RemoteFileSystem` through the older `RemoteFileClient`
 /// API that the app's features (Minecraft tools, config editor, log viewer,
-/// guided delete) are written against. They then share the v2 layer's
+/// guided delete) are written against. They then share the remote layer's
 /// session handling — bounded concurrency, deadlines, reconnects, atomic
 /// uploads — instead of driving a raw Citadel or libcurl client.
 ///
-/// Semantics match the v1 clients: `createDirectory` fails if the folder
+/// Semantics match the original clients: `createDirectory` fails if the folder
 /// exists, `remove` deletes a file or an empty folder, and `rename` fails
 /// if the target exists.
 public final class RemoteFileSystemClient: RemoteFileClient {
