@@ -12,6 +12,24 @@
             Schema: https://sparkle-project.org/documentation/publishing/
         -->
         <item>
+            <title>Moor 1.0.2</title>
+            <pubDate>Wed, 09 Dec 2026 17:32:34 +0000</pubDate>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <description><![CDATA[
+                <h2>Moor 1.0.2</h2>
+                <ul>
+                  <li>Deleting with ⌘⌫ in a Moor folder works: Finder asks, then deletes the file on the server.</li>
+                  <li>Finder no longer shows “Moor encountered an error. Items may be out of date.” over the Moor location.</li>
+                </ul>
+            ]]></description>
+            <enclosure
+                url="https://github.com/seapancakes1/sftp-finder/releases/download/v1.0.2/Moor.dmg"
+                sparkle:version="4"
+                sparkle:shortVersionString="1.0.2"
+                type="application/octet-stream"
+                sparkle:edSignature="yaVU5JcL33SZZ4Zz6N2y53/b6McOU8bqy7/cX6WXqytqEvNkJ8uPZ94scZQWHeaeLm77hW96Weja+753BrnnBg==" length="13702496" />
+        </item>
+        <item>
             <title>Moor 1.0.1</title>
             <pubDate>Wed, 09 Dec 2026 17:10:00 +0000</pubDate>
             <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
