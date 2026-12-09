@@ -129,7 +129,7 @@ echo "→ Signing for Sparkle"
 SIGN_UPDATE="${SPARKLE_BIN_DIR:+$SPARKLE_BIN_DIR/sign_update}"
 if [[ -z "$SIGN_UPDATE" || ! -x "$SIGN_UPDATE" ]]; then
     SIGN_UPDATE="$(find "$HOME/Library/Developer/Xcode/DerivedData" "$HOME/Library/Caches" \
-        -path '*artifacts/sparkle/Sparkle/bin/*' -name sign_update -type f 2>/dev/null | head -1)"
+        -path '*artifacts/sparkle/Sparkle/bin/*' -name sign_update -type f -print -quit 2>/dev/null || true)"
 fi
 [[ -x "$SIGN_UPDATE" ]] || { echo "✗ Sparkle's sign_update not found; set SPARKLE_BIN_DIR" >&2; exit 1; }
 SIGNATURE="$("$SIGN_UPDATE" "$DMG")"

@@ -69,8 +69,8 @@ targets:
       path: Moor/Info.plist
       properties:
         CFBundleDisplayName: Moor
-        CFBundleShortVersionString: "1.0.0"
-        CFBundleVersion: "2"
+        CFBundleShortVersionString: "1.0.1"
+        CFBundleVersion: "3"
         LSApplicationCategoryType: public.app-category.utilities
         LSMinimumSystemVersion: "15.0"
         NSHumanReadableCopyright: "© 2026 Moor."
@@ -152,8 +152,8 @@ targets:
       path: FileProviderExtension/Info.plist
       properties:
         CFBundleDisplayName: Moor File Provider
-        CFBundleShortVersionString: "1.0.0"
-        CFBundleVersion: "2"
+        CFBundleShortVersionString: "1.0.1"
+        CFBundleVersion: "3"
         CFBundleIconName: AppIcon
         CFBundleIconFile: AppIcon
         # Finder's Locations sidebar specifically reads
@@ -275,8 +275,8 @@ targets:
       path: FileProviderUIExtension/Info.plist
       properties:
         CFBundleDisplayName: Moor
-        CFBundleShortVersionString: "1.0.0"
-        CFBundleVersion: "2"
+        CFBundleShortVersionString: "1.0.1"
+        CFBundleVersion: "3"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.fileprovider-actionsui
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ActionViewController
@@ -331,8 +331,8 @@ targets:
         SKIP_INSTALL: YES
         BUILD_LIBRARY_FOR_DISTRIBUTION: NO
         GENERATE_INFOPLIST_FILE: YES
-        CURRENT_PROJECT_VERSION: "2"
-        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "3"
+        MARKETING_VERSION: "1.0.1"
 
   MoorCoreTests:
     type: bundle.unit-test
@@ -368,8 +368,8 @@ targets:
         SKIP_INSTALL: YES
         BUILD_LIBRARY_FOR_DISTRIBUTION: NO
         GENERATE_INFOPLIST_FILE: YES
-        CURRENT_PROJECT_VERSION: "2"
-        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "3"
+        MARKETING_VERSION: "1.0.1"
 
   MoorMinecraftTests:
     type: bundle.unit-test
